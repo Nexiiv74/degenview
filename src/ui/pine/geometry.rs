@@ -4,6 +4,7 @@
 //! painter (`pine_chart_render`) and the tests share it. A port of `PineDrawingGeometry`,
 //! `PineLabelGeometry`, `PineSize+Drawing` and the layout halves of `PineChartLayer`.
 
+use crate::model::Kline;
 use crate::pine::compiler::program::VisualOutput;
 use crate::pine::outputs::{
     DISPLAY_PANE, FontFamily, Horizontal, LabelStyle, LineExtend, LineStyle, MarkerShape,
@@ -674,11 +675,116 @@ pub fn grid_lines(table: &TableOutput, layout: &TableLayout, frame: Rect) -> Vec
 
 // MARK: Series alignment
 
-/// Per-bar series are right-aligned with the candles: the last value belongs to the last candle.
-/// The index into a series of `series_len` for the visible candle `candle_index`.
+/// A series is right-aligned within the candle snapshot that produced it.
 pub fn series_index(series_len: usize, candle_count: usize, candle_index: usize) -> Option<usize> {
     let index = series_len as isize - candle_count as isize + candle_index as isize;
     (index >= 0 && (index as usize) < series_len).then_some(index as usize)
+}
+
+/// Maps between the bars a script evaluated and those the chart can already be drawing.
+#[derive(Clone, Copy)]
+pub struct BarAlignment<'a> {
+    source: Option<&'a [Kline]>,
+    chart: &'a [Kline],
+    bar_count: usize,
+    visible_start: usize,
+    visible_count: usize,
+    tail: usize,
+}
+
+impl<'a> BarAlignment<'a> {
+    pub fn new(
+        pine: &'a VisualOutput,
+        chart: &'a [Kline],
+        visible_count: usize,
+        tail: usize,
+    ) -> Self {
+        Self {
+            source: pine
+                .source_bars
+                .as_ref()
+                .map(|bars| &bars[..bars.len().min(pine.bar_count)]),
+            chart,
+            bar_count: pine.bar_count,
+            visible_start: chart.len().saturating_sub(visible_count + tail),
+            visible_count,
+            tail,
+        }
+    }
+
+    pub fn series_slot(self, series_len: usize, visible_slot: usize) -> Option<usize> {
+        if let Some(source) = self.source {
+            let evaluated = matching_bar(self.chart, self.visible_start + visible_slot, source)?;
+            series_index(series_len, self.bar_count, evaluated)
+        } else {
+            series_index(series_len, self.visible_count + self.tail, visible_slot)
+        }
+    }
+
+    /// Chart slot for an evaluated candle. Unmatched candles cannot anchor above/below-bar labels.
+    pub fn candle_slot(self, bar: i64) -> Option<usize> {
+        if let Some(source) = self.source {
+            let chart_slot = matching_bar(source, usize::try_from(bar).ok()?, self.chart)?;
+            chart_slot.checked_sub(self.visible_start)
+        } else {
+            usize::try_from(self.legacy_slot(bar)).ok()
+        }
+    }
+
+    /// Price-anchored drawings may extend beyond the evaluated candles in either direction.
+    pub fn drawing_slot(self, bar: i64) -> i64 {
+        let Some(source) = self.source.filter(|bars| !bars.is_empty()) else {
+            return self.legacy_slot(bar);
+        };
+        let nearest = bar.clamp(0, source.len() as i64 - 1);
+        let index = nearest as usize;
+        let time = source[index].open_time;
+        let chart_slot = matching_bar(source, index, self.chart).map_or_else(
+            || {
+                if let Some(first) = self.chart.first().filter(|first| time < first.open_time) {
+                    return nearest
+                        - source.partition_point(|bar| bar.open_time < first.open_time) as i64;
+                }
+                if let Some(last) = self.chart.last().filter(|last| time > last.open_time) {
+                    let evaluated_end =
+                        source.partition_point(|bar| bar.open_time <= last.open_time);
+                    return self.chart.len() as i64 + nearest - evaluated_end as i64;
+                }
+                self.chart.partition_point(|bar| bar.open_time < time) as i64
+            },
+            |slot| slot as i64,
+        );
+        chart_slot + bar - nearest - self.visible_start as i64
+    }
+
+    fn legacy_slot(self, bar: i64) -> i64 {
+        candle_index_for_bar(
+            bar,
+            self.bar_count.saturating_sub(self.tail),
+            self.visible_count,
+        )
+    }
+}
+
+/// Price-based charts can emit several bricks at the same time, so match their order within
+/// that timestamp. Time-based charts usually share the same index and need no search.
+fn matching_bar(from: &[Kline], index: usize, to: &[Kline]) -> Option<usize> {
+    let time = from.get(index)?.open_time;
+    let unique_at = |bars: &[Kline]| {
+        index
+            .checked_sub(1)
+            .and_then(|i| bars.get(i))
+            .is_none_or(|bar| bar.open_time != time)
+            && bars.get(index + 1).is_none_or(|bar| bar.open_time != time)
+    };
+    if to.get(index).is_some_and(|bar| bar.open_time == time) && unique_at(from) && unique_at(to) {
+        return Some(index);
+    }
+    let ordinal = index - from.partition_point(|bar| bar.open_time < time);
+    let found = to.partition_point(|bar| bar.open_time < time) + ordinal;
+    to.get(found)
+        .filter(|bar| bar.open_time == time)
+        .map(|_| found)
 }
 
 /// The visible candle slot of an absolute Pine `bar_index` (drawing-object coordinates); may be

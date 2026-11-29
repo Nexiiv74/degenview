@@ -1,7 +1,7 @@
 //! A candle length: a count of seconds, minutes, hours, days, weeks or months.
 //!
 //! `Timeframe` is a value, not a closed list: `22m`, `3h` and `2D` are as real as `1D`.
-//! [`Timeframe::PRESETS`] are the chips the timeframe picker lists. Where a candle opens and closes is `model::market::bucket`'s business.
+//! [`Timeframe::PRESETS`] are common intervals. Candle boundaries are defined by `model::market::bucket`.
 
 use crate::i18n::tr;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -89,9 +89,11 @@ impl Timeframe {
     pub const SECOND_30: Self = Self::preset(30, TimeUnit::Second);
     pub const SECOND_45: Self = Self::preset(45, TimeUnit::Second);
     pub const MINUTE_1: Self = Self::preset(1, TimeUnit::Minute);
+    pub const MINUTE_3: Self = Self::preset(3, TimeUnit::Minute);
     pub const MINUTE_5: Self = Self::preset(5, TimeUnit::Minute);
     pub const MINUTE_15: Self = Self::preset(15, TimeUnit::Minute);
     pub const MINUTE_30: Self = Self::preset(30, TimeUnit::Minute);
+    pub const MINUTE_45: Self = Self::preset(45, TimeUnit::Minute);
     pub const HOUR_1: Self = Self::preset(1, TimeUnit::Hour);
     pub const HOUR_4: Self = Self::preset(4, TimeUnit::Hour);
     pub const HOUR_8: Self = Self::preset(8, TimeUnit::Hour);
@@ -102,8 +104,7 @@ impl Timeframe {
     pub const MONTH_3: Self = Self::preset(3, TimeUnit::Month);
     pub const YEAR_1: Self = Self::preset(12, TimeUnit::Month);
 
-    /// The chips the timeframe picker offers, shortest first: four to each section's row. `5s` and `10s`
-    /// are typed or pinned, like `3M`.
+    /// The base set of commonly used timeframes, shortest first.
     pub const PRESETS: [Self; 16] = [
         Self::SECOND_1,
         Self::SECOND_15,

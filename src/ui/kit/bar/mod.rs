@@ -81,6 +81,9 @@ pub struct Button<A, M> {
     pub quiet: bool,
     pub weight: f32,
     pub min_width: f32,
+    padding: f32,
+    /// Give up this button when the regular controls need the room.
+    optional: bool,
     /// The popup the button owns; the caller draws it.
     pub menu: Option<M>,
     pub action: Option<A>,
@@ -105,6 +108,8 @@ impl<A, M> Button<A, M> {
             quiet: false,
             weight: MEDIUM,
             min_width: 0.0,
+            padding: PAD,
+            optional: false,
             menu: None,
             action: None,
         }
@@ -139,6 +144,17 @@ impl<A, M> Button<A, M> {
 
     pub fn busy(mut self, busy: bool) -> Self {
         self.busy = busy;
+        self
+    }
+
+    /// A compact text button in a run of short choices.
+    pub fn compact(mut self) -> Self {
+        self.padding = 4.0;
+        self
+    }
+
+    pub fn optional(mut self, optional: bool) -> Self {
+        self.optional = optional;
         self
     }
 
@@ -225,7 +241,7 @@ fn measure<'a, A, M>(ui: &Ui, items: &'a [Item<A, M>], labels: bool) -> Vec<Slot
                     button,
                     label,
                     suffix,
-                    width: (content + 2.0 * PAD).max(button.min_width),
+                    width: (content + 2.0 * button.padding).max(button.min_width),
                 })
             }
         })
@@ -320,7 +336,7 @@ struct Runs<'a, A, M> {
 }
 
 /// The two runs measured for a bar `width` wide: labels go first when the two ends meet, then
-/// the right run drops what does not fit (in [`arrange`]).
+/// optional buttons give way, then the right run drops what does not fit (in [`arrange`]).
 fn lay_out<'a, A, M>(
     ui: &Ui,
     left: &'a [Item<A, M>],
@@ -335,10 +351,22 @@ fn lay_out<'a, A, M>(
             right: wide.1,
         }
     } else {
+        let mut left = measure(ui, left, false);
+        let right = measure(ui, right, false);
+        let mut excess = run_width(&left) + run_width(&right) + 2.0 * EDGE + CLUSTER_GAP - width;
+        for index in (0..left.len()).rev() {
+            if excess <= 0.0 {
+                break;
+            }
+            if matches!(&left[index], Slot::Button(measured) if measured.button.optional) {
+                let dropped = left.remove(index);
+                excess -= dropped.span() + dropped.gap_after();
+            }
+        }
         Runs {
             labels: false,
-            left: measure(ui, left, false),
-            right: measure(ui, right, false),
+            left,
+            right,
         }
     }
 }

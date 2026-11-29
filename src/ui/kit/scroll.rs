@@ -43,9 +43,7 @@ impl Beyond {
 /// colours from the widget visuals, so the handle is set here to a gray that shows on the sheet in
 /// both themes, and the track is left clear.
 pub fn keep_bars_visible(ui: &mut Ui) {
-    let bars = &mut ui.spacing_mut().scroll;
-    *bars = style::ScrollStyle::solid();
-    bars.bar_outer_margin = 6.0;
+    ui.spacing_mut().scroll = visible_bar_style();
     let visuals = ui.visuals_mut();
     visuals.extreme_bg_color = Color32::TRANSPARENT;
     let handle = theme::text_secondary();
@@ -57,6 +55,12 @@ pub fn keep_bars_visible(ui: &mut Ui) {
         state.bg_fill = handle.gamma_multiply(strength);
         state.corner_radius = CornerRadius::same(3);
     }
+}
+
+pub(crate) fn visible_bar_style() -> style::ScrollStyle {
+    let mut style = style::ScrollStyle::solid();
+    style.bar_outer_margin = 6.0;
+    style
 }
 
 /// Paints `color` over the edges of `viewport` named by `beyond`, solid at the edge and gone

@@ -1,5 +1,5 @@
 //! The chart window's toolbar, on the shared flat bar (`ui::kit::bar`). Left to right: the symbol
-//! of the focused chart, the timeframe, Indicators, the chart type, Replay and Alert (the last two
+//! of the focused chart, favorite timeframes, Indicators, the chart type, Replay and Alert (the last two
 //! icon only), Undo and Redo, in groups divided by separators. On the right: the layout menu,
 //! chart settings, the snapshot menu, Portfolio, Pine Studio and the watchlist toggle. The replay
 //! bar under it (`replay_bar.rs`) uses the same flat style. The symbol, chart type, Indicators and
@@ -19,8 +19,9 @@ use std::sync::Arc;
 
 pub struct ToolbarInput<'a> {
     pub timeframe: Timeframe,
-    /// The custom timeframes pinned in the timeframe picker.
-    pub pinned: &'a [Timeframe],
+    /// Starred timeframes in increasing order, shared by all chart toolbars.
+    pub favorites: &'a [Timeframe],
+    pub custom_timeframes: &'a [Timeframe],
     /// The market sources of the tab's charts: the picker warns of one that cannot draw a
     /// timeframe.
     pub sources: &'a [DataSource],
@@ -74,10 +75,7 @@ pub struct AutosaveState {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ToolbarAction {
-    SetTimeframe(Timeframe),
-    /// Chart this timeframe and keep it among the picker's chips.
-    PinTimeframe(Timeframe),
-    UnpinTimeframe(Timeframe),
+    Timeframe(TimeframePick),
     /// Open the symbol picker, to change the focused chart's market.
     OpenSymbolSearch,
     /// Open the symbol picker to compare another market on the focused chart.
@@ -152,20 +150,12 @@ pub fn show(ui: &mut Ui, input: &ToolbarInput) -> Vec<ToolbarAction> {
             Menu::Timeframe => {
                 let picker = timeframe_picker::TimeframePickerInput {
                     current: input.timeframe,
-                    pinned: input.pinned,
+                    favorites: input.favorites,
+                    custom: input.custom_timeframes,
                     sources: input.sources,
                 };
-                match timeframe_picker::show(ui, response, &picker) {
-                    Some(TimeframePick::Chart(timeframe)) => {
-                        actions.push(ToolbarAction::SetTimeframe(timeframe));
-                    }
-                    Some(TimeframePick::ChartAndPin(timeframe)) => {
-                        actions.push(ToolbarAction::PinTimeframe(timeframe));
-                    }
-                    Some(TimeframePick::Unpin(timeframe)) => {
-                        actions.push(ToolbarAction::UnpinTimeframe(timeframe));
-                    }
-                    None => {}
+                if let Some(pick) = timeframe_picker::show(ui, response, &picker) {
+                    actions.push(ToolbarAction::Timeframe(pick));
                 }
             }
             Menu::Layout => layout_popup(ui, response, input, actions),
@@ -216,13 +206,25 @@ fn left_items(input: &ToolbarInput) -> Vec<Item> {
             .on_click(ToolbarAction::CompareSymbol),
     ));
     items.push(Item::Separator);
-    // One button for the tab's timeframe; its popover lists the presets and the pinned ones.
+    for &timeframe in input.favorites {
+        let current = timeframe == input.timeframe;
+        let mut favorite = Button::new(("favorite-timeframe", timeframe), timeframe.description())
+            .label(timeframe.label())
+            .active(current)
+            .compact()
+            .optional(!current)
+            .on_click(ToolbarAction::Timeframe(TimeframePick::Chart(timeframe)));
+        favorite.quiet = true;
+        items.push(Item::Button(favorite));
+    }
     let mut timeframe = Button::new("timeframe", tr!("Timeframe"))
-        .label(input.timeframe.label())
         .chevron()
         .with_menu(Menu::Timeframe);
-    timeframe.keep_label = true;
-    timeframe.weight = SEMIBOLD;
+    if !input.favorites.contains(&input.timeframe) {
+        timeframe = timeframe.label(input.timeframe.label());
+        timeframe.keep_label = true;
+        timeframe.weight = SEMIBOLD;
+    }
     timeframe.access = Some(tr!(
         "Timeframe: {timeframe}. Choose another",
         timeframe = input.timeframe.description()
@@ -609,7 +611,8 @@ mod tests {
     fn input<'a>(layouts: &'a [(u64, String)], focused: bool) -> ToolbarInput<'a> {
         ToolbarInput {
             timeframe: Timeframe::DAY_1,
-            pinned: &[],
+            favorites: &[],
+            custom_timeframes: &[],
             sources: &[DataSource::Binance],
             layout_name: "Morning",
             unsaved: false,
@@ -888,7 +891,7 @@ mod tests {
     }
 
     #[test]
-    fn one_button_names_the_timeframe_at_every_width() {
+    fn an_unstarred_current_timeframe_stays_on_the_dropdown() {
         let layouts = Vec::new();
         let mut input = input(&layouts, true);
         input.timeframe = Timeframe::HOUR_4;
@@ -899,7 +902,7 @@ mod tests {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        assert_eq!(labelled.len(), 1, "one button, not a row of them");
+        assert_eq!(labelled.len(), 1);
         assert_eq!(labelled[0].label.as_deref(), Some("4h"));
         assert!(labelled[0].chevron && labelled[0].keep_label);
         // It keeps its text when the other labels go, so it is as wide as text and chevron.
@@ -908,6 +911,37 @@ mod tests {
             let (_, narrow) = timeframe_button(&input, width);
             assert_eq!(narrow, wide, "at {width}");
         }
+    }
+
+    #[test]
+    fn favorites_are_sorted_and_the_current_one_survives_overflow() {
+        let mut input = input(&[], true);
+        let favorites: Vec<_> = (1..=30)
+            .map(|seconds| Timeframe::new(seconds, crate::model::TimeUnit::Second).unwrap())
+            .chain([Timeframe::HOUR_4])
+            .collect();
+        input.favorites = &favorites;
+        input.timeframe = Timeframe::HOUR_4;
+        let shown = |width| {
+            let (_, buttons) = layout_at(&input, width);
+            buttons
+                .into_iter()
+                .filter_map(|(_, _, action)| match action {
+                    Some(ToolbarAction::Timeframe(TimeframePick::Chart(timeframe))) => {
+                        Some(timeframe)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(shown(1800.0), favorites);
+        let narrow = shown(960.0);
+        assert!(narrow.len() < favorites.len());
+        assert_eq!(narrow.last(), Some(&input.timeframe));
+        assert!(narrow.windows(2).all(|pair| pair[0] < pair[1]));
+        timeframe_button(&input, 960.0);
+        let target = ToolbarAction::Timeframe(TimeframePick::Chart(Timeframe::SECOND_1));
+        assert_eq!(click_on(&input, 1800.0, target), [target]);
     }
 
     /// One frame of the bar with `events`, run on `ctx` at `time`.
@@ -975,24 +1009,30 @@ mod tests {
     }
 
     #[test]
-    fn a_timeframe_typed_in_the_picker_asks_to_chart_it() {
+    fn a_timeframe_typed_in_the_picker_asks_to_add_and_chart_it() {
         let layouts = Vec::new();
         let input = input(&layouts, true);
         let custom = Timeframe::new(22, crate::model::TimeUnit::Minute).unwrap();
         assert_eq!(
             through_the_picker(&input, "22m", egui::Modifiers::NONE),
-            vec![ToolbarAction::SetTimeframe(custom)]
+            vec![ToolbarAction::Timeframe(TimeframePick::AddCustom {
+                timeframe: custom,
+                favorite: false
+            })]
         );
     }
 
     #[test]
-    fn shift_return_in_the_picker_asks_to_chart_and_pin_it() {
+    fn shift_return_in_the_picker_asks_to_add_chart_and_star_it() {
         let layouts = Vec::new();
         let input = input(&layouts, true);
-        let custom = Timeframe::new(3, crate::model::TimeUnit::Hour).unwrap();
+        let custom = Timeframe::new(22, crate::model::TimeUnit::Minute).unwrap();
         assert_eq!(
-            through_the_picker(&input, "3h", egui::Modifiers::SHIFT),
-            vec![ToolbarAction::PinTimeframe(custom)]
+            through_the_picker(&input, "22m", egui::Modifiers::SHIFT),
+            vec![ToolbarAction::Timeframe(TimeframePick::AddCustom {
+                timeframe: custom,
+                favorite: true
+            })]
         );
     }
 
@@ -1157,6 +1197,7 @@ mod tests {
         ];
         for (name, width, tweak, hover) in cases {
             let mut input = input(&layouts, true);
+            input.favorites = &crate::store::timeframe_favorites::DEFAULT;
             tweak(&mut input);
             let mut screen = Screen::new(vec2(width, HEIGHT));
             let events = hover
@@ -1226,7 +1267,7 @@ mod tests {
     }
 
     /// Pictures of the timeframe picker in both themes: the button closed, the popover open on
-    /// the current timeframe, with a typed one, with text that is none, with a pinned chip and
+    /// the current timeframe, with a typed one, with text that is none, with a saved custom favorite and
     /// with the warning for a chart whose source cannot draw the highlighted timeframe.
     #[test]
     #[ignore = "writes images for a person to look at"]
@@ -1238,19 +1279,19 @@ mod tests {
         }
         let _theme = theme::RestoreDefaultTheme;
         let layouts = vec![(1, "Morning".to_owned())];
-        let pinned = [Timeframe::new(22, TimeUnit::Minute).unwrap()];
-        let width = 700.0;
-        // (name, pinned, sources, text typed into the field; `None` leaves the popover closed)
+        let custom = [Timeframe::new(22, TimeUnit::Minute).unwrap()];
+        let width = 960.0;
+        // (name, custom, sources, text typed into the field; `None` leaves the popover closed)
         type Case<'a> = (&'a str, &'a [Timeframe], &'a [DataSource], Option<&'a str>);
         let cases: [Case; 6] = [
             ("closed", &[], &[DataSource::Binance], None),
             ("open", &[], &[DataSource::Binance], Some("")),
             ("typed", &[], &[DataSource::Binance], Some("22m")),
-            ("error", &[], &[DataSource::Binance], Some("30s")),
-            ("pinned", &pinned, &[DataSource::Binance], Some("")),
+            ("error", &[], &[DataSource::Binance], Some("60s")),
+            ("favorite", &custom, &[DataSource::Binance], Some("")),
             (
                 "warning",
-                &pinned,
+                &custom,
                 &[DataSource::Binance, DataSource::CoinGecko],
                 Some("1m"),
             ),
@@ -1259,10 +1300,14 @@ mod tests {
             ("dark", theme::AppTheme::Dark),
             ("light", theme::AppTheme::Light),
         ] {
-            for (name, pinned, sources, typed) in cases {
+            for (name, custom, sources, typed) in cases {
                 let mut input = input(&layouts, true);
                 input.timeframe = Timeframe::HOUR_1;
-                input.pinned = pinned;
+                let mut favorites = crate::store::timeframe_favorites::DEFAULT.to_vec();
+                favorites.extend(custom);
+                favorites.sort_unstable();
+                input.favorites = &favorites;
+                input.custom_timeframes = custom;
                 input.sources = sources;
                 let height = if typed.is_some() { 520.0 } else { HEIGHT };
                 let mut screen = Screen::new(vec2(width, height));

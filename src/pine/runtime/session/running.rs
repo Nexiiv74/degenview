@@ -398,6 +398,7 @@ impl Session {
         VisualOutput {
             overlay: self.program.declaration.overlay,
             bar_count,
+            source_bars: None,
             plots: sorted_by_id(&w.plots)
                 .into_iter()
                 .map(|mut plot| {

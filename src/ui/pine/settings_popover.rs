@@ -15,13 +15,12 @@ use crate::ui::icons::Icon;
 use crate::ui::kit::popover;
 use crate::ui::kit::{self, SEMIBOLD};
 use crate::ui::theme;
-use eframe::egui::{Align, Context, Id, Layout, Rect, ScrollArea, Ui};
+use eframe::egui::{self, Align, Context, Id, Layout, Rect, ScrollArea, Ui, vec2};
 use std::collections::HashMap;
 
-const WIDTH: f32 = 440.0;
-const PADDING: i8 = 16;
-/// Swift's `ScrollView.frame(maxHeight:)`.
-const MAX_PAGE_HEIGHT: f32 = 320.0;
+const WIDTH: f32 = 520.0;
+const PADDING: i8 = 14;
+const MAX_PAGE_HEIGHT: f32 = 520.0;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Page {
@@ -92,53 +91,79 @@ impl PineSettingsPopover {
     pub fn show(&mut self, ctx: &Context) -> Outcome {
         let id = Id::new(("pine-settings-popover", self.chart_id, self.instance_id));
         let mut outcome = Outcome::Open;
-        let content_width = WIDTH - 2.0 * f32::from(PADDING) - 2.0;
-        let dismissed = popover::show(ctx, id, self.anchor, WIDTH, PADDING, true, |ui| {
+        let window = ctx.content_rect();
+        let width = (window.width() - 16.0).clamp(100.0, WIDTH);
+        let content_width = width - 2.0 * f32::from(PADDING) - 2.0;
+        let side_height =
+            (self.anchor.top() - window.top()).max(window.bottom() - self.anchor.bottom());
+        let page_height = (side_height - 144.0).clamp(64.0, MAX_PAGE_HEIGHT);
+        let dismissed = popover::show(ctx, id, self.anchor, width, PADDING, true, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            ui.label(kit::text(
-                &self.title,
-                kit::size::BODY + 1.0,
-                SEMIBOLD,
-                theme::text_primary(),
-            ));
-            ui.add_space(12.0);
+            let close = ui
+                .allocate_ui_with_layout(
+                    vec2(content_width, 26.0),
+                    Layout::right_to_left(Align::Center),
+                    |ui| {
+                        let (rect, _) =
+                            ui.allocate_exact_size(vec2(24.0, 24.0), egui::Sense::hover());
+                        let close = kit::hover_button(
+                            ui,
+                            rect,
+                            id.with("close"),
+                            Icon::Xmark,
+                            tr!("Close"),
+                            true,
+                            true,
+                        )
+                        .clicked();
+                        ui.add_space(6.0);
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(
+                                egui::Label::new(kit::text(
+                                    &self.title,
+                                    kit::size::HEADLINE,
+                                    SEMIBOLD,
+                                    theme::text_primary(),
+                                ))
+                                .truncate(),
+                            );
+                        });
+                        close
+                    },
+                )
+                .inner;
+            ui.add_space(8.0);
             // Only a script with both kinds of setting gets the page switcher; one with a single
             // kind opens straight on it.
             self.page = self.visible_page();
             if self.has_inputs() && self.has_style() {
-                // The app's icon tab bar: a tall track with a raised plate under the page in view,
-                // and how many settings each page holds.
-                kit::tab_bar(
+                kit::segmented(
                     ui,
                     id.with("page"),
-                    &[
-                        kit::TabItem {
-                            value: Page::Inputs,
-                            title: tr!("Inputs"),
-                            icon: Icon::Sliders,
-                            count: self.schema.inputs.len(),
-                        },
-                        kit::TabItem {
-                            value: Page::Style,
-                            title: tr!("Style"),
-                            icon: Icon::Palette,
-                            count: self.rows.len(),
-                        },
-                    ],
+                    &[(Page::Inputs, tr!("Inputs")), (Page::Style, tr!("Style"))],
                     &mut self.page,
                 );
-                ui.add_space(12.0);
+                ui.add_space(8.0);
             }
-            ScrollArea::vertical()
-                .id_salt(("pine-settings-page", self.page as u8))
-                .max_height(MAX_PAGE_HEIGHT)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    ui.set_width(content_width);
-                    self.page_content(ui);
-                });
-            ui.add_space(12.0);
-            outcome = self.footer(ui);
+            kit::divider(ui);
+            ui.add_space(8.0);
+            ui.scope(|ui| {
+                kit::scroll::keep_bars_visible(ui);
+                ScrollArea::vertical()
+                    .id_salt(("pine-settings-page", self.page as u8))
+                    .max_height(page_height)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| self.page_content(ui));
+            });
+            ui.add_space(8.0);
+            kit::divider(ui);
+            ui.add_space(8.0);
+            ui.set_min_width(content_width);
+            outcome = if close {
+                Outcome::Cancel
+            } else {
+                self.footer(ui)
+            };
         });
         if dismissed {
             return Outcome::Cancel;
@@ -181,18 +206,25 @@ impl PineSettingsPopover {
                 }
             }
             Page::Inputs => {
-                for edit in inputs::cards(ui, &self.schema, &self.inputs) {
+                for edit in inputs::compact(ui, &self.schema, &self.inputs) {
                     inputs::apply_edit(&mut self.inputs, &self.schema, edit);
                 }
             }
         }
     }
 
-    /// "Reset Style" on the Style page, then Cancel and Apply at the trailing edge.
+    /// Reset the current page's draft or commit both pages together.
     fn footer(&mut self, ui: &mut Ui) -> Outcome {
         let mut outcome = Outcome::Open;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
+            if self.page == Page::Inputs
+                && self.has_inputs()
+                && kit::push_button(ui, None, tr!("Reset to Defaults"), !self.inputs.is_empty())
+                    .clicked()
+            {
+                self.inputs.clear();
+            }
             if self.page == Page::Style
                 && kit::push_button(ui, None, tr!("Reset Style"), !self.style.is_empty()).clicked()
             {
@@ -352,7 +384,21 @@ mod tests {
         if gallery_dir().is_none() {
             return;
         }
-        let source = "//@version=5\nindicator(\"Squeeze Momentum\")\nlen = input.int(20, \"Length\")\nmult = input.float(2.0, \"Multiplier\")\nplot(close)";
+        let source = r#"//@version=6
+indicator("Market Levels")
+enabled = input.bool(true, "Show levels", group="Support and resistance")
+strength = input.int(10, "Strength", group="Support and resistance", inline="resistance")
+width = input.float(2.5, "Zone width", group="Support and resistance", inline="support")
+res = input.color(#8459B266, "Resistance", group="Support and resistance", inline="resistance")
+sup = input.color(#3189A966, "Support", group="Support and resistance", inline="support")
+res_border = input.color(#8459B2, "Outline", group="Support and resistance", inline="resistance")
+sup_border = input.color(#3189A9, "Outline", group="Support and resistance", inline="support")
+daily = input.bool(true, "Daily", group="Previous opens", inline="opens")
+weekly = input.bool(false, "Weekly", group="Previous opens", inline="opens")
+monthly = input.bool(false, "Monthly", group="Previous opens", inline="opens")
+yearly = input.bool(false, "Yearly", group="Previous opens", inline="opens")
+plot(close)
+"#;
         for (name, page) in [
             ("popover-inputs", Page::Inputs),
             ("popover-style", Page::Style),

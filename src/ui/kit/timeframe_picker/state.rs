@@ -1,7 +1,6 @@
 //! What the field holds and which timeframe it points at. Pure: no drawing.
 
 use crate::model::{Timeframe, TimeframeParseError};
-use eframe::egui::Pos2;
 
 /// The field's text, read as a timeframe.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -27,13 +26,13 @@ impl Typed {
 #[derive(Clone, Debug, Default)]
 pub(super) struct State {
     pub(super) query: String,
-    /// A chip the arrow keys moved to; typing takes the choice back to what the text says.
+    /// The toolbar can shift when a star is edited. Keep this menu under its opening point.
+    pub(super) anchor: Option<eframe::egui::PopupAnchor>,
+    /// The interval the arrow keys moved to; typing returns to what the field says.
     pub(super) moved: Option<Timeframe>,
     /// The field has been given the keyboard once; after that it keeps it or loses it as the
     /// person decides.
     pub(super) focused_once: bool,
-    /// The pinned chip whose Unpin menu is open, and where the menu was asked for.
-    pub(super) unpin: Option<(Timeframe, Pos2)>,
 }
 
 impl State {

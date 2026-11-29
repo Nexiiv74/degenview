@@ -2,6 +2,7 @@
 //! and visual output, ported from `Pine/Model/*` + `PineCompiledProgram`.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::model::Kline;
 use crate::pine::outputs::{
@@ -206,6 +207,9 @@ pub struct VisualOutput {
     pub overlay: bool,
     /// Number of bars the script ran over.
     pub bar_count: usize,
+    /// Candle snapshot used by the chart worker for this result. The painter needs it
+    /// while the live chart is already showing a different snapshot.
+    pub source_bars: Option<Arc<Vec<Kline>>>,
     pub plots: Vec<PlotOutput>,
     pub hlines: Vec<HorizontalLine>,
     pub markers: Vec<MarkerOutput>,
@@ -255,6 +259,7 @@ impl VisualOutput {
         let mut forced = Self {
             overlay: true,
             bar_count: self.bar_count,
+            source_bars: self.source_bars.clone(),
             behind_chart: false,
             ..Self::default()
         };

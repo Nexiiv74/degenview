@@ -5,6 +5,7 @@ use super::{ChartWorkspace, WorkspaceAction};
 use crate::i18n::tr;
 use crate::model::{ChartType, DataSource, Timeframe};
 use crate::ui::chart::settings::ChartSettingsState;
+use crate::ui::kit::timeframe_picker::TimeframePick;
 use crate::ui::workspace::layout_prompts::NamePrompt;
 use crate::ui::workspace::toolbar::{self, ToolbarAction};
 use eframe::egui;
@@ -43,11 +44,7 @@ impl ChartWorkspace {
         };
         let snapshot_shortcut =
             |action| crate::ui::shortcut::snapshot(action).map(|shortcut| shortcut.label());
-        let pinned = self
-            .store
-            .lock()
-            .map(|store| store.pinned_timeframes_cached())
-            .unwrap_or_default();
+        let timeframes = crate::lock::lock(&self.store).timeframe_preferences_cached();
         let sources: Vec<DataSource> = self
             .charts
             .iter()
@@ -56,7 +53,8 @@ impl ChartWorkspace {
             .collect();
         let input = toolbar::ToolbarInput {
             timeframe: self.timeframe,
-            pinned: &pinned,
+            favorites: &timeframes.favorites,
+            custom_timeframes: &timeframes.custom,
             sources: &sources,
             layout_name: self.layout.active_view_name().unwrap_or(tr!("Unnamed")),
             // Autosave keeps a layout clean in the user's eyes: "(unsaved)" only shows while
@@ -99,12 +97,7 @@ impl ChartWorkspace {
         };
         for action in toolbar::show(ui, &input) {
             match action {
-                ToolbarAction::SetTimeframe(timeframe) => self.set_timeframe(timeframe, ctx),
-                ToolbarAction::PinTimeframe(timeframe) => {
-                    self.pin_timeframe(timeframe);
-                    self.set_timeframe(timeframe, ctx);
-                }
-                ToolbarAction::UnpinTimeframe(timeframe) => self.unpin_timeframe(timeframe),
+                ToolbarAction::Timeframe(pick) => self.pick_timeframe(pick, ctx),
                 ToolbarAction::OpenSymbolSearch => self.open_symbol_picker(),
                 ToolbarAction::SaveLayout => save_clicked = true,
                 ToolbarAction::CopyLayout => copy_clicked = true,
@@ -172,17 +165,26 @@ impl ChartWorkspace {
         }
     }
 
-    /// Keeps a custom timeframe among the picker's chips (a preset or a pinned one changes
-    /// nothing). A preference: a write that fails leaves the chip out.
-    fn pin_timeframe(&self, timeframe: Timeframe) {
-        if let Ok(store) = self.store.lock() {
-            let _ = store.pin_timeframe(timeframe);
-        }
-    }
-
-    fn unpin_timeframe(&self, timeframe: Timeframe) {
-        if let Ok(store) = self.store.lock() {
-            let _ = store.unpin_timeframe(timeframe);
+    fn pick_timeframe(&mut self, pick: TimeframePick, ctx: &egui::Context) {
+        match pick {
+            TimeframePick::Chart(timeframe) => self.set_timeframe(timeframe, ctx),
+            TimeframePick::ChartAndFavorite(timeframe) => {
+                let _ = crate::lock::lock(&self.store).set_timeframe_favorite(timeframe, true);
+                self.set_timeframe(timeframe, ctx);
+            }
+            TimeframePick::AddCustom {
+                timeframe,
+                favorite,
+            } => {
+                let _ = crate::lock::lock(&self.store).add_custom_timeframe(timeframe, favorite);
+                self.set_timeframe(timeframe, ctx);
+            }
+            TimeframePick::SetFavorite {
+                timeframe,
+                favorite,
+            } => {
+                let _ = crate::lock::lock(&self.store).set_timeframe_favorite(timeframe, favorite);
+            }
         }
     }
 
@@ -242,18 +244,25 @@ mod tests {
     }
 
     #[test]
-    fn pinning_and_unpinning_change_the_shared_list_and_presets_never_join_it() {
-        use crate::model::{TimeUnit, Timeframe};
-        let workspace = empty_workspace(1);
-        let pinned = |workspace: &super::ChartWorkspace| {
-            workspace.store.lock().unwrap().pinned_timeframes_cached()
-        };
-        let custom = Timeframe::new(22, TimeUnit::Minute).unwrap();
-        workspace.pin_timeframe(custom);
-        workspace.pin_timeframe(Timeframe::HOUR_4);
-        assert_eq!(*pinned(&workspace), [custom]);
-        workspace.unpin_timeframe(custom);
-        assert!(pinned(&workspace).is_empty());
+    fn editing_a_star_updates_the_shared_list_without_switching_the_chart() {
+        use crate::model::Timeframe;
+        use crate::ui::kit::timeframe_picker::TimeframePick;
+        let mut workspace = empty_workspace(1);
+        let timeframe = Timeframe::SECOND_5;
+        let original = workspace.timeframe;
+        let ctx = eframe::egui::Context::default();
+        for favorite in [true, false] {
+            workspace.pick_timeframe(
+                TimeframePick::SetFavorite {
+                    timeframe,
+                    favorite,
+                },
+                &ctx,
+            );
+            let intervals = crate::lock::lock(&workspace.store).timeframe_preferences_cached();
+            assert_eq!(intervals.favorites.contains(&timeframe), favorite);
+            assert_eq!(workspace.timeframe, original);
+        }
     }
 
     #[test]

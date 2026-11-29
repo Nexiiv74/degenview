@@ -9,6 +9,9 @@ See [chart types](../chart-types.md), [chart canvas](../chart-canvas.md), and
 frame it hands `host::pine::chart::ChartRuns` the bars it draws (the constructed ones for a
 price-based type), and gets the styled outputs back in draw order; status, failures, logs and the
 busy state are read from the same host. A snapshot reads the last outputs without starting a run.
+Each chart worker returns the candle snapshot it evaluated with its visual output. The painter
+matches those candles to the current chart, so new bars or repaired history cannot shift older
+script values and drawings while a replacement result is pending.
 Script alerts run over `subscription::ChartRun::feed`, given the card's `construction`.
 
 ## Canvas and templates

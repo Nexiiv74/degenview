@@ -154,8 +154,9 @@ impl PineWorker {
                 };
                 let result = match &mut engine {
                     WorkerEngine::Ready(controller) => {
-                        let update =
+                        let mut update =
                             controller.update(&request.bars, request.visible_range, request.now_ms);
+                        update.output.source_bars = Some(Arc::clone(&request.bars));
                         WorkerResult {
                             generation: request.generation,
                             output: update.output,

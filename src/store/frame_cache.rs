@@ -9,7 +9,7 @@
 
 use super::Store;
 use super::chart::template::default_look::DefaultTemplate;
-use crate::model::Timeframe;
+use super::timeframe_favorites::TimeframePreferences;
 use crate::model::alert::pine::PineAlertSubscription;
 use crate::model::drawings::favorites::{BarPrefs, Favorite};
 use crate::model::webhook::WebhookEndpoint;
@@ -103,8 +103,8 @@ pub(crate) struct FrameCaches {
     muted_alerts: ChangeCached<HashSet<u64>>,
     /// `(delivered, attempted)` per alert event, for the Alerts window's history chips.
     webhook_summaries: ChangeCachedMap<u64, Option<(usize, usize)>>,
-    /// The timeframe picker's pinned list, which every chart toolbar and Pine Studio bar shows.
-    pinned_timeframes: ChangeCached<Vec<Timeframe>>,
+    /// The shared timeframe row and picker catalog.
+    timeframe_preferences: ChangeCached<TimeframePreferences>,
     /// The starred drawing tools and cursors, which every flyout row, the cursor menu and the
     /// favorites bar show.
     drawing_favorites: ChangeCached<Vec<Favorite>>,
@@ -150,11 +150,11 @@ impl Store {
             .get(self.change_stamp(), || self.muted_alerts())
     }
 
-    /// `pinned_timeframes`, read again only after a write.
-    pub fn pinned_timeframes_cached(&self) -> Arc<Vec<Timeframe>> {
+    /// The timeframe row and custom catalog, read again only after a write.
+    pub fn timeframe_preferences_cached(&self) -> Arc<TimeframePreferences> {
         self.frame_caches
-            .pinned_timeframes
-            .get(self.change_stamp(), || self.pinned_timeframes())
+            .timeframe_preferences
+            .get(self.change_stamp(), || self.timeframe_preferences())
     }
 
     /// `drawing_favorites`, read again only after a write.

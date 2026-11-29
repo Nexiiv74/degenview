@@ -278,6 +278,7 @@ pub(super) fn draw_script_pane(
     price_plot: Rect,
     pine: &VisualOutput,
     shown: &[Kline],
+    chart: &[Kline],
     tail: usize,
     slot_width: f32,
     x_for_index: &dyn Fn(i64) -> f32,
@@ -324,6 +325,7 @@ pub(super) fn draw_script_pane(
     let layer = PineLayer {
         pine,
         candles: shown,
+        chart,
         tail,
         in_pane: true,
         plot,

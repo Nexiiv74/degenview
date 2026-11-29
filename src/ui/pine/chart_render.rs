@@ -5,8 +5,8 @@
 //!
 //! The caller owns the chart's coordinate system and hands it in as two closures: where a visible
 //! candle slot sits horizontally (slots may be negative or past the last candle, for drawings
-//! anchored outside the view) and where a price sits vertically. Per-bar series are right-aligned
-//! with the candles; drawing objects carry absolute `bar_index` coordinates.
+//! anchored outside the view) and where a price sits vertically. Both series and drawing objects
+//! use the candle snapshot that the script evaluated.
 //!
 //! Filled shapes are triangle meshes (egui's polygon fill assumes convex shapes): quad strips for
 //! fills and areas, and a fan from the centroid for closed polylines, which is exact for convex and
@@ -22,9 +22,9 @@ use crate::pine::outputs::{
 use crate::pine::strategy::StrategyReport;
 use crate::ui::chart::series::{WICK_WIDTH, candle_half_width, snap_candle, snap_rows};
 use crate::ui::pine::geometry::{
-    self as geometry, LabelGlyph, LabelShape, arrowhead, arrowheads, block_font_size,
-    box_text_placement, candle_index_for_bar, dash_pattern, extended_line, faded, is_visible,
-    label_font_size, label_layout, polyline_points, rgba, series_index, shape_radius,
+    self as geometry, BarAlignment, LabelGlyph, LabelShape, arrowhead, arrowheads, block_font_size,
+    box_text_placement, dash_pattern, extended_line, faded, is_visible, label_font_size,
+    label_layout, polyline_points, rgba, shape_radius,
 };
 use eframe::egui::{
     self, Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, Vec2,
@@ -83,9 +83,9 @@ pub fn hover_targets_in_order(
 
 pub struct PineLayer<'a> {
     pub pine: &'a VisualOutput,
-    /// The candles in view; per-bar series are right-aligned with these, ending `tail` bars before
-    /// the last one when the chart is scrolled back.
+    /// The candles in view, and the whole candle series they were cut from.
     pub candles: &'a [Kline],
+    pub chart: &'a [Kline],
     /// How many bars lie after the last one in view.
     pub tail: usize,
     /// In its own pane there are no candles to anchor `abovebar` / `belowbar` markers to.
@@ -105,6 +105,7 @@ pub struct PineLayer<'a> {
 /// call that gave the bar a colour (not `na`) wins.
 pub fn bar_color_at(
     pine: &VisualOutput,
+    chart: &[Kline],
     count: usize,
     tail: usize,
     index: usize,
@@ -113,7 +114,8 @@ pub fn bar_color_at(
         .iter()
         .rev()
         .find_map(|series| {
-            series_index(series.colors.len(), count + tail, index)
+            BarAlignment::new(pine, chart, count, tail)
+                .series_slot(series.colors.len(), index)
                 .and_then(|slot| series.colors[slot])
         })
         .map(rgba)
@@ -206,9 +208,15 @@ impl PineLayer<'_> {
         self.candles.len()
     }
 
+    fn alignment(&self) -> BarAlignment<'_> {
+        BarAlignment::new(self.pine, self.chart, self.count(), self.tail)
+    }
+
     /// The value of a per-bar series at visible candle `i`.
     fn visible<'s, T>(&self, series: &'s [T], i: usize) -> Option<&'s T> {
-        series_index(series.len(), self.count() + self.tail, i).map(|k| &series[k])
+        self.alignment()
+            .series_slot(series.len(), i)
+            .map(|k| &series[k])
     }
 
     fn visible_opt<T: Copy>(&self, series: &[Option<T>], i: usize) -> Option<T> {
@@ -216,11 +224,7 @@ impl PineLayer<'_> {
     }
 
     fn x_bar(&self, bar: i64) -> f32 {
-        (self.x_for_index)(candle_index_for_bar(
-            bar,
-            self.pine.bar_count.saturating_sub(self.tail),
-            self.count(),
-        ))
+        (self.x_for_index)(self.alignment().drawing_slot(bar))
     }
 
     fn x_at(&self, i: usize) -> f32 {
@@ -238,7 +242,7 @@ impl PineLayer<'_> {
     /// `barcolor()` for the candle at `index`, if the script set one.
     #[cfg(test)]
     pub fn bar_color(&self, index: usize) -> Option<Color32> {
-        bar_color_at(self.pine, self.count(), self.tail, index)
+        bar_color_at(self.pine, self.chart, self.count(), self.tail, index)
     }
 
     /// Everything the script draws on the chart, behind the candles: `behind_chart`, or the user
@@ -955,12 +959,8 @@ impl PineLayer<'_> {
                 self.plot.min.y + MARKER_OFFSET
             });
         }
-        let slot = geometry::candle_index_for_bar(
-            label.x,
-            self.pine.bar_count.saturating_sub(self.tail),
-            self.count(),
-        );
-        let candle = self.candles.get(usize::try_from(slot).ok()?)?;
+        let slot = self.alignment().candle_slot(label.x)?;
+        let candle = self.candles.get(slot)?;
         Some(if below {
             self.y(candle.low) + MARKER_OFFSET
         } else {
@@ -1154,9 +1154,12 @@ impl PineLayer<'_> {
     }
 
     fn draw_trades(&self, painter: &Painter, report: &StrategyReport) {
-        let end = self.pine.bar_count.saturating_sub(self.tail);
-        let first = end.saturating_sub(self.count());
-        let visible = |bar: usize| bar >= first && bar < end;
+        let alignment = self.alignment();
+        let visible = |bar: usize| {
+            alignment
+                .candle_slot(bar as i64)
+                .is_some_and(|slot| slot < self.count())
+        };
         let point = |bar: usize, price: f64| self.point_bar(bar as i64, price);
         let (win, loss) = (rgba(WIN_COLOR), rgba(LOSS_COLOR));
         for trade in report
@@ -1589,6 +1592,62 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn a_break_marker_stays_on_its_candle_while_pine_waits_for_the_new_bar() {
+        let chart = candles(4);
+        let mut output = VisualOutput {
+            bar_count: 3,
+            source_bars: Some(std::sync::Arc::new(chart[..3].to_vec())),
+            ..empty()
+        };
+        output.markers.push(MarkerOutput {
+            id: 0,
+            kind: MarkerKind::Shape,
+            title: Some("Bullish break".into()),
+            values: vec![false, false, true],
+            character: None,
+            color: 0xFF00_00FF,
+            location: MarkerLocation::BelowBar,
+            style: MarkerShape::Xcross,
+            prices: Vec::new(),
+            colors: Vec::new(),
+            size: Size::Tiny,
+            texts: Vec::new(),
+            text_colors: Vec::new(),
+            offset: 0,
+            show_last: None,
+            display: DISPLAY_PANE,
+            force_overlay: false,
+        });
+        let before = layer(&output, &chart[..3], &x_of, &y_of);
+        let pending = layer(&output, &chart, &x_of, &y_of);
+        let drawn = shapes_of(|painter| before.draw_markers(painter));
+        assert!(!drawn.is_empty());
+        assert_eq!(drawn, shapes_of(|painter| pending.draw_markers(painter)));
+        assert_eq!(pending.visible(&output.markers[0].values, 2), Some(&true));
+        assert_eq!(pending.visible(&output.markers[0].values, 3), None);
+        assert_eq!(pending.x_bar(2), x_of(2));
+
+        let mut scrolled = layer(&output, &chart[1..3], &x_of, &y_of);
+        scrolled.chart = &chart;
+        scrolled.tail = 1;
+        assert_eq!(scrolled.visible(&output.markers[0].values, 1), Some(&true));
+        assert_eq!(scrolled.x_bar(2), x_of(1));
+
+        // A delayed candle may be inserted inside a history refresh.
+        let new_chart = candles(5);
+        let previous = vec![
+            new_chart[0].clone(),
+            new_chart[2].clone(),
+            new_chart[3].clone(),
+        ];
+        output.source_bars = Some(std::sync::Arc::new(previous));
+        let repaired = layer(&output, &new_chart, &x_of, &y_of);
+        assert_eq!(repaired.visible(&output.markers[0].values, 1), None);
+        assert_eq!(repaired.visible(&output.markers[0].values, 3), Some(&true));
+        assert_eq!(repaired.x_bar(2), x_of(3));
+    }
+
     fn plot_output(values: Vec<Option<f64>>, style: PlotStyle) -> PlotOutput {
         PlotOutput {
             id: 0,
@@ -1636,6 +1695,7 @@ mod tests {
         PineLayer {
             pine,
             candles,
+            chart: candles,
             tail: 0,
             in_pane: false,
             plot: Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(200.0, 100.0)),
@@ -2625,18 +2685,18 @@ mod tests {
         }
         let red = rgba(0xFF00_00FF);
         let green = rgba(0x00FF_00FF);
-        assert_eq!(bar_color_at(&output, 5, 0, 0), Some(red));
+        assert_eq!(bar_color_at(&output, &[], 5, 0, 0), Some(red));
         assert_eq!(
-            bar_color_at(&output, 5, 0, 1),
+            bar_color_at(&output, &[], 5, 0, 1),
             Some(green),
             "the later call wins"
         );
         assert_eq!(
-            bar_color_at(&output, 5, 0, 2),
+            bar_color_at(&output, &[], 5, 0, 2),
             None,
             "na on every call: the default"
         );
-        assert_eq!(bar_color_at(&output, 5, 0, 4), Some(rgba(0x0000_FFFF)));
+        assert_eq!(bar_color_at(&output, &[], 5, 0, 4), Some(rgba(0x0000_FFFF)));
     }
 
     #[test]
@@ -2650,9 +2710,9 @@ mod tests {
             show_last: None,
         });
         // Three bars in view, the two newest off screen to the right: bars 0..3.
-        assert_eq!(bar_color_at(&output, 3, 2, 0), Some(rgba(0xFF00_00FF)));
+        assert_eq!(bar_color_at(&output, &[], 3, 2, 0), Some(rgba(0xFF00_00FF)));
         // Showing the newest three: bars 2..5.
-        assert_eq!(bar_color_at(&output, 3, 0, 2), Some(rgba(0x00FF_00FF)));
+        assert_eq!(bar_color_at(&output, &[], 3, 0, 2), Some(rgba(0x00FF_00FF)));
         let candles = candles(3);
         let (x, y) = (x_of as fn(i64) -> f32, y_of as fn(f64) -> f32);
         let mut scrolled = layer(&output, &candles, &x, &y);

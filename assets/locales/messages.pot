@@ -684,6 +684,10 @@ msgstr ""
 msgid "Add context to the chart without changing its underlying data."
 msgstr ""
 
+#: src/ui/kit/timeframe_picker/mod.rs
+msgid "Add custom timeframe…"
+msgstr ""
+
 #: src/pine_studio/debug/panel/lists.rs
 msgid "Add expression, e.g. close - open"
 msgstr ""
@@ -840,6 +844,14 @@ msgstr ""
 
 #: src/ui/chart/symbol_picker/mod.rs
 msgid "Add {market} to {list}"
+msgstr ""
+
+#: src/ui/kit/timeframe_picker/mod.rs
+msgid "Add {timeframe}"
+msgstr ""
+
+#: src/ui/kit/timeframe_picker/mod.rs
+msgid "Add {timeframe} to favorites"
 msgstr ""
 
 #: src/ui/webhook/picker.rs
@@ -4461,7 +4473,7 @@ msgstr ""
 msgid "Day closes up"
 msgstr ""
 
-#: src/ui/kit/timeframe_picker/grid.rs
+#: src/ui/kit/timeframe_picker/catalog.rs
 msgid "Days and up"
 msgstr ""
 
@@ -7041,7 +7053,7 @@ msgstr ""
 msgid "Hourly candles"
 msgstr ""
 
-#: src/ui/kit/timeframe_picker/grid.rs
+#: src/ui/kit/timeframe_picker/catalog.rs
 msgid "Hours"
 msgstr ""
 
@@ -8805,7 +8817,7 @@ msgstr ""
 msgid "Minute"
 msgstr ""
 
-#: src/ui/kit/timeframe_picker/grid.rs
+#: src/ui/kit/timeframe_picker/catalog.rs
 msgid "Minutes"
 msgstr ""
 
@@ -12065,6 +12077,10 @@ msgstr[1] ""
 msgid "Remove {name} from this chart"
 msgstr ""
 
+#: src/ui/kit/timeframe_picker/mod.rs
+msgid "Remove {timeframe} from favorites"
+msgstr ""
+
 #: src/ui/chart/indicator_strip.rs
 msgid "Remove {title}"
 msgstr ""
@@ -13225,7 +13241,7 @@ msgstr ""
 msgid "Second wave X"
 msgstr ""
 
-#: src/ui/kit/timeframe_picker/grid.rs
+#: src/ui/kit/timeframe_picker/catalog.rs
 msgid "Seconds"
 msgstr ""
 
@@ -16796,10 +16812,6 @@ msgstr ""
 
 #: src/service/update/install/mod.rs
 msgid "Unpacking and checking it…"
-msgstr ""
-
-#: src/ui/kit/timeframe_picker/unpin.rs
-msgid "Unpin"
 msgstr ""
 
 #: src/ui/paper/tables.rs

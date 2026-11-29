@@ -353,7 +353,7 @@ impl ChartCard {
         let x_for_index =
             |index: i64| plot.left() + slot_width * (index as f32 + 0.5) + slot_width * lead;
         let y_for = |price: f64| scale.y(price);
-        // Bars lying after the last one shown: the scripts' series are indexed from the end.
+        // Bars lying after the last one shown.
         let tail = bars.len() - view.end;
         let pine_layers: Vec<(PineLayer, bool)> = layout
             .overlay_outputs
@@ -363,6 +363,7 @@ impl ChartCard {
                     PineLayer {
                         pine,
                         candles: shown,
+                        chart: bars,
                         tail,
                         in_pane: false,
                         plot,
@@ -452,10 +453,9 @@ impl ChartCard {
             // The first script that recolours a bar wins it, in the order the scripts were
             // applied.
             let recolour = |index: usize| {
-                layout
-                    .bar_color_outputs
-                    .iter()
-                    .find_map(|pine| chart_render::bar_color_at(pine, shown.len(), tail, index))
+                layout.bar_color_outputs.iter().find_map(|pine| {
+                    chart_render::bar_color_at(pine, bars, shown.len(), tail, index)
+                })
             };
             let bar_color: Option<&dyn Fn(usize) -> Option<Color32>> =
                 (!layout.bar_color_outputs.is_empty()).then_some(&recolour);
@@ -565,6 +565,7 @@ impl ChartCard {
                     plot,
                     pine,
                     shown,
+                    bars,
                     tail,
                     slot_width,
                     &x_for_index,
@@ -665,6 +666,7 @@ impl ChartCard {
                     synthetic: shown_synthetic,
                     previous_close,
                     source_candles: candles,
+                    chart_bars: bars,
                     pine: pine_layers
                         .iter()
                         .map(|(pine_layer, _)| pine_layer.pine)

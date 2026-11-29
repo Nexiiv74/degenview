@@ -9,10 +9,10 @@ use crate::pine_studio::inputs::{color_from_rgba, rgba_from_color};
 use crate::ui::icons::{self, Icon};
 use crate::ui::kit::{self, MEDIUM, REGULAR, size};
 use crate::ui::theme;
-use eframe::egui::{self, Align, Id, Layout, Margin, Rect, Sense, Ui, UiBuilder, vec2};
+use eframe::egui::{self, Align, Id, Layout, Rect, Sense, Ui, UiBuilder, vec2};
 use std::collections::HashMap;
 
-const ROW_HEIGHT: f32 = 36.0;
+const ROW_HEIGHT: f32 = 32.0;
 const GAP: f32 = 10.0;
 const WIDTH_COLUMN: f32 = 78.0;
 const COLOR_COLUMN: f32 = 38.0;
@@ -27,22 +27,15 @@ pub fn show(
 ) -> Option<HashMap<String, String>> {
     let mut next = None;
     let style = StyleOverrides::new(overrides.clone());
-    kit::card_frame(false)
-        .inner_margin(Margin::ZERO)
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            for (index, row) in rows.iter().enumerate() {
-                if index > 0 {
-                    let (line, _) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
-                    ui.painter()
-                        .rect_filled(line, 0.0, theme::with_alpha(theme::separator(), 0.5));
-                }
-                if let Some(edited) = row_view(ui, row, &style, overrides) {
-                    next = Some(edited);
-                }
-            }
-        });
+    ui.spacing_mut().item_spacing.y = 0.0;
+    for (index, row) in rows.iter().enumerate() {
+        if index > 0 {
+            kit::divider(ui);
+        }
+        if let Some(edited) = row_view(ui, row, &style, overrides) {
+            next = Some(edited);
+        }
+    }
     if has_per_bar_rows(rows) {
         ui.add_space(8.0);
         ui.horizontal(|ui| {

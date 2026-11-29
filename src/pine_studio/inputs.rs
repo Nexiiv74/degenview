@@ -285,6 +285,111 @@ pub fn cards(ui: &mut Ui, schema: &InputSchema, values: &InputValues) -> Vec<Inp
     edits
 }
 
+/// Chart settings use compact rows. An inline key is local to its group and its first
+/// occurrence fixes the row's position, even when later declarations join it.
+pub(crate) fn compact(ui: &mut Ui, schema: &InputSchema, values: &InputValues) -> Vec<InputEdit> {
+    use crate::ui::kit::{self, MEDIUM, REGULAR, size};
+
+    let mut edits = Vec::new();
+    ui.spacing_mut().item_spacing.y = 3.0;
+    for (index, (title, inputs)) in groups(schema).into_iter().enumerate() {
+        if index > 0 {
+            ui.add_space(12.0);
+        }
+        if let Some(title) = title {
+            ui.label(kit::text(
+                title,
+                size::CAPTION,
+                MEDIUM,
+                theme::text_secondary(),
+            ));
+            ui.add_space(2.0);
+        }
+        for row in inline_rows(inputs) {
+            let width = ui.available_width();
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 14.0;
+                for input in row {
+                    let title = input.title.as_deref().unwrap_or(&input.id);
+                    let current = values.get(&input.id).unwrap_or(&input.default_value);
+                    let label = kit::text(title, size::BODY, REGULAR, theme::text_primary());
+                    let label_width = kit::galley(
+                        ui,
+                        title,
+                        size::BODY,
+                        REGULAR,
+                        theme::text_primary(),
+                        f32::INFINITY,
+                    )
+                    .size()
+                    .x
+                    .ceil();
+                    let control_width = match (&input.kind, current) {
+                        (_, InputValue::Bool(_)) => 22.0,
+                        (_, InputValue::Color(_)) => 44.0,
+                        (ValueType::Time, _) => 146.0,
+                        (_, InputValue::Int(_) | InputValue::Float(_)) => 92.0,
+                        (_, InputValue::String(_)) if input.control == InputControl::TextArea => {
+                            236.0
+                        }
+                        _ => 156.0,
+                    };
+                    let cell_width = (label_width + control_width + 7.0).min(width);
+                    ui.allocate_ui_with_layout(
+                        vec2(cell_width, 30.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 7.0;
+                            let active = schema.is_active(input, values);
+                            let field = ui.add_enabled_ui(active, |ui| {
+                                if let InputValue::Bool(value) = current {
+                                    let mut checked = *value;
+                                    return ui
+                                        .checkbox(&mut checked, label)
+                                        .changed()
+                                        .then_some(InputValue::Bool(checked));
+                                }
+                                if !title.is_empty() {
+                                    let label_rect =
+                                        vec2((cell_width - control_width - 7.0).max(0.0), 24.0);
+                                    ui.add_sized(label_rect, egui::Label::new(label).truncate());
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    control(ui, input, title, current)
+                                })
+                                .inner
+                            });
+                            if let Some(tooltip) = &input.tooltip {
+                                field.response.on_hover_text(tooltip);
+                            }
+                            if let Some(value) = field.inner {
+                                edits.push(InputEdit::Set(input.id.clone(), value));
+                            }
+                        },
+                    );
+                }
+            });
+        }
+    }
+    edits
+}
+
+fn inline_rows(inputs: Vec<&InputDefinition>) -> Vec<Vec<&InputDefinition>> {
+    let mut indices = HashMap::new();
+    let mut rows = Vec::<Vec<&InputDefinition>>::new();
+    for input in inputs {
+        if let Some(key) = input.inline.as_deref().filter(|key| !key.is_empty()) {
+            let index = *indices.entry(key).or_insert(rows.len());
+            if let Some(row) = rows.get_mut(index) {
+                row.push(input);
+                continue;
+            }
+        }
+        rows.push(vec![input]);
+    }
+    rows
+}
+
 /// One script input as a card; returns the new value when the control changed.
 fn card(
     ui: &mut Ui,
@@ -969,6 +1074,43 @@ mod tests {
         let titles: Vec<Option<String>> = groups(&schema).into_iter().map(|g| g.0).collect();
         assert_eq!(titles, [Some("B".into()), None, Some("A".into())]);
         assert_eq!(groups(&schema)[0].1.len(), 2);
+    }
+
+    #[test]
+    fn inline_rows_keep_the_first_declaration_position_within_each_group() {
+        let mut schema = InputSchema::default();
+        for (id, group, inline) in [
+            ("strength", "Zones", Some("line")),
+            ("enabled", "Zones", None),
+            ("daily", "VWAP", Some("line")),
+            ("fill", "Zones", Some("line")),
+            ("weekly", "VWAP", Some("")),
+            ("monthly", "VWAP", Some("")),
+        ] {
+            let mut input = def(id, ValueType::Bool, InputValue::Bool(true), Some(group));
+            input.inline = inline.map(str::to_owned);
+            schema.inputs.push(input);
+        }
+        let rows: Vec<_> = groups(&schema)
+            .into_iter()
+            .map(|(_, inputs)| {
+                inline_rows(inputs)
+                    .into_iter()
+                    .map(|row| {
+                        row.into_iter()
+                            .map(|input| input.id.as_str())
+                            .collect::<Vec<_>>()
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                vec![vec!["strength", "fill"], vec!["enabled"]],
+                vec![vec!["daily"], vec!["weekly"], vec!["monthly"]],
+            ]
+        );
     }
 
     #[test]

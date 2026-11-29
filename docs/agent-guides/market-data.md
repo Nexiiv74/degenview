@@ -64,7 +64,7 @@ watchlists.
   `fetch_klines_range` take a `Timeframe` (never a token string) and answer
   `ProviderError::UnsupportedInterval { provider, timeframe }`, "Polymarket has no 1m history"
   (`is_unsupported_interval()`; decide on the variant, never the text). The timeframe picker offers the
-  presets and any timeframe typed or pinned (`1m`, `22m`, `3h`, `2D`, `2W`, `6M`), and warns before a
+  presets and any custom timeframe added (`1m`, `22m`, `3h`, `2D`, `2W`, `6M`), and warns before a
   chart whose source `serves` says no.
 - **Natives live in `model::market::natives`**, one list per candle source
   (`DataSource::natives()`), so the planner a provider fetches by (`DataSource::plan`, a

@@ -221,19 +221,22 @@ impl ChartCard {
             ));
         }
         // The script's own candles and bars under the pointer, apart from the chart's.
-        let hovered_from_end = info.shown_len + info.tail;
         for pine in &info.pine {
+            let alignment = crate::ui::pine::geometry::BarAlignment::new(
+                pine,
+                info.chart_bars,
+                info.shown_len,
+                info.tail,
+            );
             for output in pine
                 .candles
                 .iter()
                 .filter(|output| output.display & crate::pine::outputs::DISPLAY_PANE != 0)
             {
-                let Some(bar) = crate::ui::pine::geometry::series_index(
-                    output.bars.len(),
-                    hovered_from_end,
-                    index,
-                )
-                .and_then(|slot| output.bars[slot].as_ref()) else {
+                let Some(bar) = alignment
+                    .series_slot(output.bars.len(), index)
+                    .and_then(|slot| output.bars[slot].as_ref())
+                else {
                     continue;
                 };
                 let name = output
@@ -273,6 +276,8 @@ pub(super) struct CrosshairBars<'a> {
     pub(super) previous_close: Option<f64>,
     /// The market's own candles, whole.
     pub(super) source_candles: &'a [Kline],
+    /// Candles as displayed, including any construction.
+    pub(super) chart_bars: &'a [Kline],
     /// The scripts drawing on the chart: their `plotcandle()` and `plotbar()` values show too.
     pub(super) pine: Vec<&'a VisualOutput>,
     /// Bars in view, and how many lie after them.
