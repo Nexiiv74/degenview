@@ -3056,10 +3056,6 @@ msgstr[0] "Построить график для {count} варианта"
 msgstr[1] "Построить график для {count} вариантов"
 msgstr[2] "Построить график для {count} вариантов"
 
-#: src/ui/kit/timeframe_picker/mod.rs
-msgid "Chart {timeframe}"
-msgstr "График {timeframe}"
-
 #: src/ui/chart/card/overlay_card.rs src/ui/chart/settings/overlay.rs
 msgid "Chart's scale"
 msgstr "Шкала графика"
@@ -17849,10 +17845,6 @@ msgstr "Введите сообщение; до тех пор точка ост�
 msgid "Type a ticker, a company or a pair: BTC, AAPL, ETHUSDT."
 msgstr "Введите тикер, компанию или пару: BTC, AAPL, ETHUSDT."
 
-#: src/ui/kit/timeframe_picker/mod.rs
-msgid "Type any timeframe: 22m, 3h, 2D"
-msgstr "Введите любой таймфрейм: 22m, 3h, 2D"
-
 #: src/ui/settings/sync.rs
 msgid "Type “{word}” to confirm"
 msgstr "Введите «{word}» для подтверждения"
@@ -17969,10 +17961,6 @@ msgstr "Безымянный клиент"
 #: src/service/update/install/mod.rs
 msgid "Unpacking and checking it…"
 msgstr "Распаковка и проверка…"
-
-#: src/ui/kit/timeframe_picker/unpin.rs
-msgid "Unpin"
-msgstr "Открепить"
 
 #: src/ui/paper/tables.rs src/ui/portfolio/statistics/hero.rs
 msgid "Unrealized"
@@ -19300,17 +19288,9 @@ msgstr[0] "вероятность {symbol} · {count} вариант"
 msgstr[1] "вероятность {symbol} · {count} варианта"
 msgstr[2] "вероятность {symbol} · {count} вариантов"
 
-#: src/ui/kit/timeframe_picker/mod.rs
-msgid "chart and pin"
-msgstr "закрепить"
-
 #: src/pine_studio/debug/panel/mod.rs
 msgid "chart bar {bar}"
 msgstr "бар графика {bar}"
-
-#: src/ui/kit/timeframe_picker/mod.rs
-msgid "chart it"
-msgstr "открыть"
 
 #: src/service/update/code_signature.rs
 msgid "checking the signature took too long"
@@ -19528,10 +19508,6 @@ msgstr "макс."
 #: src/ui/chart/session_stats_view/mod.rs
 msgid "min"
 msgstr "мин."
-
-#: src/ui/kit/timeframe_picker/mod.rs
-msgid "move"
-msgstr "сдвинуть"
 
 #: src/pine_studio/ai/panel.rs
 msgid "needs a key"
@@ -22780,3 +22756,31 @@ msgstr "Будет сохранён как «{name}»."
 
 msgid "The script’s file would land outside the library."
 msgstr "Файл скрипта оказался бы вне библиотеки."
+
+#: src/ui/kit/timeframe_picker/mod.rs
+msgid "Add custom timeframe…"
+msgstr "Добавить свой интервал…"
+
+#: src/ui/kit/timeframe_picker/mod.rs
+msgid "Add {timeframe}"
+msgstr "Добавить {timeframe}"
+
+#: src/ui/kit/timeframe_picker/mod.rs
+msgid "Add {timeframe} to favorites"
+msgstr "Добавить {timeframe} в избранное"
+
+#: src/ui/chart/card/mod.rs
+msgid "Binance USD-M history paused"
+msgstr "Загрузка истории Binance USD-M приостановлена"
+
+#: src/ui/chart/card/mod.rs
+msgid "Binance USD-M history paused · retries in {seconds}s"
+msgstr "Загрузка истории Binance USD-M приостановлена · повтор через {seconds} с"
+
+#: src/service/net/http.rs
+msgid "Binance USD-M requests paused after reaching the rate limit"
+msgstr "Запросы Binance USD-M приостановлены из-за превышения лимита"
+
+#: src/ui/kit/timeframe_picker/mod.rs
+msgid "Remove {timeframe} from favorites"
+msgstr "Удалить {timeframe} из избранного"

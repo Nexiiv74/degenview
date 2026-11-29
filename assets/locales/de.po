@@ -2803,10 +2803,6 @@ msgid_plural "Chart {count} choices"
 msgstr[0] "{count} Option im Chart zeigen"
 msgstr[1] "{count} Optionen im Chart zeigen"
 
-#: src/ui/kit/timeframe_picker/mod.rs
-msgid "Chart {timeframe}"
-msgstr "{timeframe} anzeigen"
-
 #: src/ui/chart/card/overlay_card.rs src/ui/chart/settings/overlay.rs
 msgid "Chart's scale"
 msgstr "Skala des Charts"
@@ -16552,10 +16548,6 @@ msgstr "Gib eine Meldung ein; bis dahin hält der Haltepunkt wie gewohnt an."
 msgid "Type a ticker, a company or a pair: BTC, AAPL, ETHUSDT."
 msgstr "Gib einen Ticker, ein Unternehmen oder ein Paar ein: BTC, AAPL, ETHUSDT."
 
-#: src/ui/kit/timeframe_picker/mod.rs
-msgid "Type any timeframe: 22m, 3h, 2D"
-msgstr "Zeiteinheit eingeben: 22m, 3h, 2D"
-
 #: src/ui/settings/sync.rs
 msgid "Type “{word}” to confirm"
 msgstr "Gib zur Bestätigung „{word}“ ein"
@@ -16672,10 +16664,6 @@ msgstr "Unbenannter Client"
 #: src/service/update/install/mod.rs
 msgid "Unpacking and checking it…"
 msgstr "Wird entpackt und geprüft …"
-
-#: src/ui/kit/timeframe_picker/unpin.rs
-msgid "Unpin"
-msgstr "Lösen"
 
 #: src/ui/paper/tables.rs src/ui/portfolio/statistics/hero.rs
 msgid "Unrealized"
@@ -17896,17 +17884,9 @@ msgid_plural "chance of {symbol} · {count} choices"
 msgstr[0] "Chance für {symbol} · {count} Option"
 msgstr[1] "Chance für {symbol} · {count} Optionen"
 
-#: src/ui/kit/timeframe_picker/mod.rs
-msgid "chart and pin"
-msgstr "anzeigen + anheften"
-
 #: src/pine_studio/debug/panel/mod.rs
 msgid "chart bar {bar}"
 msgstr "Chart-Balken {bar}"
-
-#: src/ui/kit/timeframe_picker/mod.rs
-msgid "chart it"
-msgstr "anzeigen"
 
 #: src/service/update/code_signature.rs
 msgid "checking the signature took too long"
@@ -18115,10 +18095,6 @@ msgstr "max."
 #: src/ui/chart/session_stats_view/mod.rs
 msgid "min"
 msgstr "min."
-
-#: src/ui/kit/timeframe_picker/mod.rs
-msgid "move"
-msgstr "bewegen"
 
 #: src/pine_studio/ai/panel.rs
 msgid "needs a key"
@@ -21095,3 +21071,31 @@ msgstr "Dieses Flatpak kann die Daten von TradingView nicht selbst suchen."
 
 msgid "Choose TradingView’s data folder: usually snap/tradingview/current/.config/TradingView or .config/TradingView in your home folder. Press Ctrl+H to see hidden folders."
 msgstr "Wähle den Datenordner von TradingView: meist snap/tradingview/current/.config/TradingView oder .config/TradingView in deinem persönlichen Ordner. Drücke Strg+H, um versteckte Ordner zu sehen."
+
+#: src/ui/kit/timeframe_picker/mod.rs
+msgid "Add custom timeframe…"
+msgstr "Benutzerdefiniertes Intervall hinzufügen…"
+
+#: src/ui/kit/timeframe_picker/mod.rs
+msgid "Add {timeframe}"
+msgstr "{timeframe} hinzufügen"
+
+#: src/ui/kit/timeframe_picker/mod.rs
+msgid "Add {timeframe} to favorites"
+msgstr "{timeframe} zu den Favoriten hinzufügen"
+
+#: src/ui/chart/card/mod.rs
+msgid "Binance USD-M history paused"
+msgstr "Binance-USD-M-Historie pausiert"
+
+#: src/ui/chart/card/mod.rs
+msgid "Binance USD-M history paused · retries in {seconds}s"
+msgstr "Binance-USD-M-Historie pausiert · neuer Versuch in {seconds} s"
+
+#: src/service/net/http.rs
+msgid "Binance USD-M requests paused after reaching the rate limit"
+msgstr "Binance-USD-M-Anfragen wegen Überschreitung des Limits pausiert"
+
+#: src/ui/kit/timeframe_picker/mod.rs
+msgid "Remove {timeframe} from favorites"
+msgstr "{timeframe} aus den Favoriten entfernen"

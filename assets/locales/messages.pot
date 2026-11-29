@@ -769,6 +769,10 @@ msgstr ""
 msgid "Add context to the chart without changing its underlying data."
 msgstr ""
 
+#: src/ui/kit/timeframe_picker/mod.rs
+msgid "Add custom timeframe…"
+msgstr ""
+
 #: src/pine_studio/debug/panel/lists.rs
 msgid "Add expression, e.g. close - open"
 msgstr ""
@@ -952,6 +956,14 @@ msgstr ""
 
 #: src/ui/chart/symbol_picker/footer.rs
 msgid "Add {market} to {list}"
+msgstr ""
+
+#: src/ui/kit/timeframe_picker/mod.rs
+msgid "Add {timeframe}"
+msgstr ""
+
+#: src/ui/kit/timeframe_picker/mod.rs
+msgid "Add {timeframe} to favorites"
 msgstr ""
 
 #: src/ui/webhook/picker.rs
@@ -2129,6 +2141,18 @@ msgid ""
 "shift."
 msgstr ""
 
+#: src/ui/chart/card/mod.rs
+msgid "Binance USD-M history paused"
+msgstr ""
+
+#: src/ui/chart/card/mod.rs
+msgid "Binance USD-M history paused · retries in {seconds}s"
+msgstr ""
+
+#: src/service/net/http.rs
+msgid "Binance USD-M requests paused after reaching the rate limit"
+msgstr ""
+
 #: src/ui/market_flow/mod.rs
 msgid "Binance and Bybit announce them as they happen."
 msgstr ""
@@ -3007,10 +3031,6 @@ msgid_plural "Chart {count} choices"
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/ui/kit/timeframe_picker/mod.rs
-msgid "Chart {timeframe}"
-msgstr ""
-
 #: src/ui/chart/card/overlay_card.rs
 #: src/ui/chart/settings/overlay.rs
 msgid "Chart's scale"
@@ -3401,6 +3421,7 @@ msgstr ""
 #: src/ui/chart/symbol_picker/footer.rs
 #: src/ui/kit/dialog/mod.rs
 #: src/ui/paper/tables.rs
+#: src/ui/pine/settings_popover.rs
 #: src/ui/snapshot_studio/window/mod.rs
 #: src/ui/tradingview/done.rs
 #: src/ui/window/chrome.rs
@@ -4776,7 +4797,7 @@ msgstr ""
 msgid "Day closes up"
 msgstr ""
 
-#: src/ui/kit/timeframe_picker/grid.rs
+#: src/ui/kit/timeframe_picker/catalog.rs
 msgid "Days and up"
 msgstr ""
 
@@ -7499,7 +7520,7 @@ msgstr ""
 msgid "Hourly candles"
 msgstr ""
 
-#: src/ui/kit/timeframe_picker/grid.rs
+#: src/ui/kit/timeframe_picker/catalog.rs
 msgid "Hours"
 msgstr ""
 
@@ -8934,6 +8955,8 @@ msgstr ""
 
 #: src/pine_studio/debug/panel/tree.rs
 #: src/ui/alert/pine_editor.rs
+#: src/ui/chart/card/body.rs
+#: src/ui/chart/card/live_overlays.rs
 #: src/ui/chart/settings/compare.rs
 msgid "Loading…"
 msgstr ""
@@ -9458,7 +9481,7 @@ msgstr ""
 msgid "Minute"
 msgstr ""
 
-#: src/ui/kit/timeframe_picker/grid.rs
+#: src/ui/kit/timeframe_picker/catalog.rs
 msgid "Minutes"
 msgstr ""
 
@@ -12986,6 +13009,10 @@ msgstr[1] ""
 msgid "Remove {name} from this chart"
 msgstr ""
 
+#: src/ui/kit/timeframe_picker/mod.rs
+msgid "Remove {timeframe} from favorites"
+msgstr ""
+
 #: src/ui/chart/indicator_strip.rs
 msgid "Remove {title}"
 msgstr ""
@@ -13303,6 +13330,7 @@ msgid "Reset this theme?"
 msgstr ""
 
 #: src/pine_studio/inputs.rs
+#: src/ui/pine/settings_popover.rs
 msgid "Reset to Defaults"
 msgstr ""
 
@@ -14177,7 +14205,7 @@ msgstr ""
 msgid "Second wave X"
 msgstr ""
 
-#: src/ui/kit/timeframe_picker/grid.rs
+#: src/ui/kit/timeframe_picker/catalog.rs
 msgid "Seconds"
 msgstr ""
 
@@ -17897,10 +17925,6 @@ msgstr ""
 msgid "Type a ticker, a company or a pair: BTC, AAPL, ETHUSDT."
 msgstr ""
 
-#: src/ui/kit/timeframe_picker/mod.rs
-msgid "Type any timeframe: 22m, 3h, 2D"
-msgstr ""
-
 #: src/ui/settings/sync.rs
 msgid "Type “{word}” to confirm"
 msgstr ""
@@ -18021,10 +18045,6 @@ msgstr ""
 
 #: src/service/update/install/mod.rs
 msgid "Unpacking and checking it…"
-msgstr ""
-
-#: src/ui/kit/timeframe_picker/unpin.rs
-msgid "Unpin"
 msgstr ""
 
 #: src/ui/paper/tables.rs
@@ -19330,16 +19350,8 @@ msgid_plural "chance of {symbol} · {count} choices"
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/ui/kit/timeframe_picker/mod.rs
-msgid "chart and pin"
-msgstr ""
-
 #: src/pine_studio/debug/panel/mod.rs
 msgid "chart bar {bar}"
-msgstr ""
-
-#: src/ui/kit/timeframe_picker/mod.rs
-msgid "chart it"
 msgstr ""
 
 #: src/service/update/code_signature.rs
@@ -19552,10 +19564,6 @@ msgstr ""
 
 #: src/ui/chart/session_stats_view/mod.rs
 msgid "min"
-msgstr ""
-
-#: src/ui/kit/timeframe_picker/mod.rs
-msgid "move"
 msgstr ""
 
 #: src/pine_studio/ai/panel.rs

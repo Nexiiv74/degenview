@@ -2778,10 +2778,6 @@ msgid "Chart {count} choice"
 msgid_plural "Chart {count} choices"
 msgstr[0] "绘制 {count} 个选项"
 
-#: src/ui/kit/timeframe_picker/mod.rs
-msgid "Chart {timeframe}"
-msgstr "应用 {timeframe}"
-
 #: src/ui/chart/card/overlay_card.rs src/ui/chart/settings/overlay.rs
 msgid "Chart's scale"
 msgstr "图表刻度"
@@ -16506,10 +16502,6 @@ msgstr "输入一条消息；在此之前，断点照常停止。"
 msgid "Type a ticker, a company or a pair: BTC, AAPL, ETHUSDT."
 msgstr "输入代码、公司名称或交易对：BTC、AAPL、ETHUSDT。"
 
-#: src/ui/kit/timeframe_picker/mod.rs
-msgid "Type any timeframe: 22m, 3h, 2D"
-msgstr "输入任意周期：22m、3h、2D"
-
 #: src/ui/settings/sync.rs
 msgid "Type “{word}” to confirm"
 msgstr "输入“{word}”以确认"
@@ -16626,10 +16618,6 @@ msgstr "未命名的客户端"
 #: src/service/update/install/mod.rs
 msgid "Unpacking and checking it…"
 msgstr "正在解压并检查…"
-
-#: src/ui/kit/timeframe_picker/unpin.rs
-msgid "Unpin"
-msgstr "取消固定"
 
 #: src/ui/paper/tables.rs src/ui/portfolio/statistics/hero.rs
 msgid "Unrealized"
@@ -17841,17 +17829,9 @@ msgid "chance of {symbol} · {count} choice"
 msgid_plural "chance of {symbol} · {count} choices"
 msgstr[0] "{symbol} 的概率 · {count} 个选项"
 
-#: src/ui/kit/timeframe_picker/mod.rs
-msgid "chart and pin"
-msgstr "应用并固定"
-
 #: src/pine_studio/debug/panel/mod.rs
 msgid "chart bar {bar}"
 msgstr "图表K线 {bar}"
-
-#: src/ui/kit/timeframe_picker/mod.rs
-msgid "chart it"
-msgstr "应用"
 
 #: src/service/update/code_signature.rs
 msgid "checking the signature took too long"
@@ -18058,10 +18038,6 @@ msgstr "最大"
 #: src/ui/chart/session_stats_view/mod.rs
 msgid "min"
 msgstr "最小"
-
-#: src/ui/kit/timeframe_picker/mod.rs
-msgid "move"
-msgstr "移动"
 
 #: src/pine_studio/ai/panel.rs
 msgid "needs a key"
@@ -20839,3 +20815,31 @@ msgstr "此 Flatpak 无法自行查找 TradingView 的数据。"
 
 msgid "Choose TradingView’s data folder: usually snap/tradingview/current/.config/TradingView or .config/TradingView in your home folder. Press Ctrl+H to see hidden folders."
 msgstr "请选择 TradingView 的数据文件夹：通常是主文件夹中的 snap/tradingview/current/.config/TradingView 或 .config/TradingView。按 Ctrl+H 可显示隐藏文件夹。"
+
+#: src/ui/kit/timeframe_picker/mod.rs
+msgid "Add custom timeframe…"
+msgstr "添加自定义周期…"
+
+#: src/ui/kit/timeframe_picker/mod.rs
+msgid "Add {timeframe}"
+msgstr "添加 {timeframe}"
+
+#: src/ui/kit/timeframe_picker/mod.rs
+msgid "Add {timeframe} to favorites"
+msgstr "将 {timeframe} 添加到收藏"
+
+#: src/ui/chart/card/mod.rs
+msgid "Binance USD-M history paused"
+msgstr "Binance USD-M 历史行情已暂停"
+
+#: src/ui/chart/card/mod.rs
+msgid "Binance USD-M history paused · retries in {seconds}s"
+msgstr "Binance USD-M 历史行情已暂停 · {seconds} 秒后重试"
+
+#: src/service/net/http.rs
+msgid "Binance USD-M requests paused after reaching the rate limit"
+msgstr "Binance USD-M 请求已达到频率限制，现已暂停"
+
+#: src/ui/kit/timeframe_picker/mod.rs
+msgid "Remove {timeframe} from favorites"
+msgstr "取消收藏 {timeframe}"

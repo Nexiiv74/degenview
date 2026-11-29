@@ -3,7 +3,7 @@
 use crate::lock::lock;
 use crate::model::market::binance::continuous_seconds_pair;
 use crate::model::market::bucket::{self, FoldPlan};
-use crate::model::{Kline, Listing};
+use crate::model::{Kline, Listing, Timeframe};
 use crate::service::ProviderError;
 use crate::service::cache::disk::{self, DiskCache, Kind};
 use crate::service::net::http::{self, Retry};
@@ -26,8 +26,9 @@ static BTC: LazyLock<History> = LazyLock::new(|| History::new("binance-usdm-btc-
 static ETH: LazyLock<History> = LazyLock::new(|| History::new("binance-usdm-eth-1s.json"));
 
 fn contract(symbol: &str) -> Result<(&'static str, &'static History), ProviderError> {
-    let pair = continuous_seconds_pair(symbol)
-        .ok_or_else(|| ProviderError::other("This contract has no continuous seconds feed."))?;
+    let pair = continuous_seconds_pair(symbol).ok_or_else(|| {
+        ProviderError::unsupported(Listing::BINANCE_PERPETUAL, Timeframe::SECOND_1)
+    })?;
     let history = if pair == "BTCUSDT" { &*BTC } else { &*ETH };
     Ok((pair, history))
 }
@@ -400,8 +401,6 @@ fn missing_pages(bars: &BTreeMap<i64, Kline>, window: Range<i64>) -> Vec<Range<i
 
 #[cfg(test)]
 mod tests {
-    use crate::model::Timeframe;
-
     #[test]
     fn requests_native_seconds_from_the_continuous_futures_endpoint() {
         assert_eq!(
