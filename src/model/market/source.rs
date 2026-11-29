@@ -1,3 +1,4 @@
+use crate::model::market::binance::split_market;
 use serde::{Deserialize, Serialize};
 
 /// A market data provider. The symbol alone never identifies a market: `BTCUSDT`
@@ -6,8 +7,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DataSource {
+    #[serde(alias = "binance_usd_m")]
     Binance,
-    BinanceUsdM,
     Coinbase,
     Okx,
     Kraken,
@@ -17,6 +18,7 @@ pub enum DataSource {
     CoinGecko,
     DexScreener,
     Alpaca,
+    Oanda,
     Polymarket,
     Kalshi,
     CoinMarketCap,
@@ -26,7 +28,6 @@ impl DataSource {
     pub fn display_name(self) -> &'static str {
         match self {
             Self::Binance => "Binance",
-            Self::BinanceUsdM => "Binance USD-M",
             Self::Coinbase => "Coinbase",
             Self::Okx => "OKX",
             Self::Kraken => "Kraken",
@@ -36,6 +37,7 @@ impl DataSource {
             Self::CoinGecko => "CoinGecko",
             Self::DexScreener => "DEXScreener",
             Self::Alpaca => "Alpaca (IEX)",
+            Self::Oanda => "Oanda",
             Self::Polymarket => "Polymarket",
             Self::Kalshi => "Kalshi",
             Self::CoinMarketCap => "CoinMarketCap",
@@ -46,7 +48,6 @@ impl DataSource {
     pub fn watchlist_slug(self) -> &'static str {
         match self {
             Self::Binance => "BINANCE",
-            Self::BinanceUsdM => "BINANCE_USDM",
             Self::Coinbase => "COINBASE",
             Self::Okx => "OKX",
             Self::Kraken => "KRAKEN",
@@ -56,39 +57,42 @@ impl DataSource {
             Self::CoinGecko => "COINGECKO",
             Self::DexScreener => "DEXSCREENER",
             Self::Alpaca => "ALPACA",
+            Self::Oanda => "OANDA",
             Self::Polymarket => "POLYMARKET",
             Self::Kalshi => "KALSHI",
             Self::CoinMarketCap => "CMC",
         }
     }
 
+    /// Every source, in the order the pickers list them.
+    pub const ALL: [DataSource; 14] = [
+        DataSource::Binance,
+        DataSource::Coinbase,
+        DataSource::Okx,
+        DataSource::Kraken,
+        DataSource::Bybit,
+        DataSource::Gate,
+        DataSource::Mexc,
+        DataSource::CoinGecko,
+        DataSource::DexScreener,
+        DataSource::Alpaca,
+        DataSource::Oanda,
+        DataSource::Polymarket,
+        DataSource::Kalshi,
+        DataSource::CoinMarketCap,
+    ];
+
     /// The source a `watchlist_slug` names, in any case.
     pub fn from_watchlist_slug(slug: &str) -> Option<Self> {
-        const ALL: [DataSource; 14] = [
-            DataSource::Binance,
-            DataSource::BinanceUsdM,
-            DataSource::Coinbase,
-            DataSource::Okx,
-            DataSource::Kraken,
-            DataSource::Bybit,
-            DataSource::Gate,
-            DataSource::Mexc,
-            DataSource::CoinGecko,
-            DataSource::DexScreener,
-            DataSource::Alpaca,
-            DataSource::Polymarket,
-            DataSource::Kalshi,
-            DataSource::CoinMarketCap,
-        ];
-        ALL.into_iter()
+        Self::ALL
+            .into_iter()
             .find(|source| source.watchlist_slug().eq_ignore_ascii_case(slug))
     }
 
     /// The sources whose forming candle a chart takes from a socket instead of waiting for the
     /// next refresh.
-    pub const CANDLE_STREAMS: [DataSource; 7] = [
+    pub const CANDLE_STREAMS: [DataSource; 6] = [
         DataSource::Binance,
-        DataSource::BinanceUsdM,
         DataSource::Okx,
         DataSource::Kraken,
         DataSource::Bybit,
@@ -121,7 +125,6 @@ impl DataSource {
         matches!(
             self,
             Self::Binance
-                | Self::BinanceUsdM
                 | Self::Coinbase
                 | Self::Okx
                 | Self::Kraken
@@ -130,6 +133,7 @@ impl DataSource {
                 | Self::Mexc
                 | Self::DexScreener
                 | Self::Alpaca
+                | Self::Oanda
         )
     }
 
@@ -150,9 +154,7 @@ impl DataSource {
     pub fn display_symbol(self, symbol: &str) -> String {
         let raw = symbol.trim();
         match self {
-            Self::BinanceUsdM if let Some(id) = usdm_contract(symbol) => format!("{id}.P"),
-            Self::BinanceUsdM
-            | Self::Binance
+            Self::Binance
             | Self::Coinbase
             | Self::Okx
             | Self::Kraken
@@ -160,7 +162,8 @@ impl DataSource {
             | Self::Gate
             | Self::Mexc
             | Self::CoinGecko
-            | Self::Alpaca => raw.to_uppercase(),
+            | Self::Alpaca
+            | Self::Oanda => raw.to_uppercase(),
             Self::CoinMarketCap => super::cmc::title(raw).to_owned(),
             _ => raw.to_owned(),
         }
@@ -172,14 +175,13 @@ impl DataSource {
     pub fn base_asset(self, symbol: &str) -> String {
         let upper = symbol.trim().to_uppercase();
         let head = upper.split(['/', '-', ' ', '_']).next().unwrap_or(&upper);
+        let head = match self {
+            Self::Binance => split_market(head).0,
+            _ => head,
+        };
         match self {
-            Self::BinanceUsdM if let Some(id) = usdm_contract(symbol) => {
-                id.trim_end_matches("USDT")
-            }
-            // A one-letter "base" is a bare wrapped asset (WBTC, WETH), not a pair.
             Self::Binance | Self::Bybit => split_binance_pair(head)
                 .map(|(base, _)| base)
-                .filter(|base| base.len() > 1)
                 .unwrap_or(head),
             Self::Mexc => split_mexc_pair(head).map(|(base, _)| base).unwrap_or(head),
             _ => head,
@@ -195,17 +197,17 @@ impl DataSource {
     pub fn quote_asset(self, symbol: &str) -> Option<String> {
         let upper = symbol.trim().to_uppercase();
         match self {
-            Self::BinanceUsdM if usdm_contract(symbol).is_some() => Some("USDT".to_owned()),
-            Self::Binance | Self::Bybit => {
-                split_binance_pair(&upper).map(|(_, quote)| quote.to_owned())
+            Self::Binance => {
+                split_binance_pair(split_market(&upper).0).map(|(_, quote)| quote.to_owned())
             }
+            Self::Bybit => split_binance_pair(&upper).map(|(_, quote)| quote.to_owned()),
             Self::Mexc => split_mexc_pair(&upper).map(|(_, quote)| quote.to_owned()),
             Self::Kraken => {
                 let (base, quote) = upper.split_once('/')?;
                 (!base.is_empty() && !quote.is_empty() && !quote.contains(['-', '/', ' ']))
                     .then(|| quote.to_owned())
             }
-            Self::Gate => {
+            Self::Gate | Self::Oanda => {
                 let (base, quote) = upper.split_once('_')?;
                 (!base.is_empty() && !quote.is_empty() && !quote.contains(['-', '/', ' ', '_']))
                     .then(|| quote.to_owned())
@@ -220,21 +222,6 @@ impl DataSource {
     }
 }
 
-/// The USD-M perpetuals this provider exposes and their exact Binance API identifiers.
-pub(crate) const USD_M_CONTRACTS: [&str; 2] = ["BTCUSDT", "ETHUSDT"];
-
-pub(crate) fn usdm_contract(symbol: &str) -> Option<&'static str> {
-    let upper = symbol.trim().to_ascii_uppercase().replace(['/', '-'], "");
-    let api_symbol = upper.strip_suffix(".P").unwrap_or(&upper);
-    USD_M_CONTRACTS.into_iter().find(|id| *id == api_symbol)
-}
-
-pub(crate) fn is_usdm_perpetual(symbol: &str) -> bool {
-    symbol.trim().rsplit_once('.').is_some_and(|(_, suffix)| {
-        suffix.eq_ignore_ascii_case("P") && usdm_contract(symbol).is_some()
-    })
-}
-
 /// Kraken's own spelling of an asset is the legacy one (`XBT`, `XDG`) in some places; its APIs take
 /// the common ticker (`BTC`, `DOGE`) and refuse the legacy one.
 pub fn kraken_asset(asset: &str) -> String {
@@ -245,42 +232,108 @@ pub fn kraken_asset(asset: &str) -> String {
     }
 }
 
-/// Quote assets Binance pairs end in, longest first so BTCFDUSD is BTC/FDUSD instead of
-/// BTCFD/USD. Matches Swift's MarketSymbol quote list.
-const BINANCE_QUOTES: [&str; 16] = [
-    "FDUSD", "USDT", "USDC", "BUSD", "TUSD", "USDP", "DAI", "EUR", "GBP", "TRY", "BRL", "JPY",
-    "USD", "BTC", "ETH", "BNB",
+/// Quote assets Binance and Bybit pairs end in. The first that ends an id decides, so a longer
+/// quote stands before a shorter one inside it (`BTCFDUSD` is BTC/FDUSD, not BTCFD/USD). One that
+/// is missing here makes the app ask for another market (`BTCMXN` as `BTCMXNUSDT`), so the quotes
+/// of halted markets stay: their history is still served.
+const BINANCE_QUOTES: [&str; 50] = [
+    "USDSOLD", "BKRW", "IDRT", "BVND", "BIDR", "PAX", "UST", "VAI", "AUD", "RUB", "NGN", "UAH",
+    "RON", "CZK", "TRX", "DOGE", "DOT", "RLUSD", "FDUSD", "USDT", "USDC", "USD1", "USDE", "USDS",
+    "BUSD", "TUSD", "USDP", "EURI", "DAI", "EUR", "GBP", "TRY", "BRL", "JPY", "ARS", "MXN", "COP",
+    "ZAR", "IDR", "THB", "KZT", "AED", "PLN", "USD", "BTC", "ETH", "BNB", "XRP", "SOL", "U",
 ];
 
-/// Splits an upper-case Binance pair like `SOLBNB` into `("SOL", "BNB")`, or `None` when no
-/// known quote ends it (a bare asset such as `SOL`).
-pub fn split_binance_pair(symbol: &str) -> Option<(&str, &'static str)> {
-    BINANCE_QUOTES.iter().find_map(|quote| {
-        symbol
-            .strip_suffix(quote)
-            .filter(|base| !base.is_empty())
-            .map(|base| (base, *quote))
-    })
-}
+/// `IDR` pairs whose end also reads as the longer `BIDR`.
+const IDR_PAIRS_ENDING_IN_BIDR: [&str; 2] = ["ARBIDR", "BNBIDR"];
 
 /// Quote assets MEXC's spot catalog ends its ids in, the dollar stablecoins first.
 const MEXC_QUOTES: [&str; 9] = [
     "USDT", "USDC", "USD1", "USDE", "USDF", "EUR", "BRL", "ETH", "BTC",
 ];
 
-/// How many of [`MEXC_QUOTES`] are dollar stablecoins: a one-letter base is a real asset there
-/// (`SUSDT`), where before another quote it is a wrapped one (`WBTC` is not W/BTC).
-const MEXC_STABLE_QUOTES: usize = 5;
+/// Quotes before which a one-letter base is a real asset (`SUSDT` is S/USDT, `STRY` S/TRY):
+/// dollar stablecoins and fiat currencies. Before any other it is part of the asset's own name:
+/// `WBTC` is not W/BTC, `TUSD` not T/USD.
+const ONE_LETTER_BASE_QUOTES: [&str; 27] = [
+    "FDUSD", "USDT", "USDC", "USD1", "USDE", "USDF", "USD", "EUR", "GBP", "TRY", "BRL", "JPY",
+    "ARS", "MXN", "COP", "ZAR", "IDR", "THB", "KZT", "AED", "PLN", "AUD", "RUB", "NGN", "UAH",
+    "RON", "CZK",
+];
 
-/// Splits an upper-case MEXC id like `BTCUSD1` into `("BTC", "USD1")`, or `None` when no quote of
-/// its catalog ends it (a bare asset such as `SOL` or `WBTC`).
+/// Assets whose names end like a quote, so that only a list tells them from a pair: `PENGU` is
+/// not PENG/U, `SUSD` not S/USD. Those Binance and Bybit have listed, and the other dollar tokens
+/// of one letter before `USD`. A name that is also a market (`RENBTC`, REN/BTC) stays a pair.
+const ASSETS_READING_AS_PAIRS: [&str; 42] = [
+    "1MBABYDOGE",
+    "ACU",
+    "AEUR",
+    "AGPU",
+    "AUSD",
+    "BABYDOGE",
+    "BBSOL",
+    "BFUSD",
+    "BGBP",
+    "BIDR",
+    "BNSOL",
+    "CUSD",
+    "DUSD",
+    "EDU",
+    "FUSD",
+    "GUSD",
+    "HUSD",
+    "HYUNDAI",
+    "KORU",
+    "KORUB",
+    "KUAISHOU",
+    "LUSD",
+    "MSTU",
+    "MUSD",
+    "MUU",
+    "NEIROETH",
+    "OUSD",
+    "PENGU",
+    "PUMPBTC",
+    "PYUSD",
+    "RAYSOL",
+    "RWUSD",
+    "SKUU",
+    "STETH",
+    "SUSD",
+    "TRU",
+    "TRUST",
+    "USDBRL",
+    "WBETH",
+    "XAU",
+    "XUSD",
+    "ZHIPU",
+];
+
+/// Splits an upper-case id that writes base and quote together. The first of `quotes` that ends
+/// it decides: a shorter quote inside it (`USD` in `BUSD`) is never tried.
+fn split_joined<'a>(symbol: &'a str, quotes: &[&'static str]) -> Option<(&'a str, &'static str)> {
+    if ASSETS_READING_AS_PAIRS.contains(&symbol) {
+        return None;
+    }
+    let (base, quote) = quotes
+        .iter()
+        .find_map(|quote| Some((symbol.strip_suffix(quote)?, *quote)))?;
+    let named = base.len() > 1 || (base.len() == 1 && ONE_LETTER_BASE_QUOTES.contains(&quote));
+    named.then_some((base, quote))
+}
+
+/// Splits an upper-case Binance or Bybit pair like `SOLBNB` into `("SOL", "BNB")`, or `None`
+/// when it names no pair (a bare asset such as `SOL` or `WBTC`).
+pub fn split_binance_pair(symbol: &str) -> Option<(&str, &'static str)> {
+    if IDR_PAIRS_ENDING_IN_BIDR.contains(&symbol) {
+        return symbol.strip_suffix("IDR").map(|base| (base, "IDR"));
+    }
+    split_joined(symbol, &BINANCE_QUOTES)
+}
+
+/// Splits an upper-case MEXC id like `BTCUSD1` into `("BTC", "USD1")`, or `None` when it names
+/// no pair of its catalog (a bare asset such as `SOL` or `WBTC`).
 pub fn split_mexc_pair(symbol: &str) -> Option<(&str, &'static str)> {
-    MEXC_QUOTES.iter().enumerate().find_map(|(index, quote)| {
-        symbol
-            .strip_suffix(quote)
-            .filter(|base| base.len() > usize::from(index >= MEXC_STABLE_QUOTES))
-            .map(|base| (base, *quote))
-    })
+    split_joined(symbol, &MEXC_QUOTES)
 }
 
 #[cfg(test)]
@@ -292,6 +345,9 @@ mod tests {
         assert_eq!(Okx.quote_asset("sol-usdt").as_deref(), Some("USDT"));
         assert_eq!(Kraken.quote_asset("eth/eur").as_deref(), Some("EUR"));
         assert_eq!(Gate.quote_asset("sol_usdt").as_deref(), Some("USDT"));
+        assert_eq!(Oanda.quote_asset("eur_usd").as_deref(), Some("USD"));
+        assert_eq!(Oanda.quote_asset("xau_usd").as_deref(), Some("USD"));
+        assert_eq!(Oanda.quote_asset("EURUSD"), None);
         assert_eq!(Gate.quote_asset("SOLUSDT"), None);
         assert_eq!(Kraken.quote_asset("ETHEUR"), None);
         // A perpetual swap's id has three parts: not a spot pair.
@@ -322,6 +378,7 @@ mod tests {
         assert_eq!(DataSource::Gate.display_symbol("btc_usdt"), "BTC_USDT");
         assert_eq!(DataSource::Mexc.display_symbol("btcusdt"), "BTCUSDT");
         assert_eq!(DataSource::Alpaca.display_symbol(" aapl "), "AAPL");
+        assert_eq!(DataSource::Oanda.display_symbol(" eur_usd "), "EUR_USD");
         // A DEX pair address is an id, not a name: it is left alone.
         assert_eq!(DataSource::DexScreener.display_symbol("0xAbC"), "0xAbC");
     }

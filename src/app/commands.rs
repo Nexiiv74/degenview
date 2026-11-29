@@ -4,6 +4,7 @@ use super::now_ms;
 use super::tabs::TabContent;
 use crate::host::settings::SettingsHost;
 use crate::host::tab::window::TabRequest;
+use crate::host::tradingview::Start;
 use crate::model::alert::pine::{PineAlertState, PineAlertSubscription};
 use crate::model::alert::{AlertRuntimeCommand, AlertRuntimeCommandPayload};
 use crate::model::tab::windows::WindowClose;
@@ -67,6 +68,7 @@ impl DegenViewApp {
                 NativeCommand::OpenSettings => self.open_settings(ctx),
                 NativeCommand::OpenPineStudio => self.open_pine(ctx),
                 NativeCommand::OpenPortfolio => self.open_portfolio(ctx),
+                NativeCommand::ImportTradingView => self.import_tradingview(Start::Welcome, ctx),
                 NativeCommand::OpenDocs => {
                     ctx.open_url(egui::OpenUrl::new_tab(tab_bar::DOCS_URL));
                 }
@@ -109,6 +111,10 @@ impl DegenViewApp {
         for action in actions {
             match action {
                 AppAction::Quit => self.request_quit(ctx),
+                AppAction::Restart => {
+                    self.reopen_on_exit = true;
+                    self.request_quit(ctx);
+                }
                 AppAction::QuitDecided { proceed } => {
                     if proceed {
                         // The next script window with edits asks in turn; none left, and it quits.
@@ -119,9 +125,14 @@ impl DegenViewApp {
                 }
                 AppAction::OpenPortfolio => self.open_portfolio(ctx),
                 AppAction::OpenPine => self.open_pine(ctx),
+                AppAction::ScriptsImported => self.sync.note_scripts_changed(),
+                AppAction::AcceptImportOffer => self.import_tradingview(Start::Choose, ctx),
                 AppAction::OpenPineSource(target) => self.open_pine_source(ctx, &target),
                 AppAction::OpenAlpacaSettings => {
                     self.open_settings_page(ctx, SettingsHost::open_alpaca);
+                }
+                AppAction::OpenOandaSettings => {
+                    self.open_settings_page(ctx, SettingsHost::open_oanda);
                 }
                 AppAction::OpenBrokerSettings => {
                     self.open_settings_page(ctx, SettingsHost::open_brokers);
@@ -192,7 +203,7 @@ impl DegenViewApp {
                     }
                 }
                 AppAction::CreatePineAlert {
-                    chart_id,
+                    on,
                     instance_id,
                     script_id,
                     script_name,
@@ -206,7 +217,8 @@ impl DegenViewApp {
                     let source_hash = hash_source(&source);
                     let subscription = PineAlertSubscription {
                         id: new_id(),
-                        chart_id,
+                        workspace_id: Some(on.workspace_id),
+                        chart_id: on.chart_id,
                         instance_id: Some(instance_id),
                         script_id,
                         script_name,
@@ -235,7 +247,9 @@ impl DegenViewApp {
         }
         for request in self.tabs.windows().take_requests() {
             match request {
-                TabRequest::New(window) => self.add_tab(Some(window)),
+                TabRequest::New(window) => {
+                    self.add_tab(Some(window));
+                }
                 TabRequest::Close(tab) => self.tabs.request_close(ctx, tab),
                 TabRequest::OpenSettings => self.open_settings(ctx),
                 TabRequest::CloseWindow(window) => match self.tabs.windows().close_window(window) {
@@ -268,9 +282,10 @@ impl DegenViewApp {
 
     /// Cancel or a failed save: the quit stays off and no window keeps asking.
     fn call_off_quit(&mut self) {
-        // A restart for an update was waiting on this quit; the app keeps running, so it must not
-        // start the new version when it exits some other time.
+        // A restart was waiting on this quit; the app keeps running, so it must not start again
+        // when it exits some other time.
         self.updates.disarm_relaunch();
+        self.reopen_on_exit = false;
         for tab in self.tabs.slots() {
             if let Ok(mut content) = tab.content.lock()
                 && let TabContent::Pine(pine) = &mut *content

@@ -81,7 +81,6 @@ pub const MAX_EDIT_MARKETS: usize = 100;
 pub fn source_id(source: DataSource) -> &'static str {
     match source {
         DataSource::Binance => "binance",
-        DataSource::BinanceUsdM => "binance_usdm",
         DataSource::Coinbase => "coinbase",
         DataSource::Okx => "okx",
         DataSource::Kraken => "kraken",
@@ -91,6 +90,7 @@ pub fn source_id(source: DataSource) -> &'static str {
         DataSource::CoinGecko => "coingecko",
         DataSource::DexScreener => "dexscreener",
         DataSource::Alpaca => "alpaca",
+        DataSource::Oanda => "oanda",
         DataSource::Polymarket => "polymarket",
         DataSource::Kalshi => "kalshi",
         DataSource::CoinMarketCap => "coinmarketcap",
@@ -450,6 +450,7 @@ mod tests {
             event: None,
             base: None,
             quote: None,
+            names: Default::default(),
         }
     }
 

@@ -1,11 +1,12 @@
 //! One shared history of native USD-M seconds per contract, used by every custom timeframe.
 
-use super::BINANCE_USDM;
 use crate::lock::lock;
+use crate::model::market::binance::continuous_seconds_pair;
 use crate::model::market::bucket::{self, FoldPlan};
-use crate::model::{DataSource, Kline, Timeframe};
+use crate::model::{Kline, Listing};
 use crate::service::ProviderError;
 use crate::service::cache::disk::{self, DiskCache, Kind};
+use crate::service::net::http::{self, Retry};
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,7 +26,8 @@ static BTC: LazyLock<History> = LazyLock::new(|| History::new("binance-usdm-btc-
 static ETH: LazyLock<History> = LazyLock::new(|| History::new("binance-usdm-eth-1s.json"));
 
 fn contract(symbol: &str) -> Result<(&'static str, &'static History), ProviderError> {
-    let pair = BINANCE_USDM.perpetual_pair(symbol)?;
+    let pair = continuous_seconds_pair(symbol)
+        .ok_or_else(|| ProviderError::other("This contract has no continuous seconds feed."))?;
     let history = if pair == "BTCUSDT" { &*BTC } else { &*ETH };
     Ok((pair, history))
 }
@@ -46,7 +48,7 @@ pub(super) fn record_live(symbol: &str, bar: &Kline, closed: bool) {
             closed && disk.is_enabled() && book.save_due()
         };
         if save_due && !history.save_queued.swap(true, Ordering::AcqRel) {
-            crate::service::work_queue::submit_for(DataSource::BinanceUsdM, move || {
+            crate::service::work_queue::submit_for(Listing::BINANCE_PERPETUAL_SECONDS, move || {
                 let _request = lock(&history.requests);
                 let now = crate::clock::now_ms();
                 let generation = disk.generation();
@@ -98,15 +100,22 @@ fn load(
         allow_cached,
         |missing| {
             let count = ((missing.end - missing.start) / SECOND) as usize;
-            let url = BINANCE_USDM.candle_url(pair, Timeframe::SECOND_1, count)?;
-            BINANCE_USDM.download(&format!(
-                "{url}&startTime={}&endTime={}",
+            let url = continuous_url(
+                pair,
+                count,
                 missing.start,
-                (missing.end - 1).min(end_ms - 1)
-            ))
+                (missing.end - 1).min(end_ms - 1),
+            );
+            super::parse_klines(&http::get_text(&url, &[], Retry::Transient)?)
         },
     )?;
     Ok(fold(plan, raw, limit, now))
+}
+
+fn continuous_url(pair: &str, count: usize, start: i64, end: i64) -> String {
+    format!(
+        "https://fapi.binance.com/fapi/v1/continuousKlines?pair={pair}&contractType=PERPETUAL&interval=1s&limit={count}&startTime={start}&endTime={end}"
+    )
 }
 
 fn ceil_second(time: i64) -> i64 {
@@ -391,6 +400,15 @@ fn missing_pages(bars: &BTreeMap<i64, Kline>, window: Range<i64>) -> Vec<Range<i
 
 #[cfg(test)]
 mod tests {
+    use crate::model::Timeframe;
+
+    #[test]
+    fn requests_native_seconds_from_the_continuous_futures_endpoint() {
+        assert_eq!(
+            continuous_url("BTCUSDT", 999, 1000, 999999),
+            "https://fapi.binance.com/fapi/v1/continuousKlines?pair=BTCUSDT&contractType=PERPETUAL&interval=1s&limit=999&startTime=1000&endTime=999999"
+        );
+    }
     use super::*;
     use crate::service::cache::disk::testing::TempCache;
     use crate::service::net::http;
@@ -412,7 +430,7 @@ mod tests {
     }
 
     fn plan(timeframe: &str) -> FoldPlan {
-        DataSource::BinanceUsdM
+        Listing::BINANCE_PERPETUAL_SECONDS
             .plan(Timeframe::parse(timeframe).unwrap())
             .unwrap()
     }

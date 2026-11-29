@@ -162,7 +162,22 @@ pub fn describe(command: &ChartCommand, tabs: &impl McpTabs) -> Result<Summary, 
 }
 
 pub fn source_slug(source: DataSource) -> &'static str {
-    crate::mcp::market::source_id(source)
+    match source {
+        DataSource::Binance => "binance",
+        DataSource::Coinbase => "coinbase",
+        DataSource::Okx => "okx",
+        DataSource::Kraken => "kraken",
+        DataSource::Bybit => "bybit",
+        DataSource::Gate => "gateio",
+        DataSource::Mexc => "mexc",
+        DataSource::CoinGecko => "coingecko",
+        DataSource::DexScreener => "dexscreener",
+        DataSource::Alpaca => "alpaca",
+        DataSource::Oanda => "oanda",
+        DataSource::Polymarket => "polymarket",
+        DataSource::Kalshi => "kalshi",
+        DataSource::CoinMarketCap => "coinmarketcap",
+    }
 }
 
 pub fn workspace_info(workspace: &ChartWorkspace, active: bool) -> WorkspaceInfo {

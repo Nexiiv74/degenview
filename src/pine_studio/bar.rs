@@ -110,7 +110,7 @@ impl PineStudio {
                         current: state.market.timeframe,
                         favorites: &timeframes.favorites,
                         custom: &timeframes.custom,
-                        sources: &[state.market.source],
+                        sources: &[state.market.listing],
                     };
                     if let Some(pick) = timeframe_picker::show(ui, response, &input) {
                         actions.push(BarAction::Timeframe(pick));
@@ -166,7 +166,7 @@ mod tests {
                 title: "BTCUSDT".to_owned(),
                 price: Some("64,210.50  +1.20%".to_owned()),
                 timeframe: Timeframe::DAY_1,
-                source: DataSource::Binance,
+                listing: DataSource::Binance.into(),
             },
         }
     }

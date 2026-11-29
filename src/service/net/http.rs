@@ -2,6 +2,7 @@
 //! remain at their call sites; this only bounds network work and classifies failures.
 
 use super::agent::FollowingAgent;
+use crate::i18n::tr;
 use crate::lock::lock;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -97,10 +98,14 @@ pub enum Error {
     Status(u16),
     #[error("{}", crate::i18n::tr!("Binance USD-M requests paused after reaching the rate limit"))]
     UsdMCooldown { resume_at: Instant },
-    #[error("response exceeds {0} bytes")]
+    #[error("{}", body_too_large(.0))]
     BodyTooLarge(u64),
     #[error("{0}")]
     Network(String),
+}
+
+fn body_too_large(limit: &u64) -> String {
+    tr!("response exceeds {limit} bytes", limit = limit)
 }
 
 impl Error {

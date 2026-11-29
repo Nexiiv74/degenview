@@ -2,8 +2,9 @@
 
 use super::alerts::AlertRequest;
 use super::{ChartWorkspace, WorkspaceAction};
+use crate::host::tradingview::Start;
 use crate::i18n::tr;
-use crate::model::{ChartType, DataSource, Timeframe};
+use crate::model::{ChartType, DataSource, InstrumentId, Listing, Timeframe};
 use crate::ui::chart::settings::ChartSettingsState;
 use crate::ui::kit::timeframe_picker::TimeframePick;
 use crate::ui::workspace::layout_prompts::NamePrompt;
@@ -45,11 +46,11 @@ impl ChartWorkspace {
         let snapshot_shortcut =
             |action| crate::ui::shortcut::snapshot(action).map(|shortcut| shortcut.label());
         let timeframes = crate::lock::lock(&self.store).timeframe_preferences_cached();
-        let sources: Vec<DataSource> = self
+        let sources: Vec<Listing> = self
             .charts
             .iter()
             .filter(|chart| chart.is_market())
-            .map(|chart| chart.source)
+            .map(|chart| InstrumentId::new(chart.source, chart.symbol.as_str()).listing())
             .collect();
         let input = toolbar::ToolbarInput {
             timeframe: self.timeframe,
@@ -104,6 +105,9 @@ impl ChartWorkspace {
                 ToolbarAction::RenameLayout => rename_clicked = true,
                 ToolbarAction::ToggleAutosave => autosave_toggled = true,
                 ToolbarAction::OpenLayout(id) => open_id = Some(id),
+                ToolbarAction::ImportTradingView => {
+                    self.open_tradingview_import(Start::Welcome, ctx)
+                }
                 ToolbarAction::DeleteLayout(id) => delete_id = Some(id),
                 ToolbarAction::ToggleWatchlist => {
                     self.watchlist_pane.toggle();

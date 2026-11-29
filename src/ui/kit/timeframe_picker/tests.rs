@@ -126,10 +126,7 @@ impl Harness {
         harness
     }
 
-    fn input<'a>(
-        favorites: &'a [Timeframe],
-        sources: &'a [DataSource],
-    ) -> TimeframePickerInput<'a> {
+    fn input<'a>(favorites: &'a [Timeframe], sources: &'a [Listing]) -> TimeframePickerInput<'a> {
         TimeframePickerInput {
             current: Timeframe::HOUR_1,
             favorites,

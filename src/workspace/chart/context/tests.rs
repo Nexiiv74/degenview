@@ -412,6 +412,21 @@ fn the_time_lock_toggles_on_the_clicked_chart_only() {
 }
 
 #[test]
+fn the_countdown_toggles_on_the_clicked_chart_only() {
+    let mut rig = Rig::new();
+    let first = rig.chart("BTCUSDT", 100.0);
+    let second = rig.chart("ETHUSDT", 50.0);
+    let on = |rig: &mut Rig, id| rig.chart_mut(id).chart.appearance().canvas.bar_countdown;
+    assert!(on(&mut rig, first) && on(&mut rig, second));
+    let context = rig.open(first, 100.0);
+    rig.run(context.clone(), Command::ToggleBarCountdown);
+    assert!(!on(&mut rig, first));
+    assert!(on(&mut rig, second), "another chart keeps its own setting");
+    rig.run(context, Command::ToggleBarCountdown);
+    assert!(on(&mut rig, first));
+}
+
+#[test]
 fn settings_open_for_the_clicked_chart_not_the_focused_one() {
     let mut rig = Rig::new();
     let first = rig.chart("BTCUSDT", 100.0);
@@ -1611,7 +1626,7 @@ fn a_pasted_link_waits_to_be_placed_in_the_middle_of_the_focused_chart() {
     assert!(rig.workspace.content.place_now);
     assert_eq!(rig.workspace.tools.active_tool(), Tool::Post);
     rig.workspace.content.pending = None;
-    rig.workspace.tools.disarm();
+    rig.workspace.tools.put_down();
     rig.workspace.paste_text(&rig.ctx, TRADINGVIEW_LINK);
     assert!(
         rig.workspace.content.pending.is_none()
@@ -1654,7 +1669,7 @@ fn the_replace_sheet_survives_the_frame_that_follows_while_the_tool_is_the_curso
     let mut rig = Rig::new();
     let chart = rig.chart("BTCUSDT", 100.0);
     rig.chart_mut(chart).drawings = vec![card(Tool::Post, 1, POST_LINK)];
-    rig.workspace.tools.disarm();
+    rig.workspace.tools.put_down();
     rig.workspace
         .link_requested(&rig.ctx, chart, 1, crate::ui::LinkRequest::Replace);
     assert!(rig.workspace.content.links.sheet.is_some());

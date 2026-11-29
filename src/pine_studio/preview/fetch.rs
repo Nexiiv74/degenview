@@ -9,7 +9,7 @@ use crate::format;
 use crate::i18n::tr;
 use crate::model::market::history::{MAX_CANDLES, with_older};
 use crate::model::market::live::LiveMark;
-use crate::model::{DataSource, InstrumentId, Timeframe};
+use crate::model::{InstrumentId, Timeframe};
 use crate::service::market::live::LiveFeed;
 use crate::service::work_queue;
 use crate::service::{self, ProviderError};
@@ -31,36 +31,49 @@ impl PreviewState {
         let market = self.market.clone();
         let timeframe = self.timeframe;
         let live = self.streams_seconds();
-        self.inbox = Some(work_queue::start_for(market.source, Some(ctx), move || {
-            if live {
-                service::fetch_klines_live(market.source, &market.ticker, timeframe, CANDLE_LIMIT)
-            } else {
-                service::fetch_klines(market.source, &market.ticker, timeframe, CANDLE_LIMIT)
-                    .map(Into::into)
-            }
-        }));
+        self.inbox = Some(work_queue::start_for(
+            self.instrument().listing(),
+            Some(ctx),
+            move || {
+                if live {
+                    service::fetch_klines_live(
+                        market.source,
+                        &market.ticker,
+                        timeframe,
+                        CANDLE_LIMIT,
+                    )
+                } else {
+                    service::fetch_klines(market.source, &market.ticker, timeframe, CANDLE_LIMIT)
+                        .map(Into::into)
+                }
+            },
+        ));
         self.loading = true;
         self.last_fetch = Some(Instant::now());
         self.fetched_for = Some((self.market.clone(), self.timeframe));
     }
 
     fn streams_seconds(&self) -> bool {
-        self.market.source == DataSource::BinanceUsdM && self.timeframe.is_subminute()
+        self.instrument().listing().has_continuous_seconds() && self.timeframe.is_subminute()
+    }
+
+    fn instrument(&self) -> InstrumentId {
+        InstrumentId::new(self.market.source, &self.market.ticker)
     }
 
     pub(super) fn stream_seconds(&mut self, ctx: &egui::Context) {
         if cfg!(test) || !self.streams_seconds() {
             return;
         }
-        let Some(plan) = self.market.source.plan(self.timeframe) else {
+        let instrument = self.instrument();
+        let Some(plan) = instrument.listing().plan(self.timeframe) else {
             return;
         };
         let base = plan.base();
         if self.live_feed.is_none() {
-            let instrument = InstrumentId::new(self.market.source, &self.market.ticker);
             self.live_feed = LiveFeed::connect(
-                instrument.source,
-                vec![instrument.api_symbol()],
+                instrument.listing(),
+                vec![instrument.canonical_symbol()],
                 base,
                 ctx.clone(),
             );

@@ -5,7 +5,9 @@
 //! exchange, which Alpaca serves. Anything else (KUCOIN, BITGET, HKEX) names a venue no provider
 //! here lists; the parse keeps the prefix so callers can say so.
 
+use super::binance::{join_market, split_market};
 use crate::model::DataSource;
+use crate::model::exchange::Market;
 
 /// US listings on these venues map to Alpaca, which serves US equities.
 pub const US_EXCHANGES: [&str; 7] = [
@@ -31,6 +33,8 @@ pub struct VenueQuery {
 
 /// The provider a venue prefix names, in any case and with stray spaces: a watchlist slug, or a
 /// US stock exchange (Alpaca).
+pub(crate) const LEGACY_BINANCE_PERPETUAL: &str = "BINANCE_USDM";
+
 pub fn source_for_prefix(prefix: &str) -> Option<DataSource> {
     let prefix = prefix.trim();
     if US_EXCHANGES
@@ -39,22 +43,26 @@ pub fn source_for_prefix(prefix: &str) -> Option<DataSource> {
     {
         return Some(DataSource::Alpaca);
     }
+    if prefix.eq_ignore_ascii_case(LEGACY_BINANCE_PERPETUAL) {
+        return Some(DataSource::Binance);
+    }
     DataSource::from_watchlist_slug(prefix)
 }
 
 /// Splits `text` at its first colon into a venue and a symbol. `None` when there is no colon.
 pub fn parse(text: &str) -> Option<VenueQuery> {
     let (prefix, symbol) = text.split_once(':')?;
-    let source = match source_for_prefix(prefix) {
-        Some(DataSource::Binance) if super::is_usdm_perpetual(symbol) => {
-            Some(DataSource::BinanceUsdM)
-        }
-        source => source,
+    let prefix = prefix.trim().to_uppercase();
+    let symbol = symbol.trim();
+    let symbol = if prefix == LEGACY_BINANCE_PERPETUAL && !symbol.is_empty() {
+        join_market(split_market(symbol).0, Market::Perpetual)
+    } else {
+        symbol.to_owned()
     };
     Some(VenueQuery {
-        source,
-        prefix: prefix.trim().to_uppercase(),
-        symbol: symbol.trim().to_owned(),
+        source: source_for_prefix(&prefix),
+        prefix,
+        symbol,
     })
 }
 
@@ -79,6 +87,7 @@ mod tests {
             ("COINGECKO", DataSource::CoinGecko),
             ("DEXSCREENER", DataSource::DexScreener),
             ("ALPACA", DataSource::Alpaca),
+            ("OANDA", DataSource::Oanda),
             ("POLYMARKET", DataSource::Polymarket),
             ("KALSHI", DataSource::Kalshi),
             ("CMC", DataSource::CoinMarketCap),
@@ -95,6 +104,15 @@ mod tests {
                 Some(DataSource::Alpaca),
                 "{exchange}"
             );
+        }
+    }
+
+    #[test]
+    fn the_nex_prefix_names_the_perpetual_even_without_a_suffix() {
+        for text in ["BINANCE_USDM:BTCUSDT", "binance_usdm: BTCUSDT.P"] {
+            let query = parse(text).unwrap();
+            assert_eq!(query.source, Some(DataSource::Binance));
+            assert_eq!(query.symbol, "BTCUSDT.P");
         }
     }
 

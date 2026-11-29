@@ -6,9 +6,7 @@ use eframe::egui::{self, ImageSource, Rect, Ui, Vec2};
 
 fn source(source: DataSource) -> ImageSource<'static> {
     match source {
-        DataSource::Binance | DataSource::BinanceUsdM => {
-            egui::include_image!("../../../assets/source_logos/binance.svg")
-        }
+        DataSource::Binance => egui::include_image!("../../../assets/source_logos/binance.svg"),
         DataSource::Coinbase => egui::include_image!("../../../assets/source_logos/coinbase.svg"),
         DataSource::Okx => egui::include_image!("../../../assets/source_logos/okx.svg"),
         DataSource::Kraken => egui::include_image!("../../../assets/source_logos/kraken.svg"),
@@ -20,6 +18,7 @@ fn source(source: DataSource) -> ImageSource<'static> {
             egui::include_image!("../../../assets/source_logos/dexscreener.png")
         }
         DataSource::Alpaca => egui::include_image!("../../../assets/source_logos/alpaca.png"),
+        DataSource::Oanda => egui::include_image!("../../../assets/source_logos/oanda.svg"),
         DataSource::Polymarket => {
             egui::include_image!("../../../assets/source_logos/polymarket.png")
         }

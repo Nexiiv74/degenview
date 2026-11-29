@@ -6,7 +6,7 @@
 //! chart settings act on the focused chart.
 
 use crate::i18n::tr;
-use crate::model::{ChartType, DataSource, Timeframe};
+use crate::model::{ChartType, DataSource, Listing, Timeframe};
 use crate::ui::chart::type_menu;
 use crate::ui::icons::{self, Icon};
 use crate::ui::kit::bar::{self, Glyph};
@@ -24,7 +24,7 @@ pub struct ToolbarInput<'a> {
     pub custom_timeframes: &'a [Timeframe],
     /// The market sources of the tab's charts: the picker warns of one that cannot draw a
     /// timeframe.
-    pub sources: &'a [DataSource],
+    pub sources: &'a [Listing],
     pub layout_name: &'a str,
     pub unsaved: bool,
     pub autosave: AutosaveState,
@@ -87,6 +87,7 @@ pub enum ToolbarAction {
     CopyLayout,
     RenameLayout,
     OpenLayout(u64),
+    ImportTradingView,
     DeleteLayout(u64),
     ToggleWatchlist,
     ToggleMarketFlow,
@@ -388,6 +389,7 @@ fn layout_popup(
         (tr!("Autosave"), None),
         (tr!("Make a copy"), None),
         (tr!("Rename"), None),
+        (tr!("Import from TradingView…"), None),
     ];
     rows.extend(
         input
@@ -430,6 +432,16 @@ fn layout_popup(
             false,
         ) {
             actions.push(ToolbarAction::RenameLayout);
+            ui.close();
+        }
+        if kit::menu_item(
+            ui,
+            Icon::Download,
+            tr!("Import from TradingView…"),
+            true,
+            false,
+        ) {
+            actions.push(ToolbarAction::ImportTradingView);
             ui.close();
         }
         if !input.layouts.is_empty() {
@@ -601,7 +613,10 @@ fn layout_row(ui: &mut Ui, id: u64, name: &str, current: bool) -> Option<LayoutR
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::exchange::Market;
     use crate::ui::kit::bar::{EDGE, HEIGHT};
+
+    const BINANCE_SPOT: [Listing; 1] = [Listing::new(DataSource::Binance, Market::Spot)];
 
     fn run(ctx: &egui::Context, raw: egui::RawInput, body: impl FnMut(&mut Ui)) {
         let mut output = ctx.run_ui(raw, body);
@@ -613,7 +628,7 @@ mod tests {
             timeframe: Timeframe::DAY_1,
             favorites: &[],
             custom_timeframes: &[],
-            sources: &[DataSource::Binance],
+            sources: &BINANCE_SPOT,
             layout_name: "Morning",
             unsaved: false,
             autosave: AutosaveState::default(),
@@ -1281,20 +1296,16 @@ mod tests {
         let layouts = vec![(1, "Morning".to_owned())];
         let custom = [Timeframe::new(22, TimeUnit::Minute).unwrap()];
         let width = 960.0;
+        let warned = [DataSource::Binance, DataSource::CoinGecko].map(Listing::from);
         // (name, custom, sources, text typed into the field; `None` leaves the popover closed)
-        type Case<'a> = (&'a str, &'a [Timeframe], &'a [DataSource], Option<&'a str>);
+        type Case<'a> = (&'a str, &'a [Timeframe], &'a [Listing], Option<&'a str>);
         let cases: [Case; 6] = [
-            ("closed", &[], &[DataSource::Binance], None),
-            ("open", &[], &[DataSource::Binance], Some("")),
-            ("typed", &[], &[DataSource::Binance], Some("22m")),
-            ("error", &[], &[DataSource::Binance], Some("60s")),
-            ("favorite", &custom, &[DataSource::Binance], Some("")),
-            (
-                "warning",
-                &custom,
-                &[DataSource::Binance, DataSource::CoinGecko],
-                Some("1m"),
-            ),
+            ("closed", &[], &BINANCE_SPOT, None),
+            ("open", &[], &BINANCE_SPOT, Some("")),
+            ("typed", &[], &BINANCE_SPOT, Some("22m")),
+            ("error", &[], &BINANCE_SPOT, Some("60s")),
+            ("favorite", &custom, &BINANCE_SPOT, Some("")),
+            ("warning", &custom, &warned, Some("1m")),
         ];
         for (theme_name, app_theme) in [
             ("dark", theme::AppTheme::Dark),

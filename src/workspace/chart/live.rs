@@ -1,29 +1,50 @@
-//! The live candle feeds: one per streamed source on the workspace, folding its candles into the
-//! charts.
+//! Keeping the charts' candles current: fetches, and the live candle feeds, one per streamed
+//! source on the workspace, folding its candles into the charts.
 
 use crate::model::market::live::LiveMark;
-use crate::model::{DataSource, InstrumentId, Kline, Timeframe};
+use crate::model::{DataSource, InstrumentId, Kline, Listing, Timeframe};
 use crate::service::market::live::LiveFeed;
 use crate::workspace::ChartWorkspace;
 use eframe::egui;
 use std::time::Instant;
 
 impl ChartWorkspace {
-    pub(in crate::workspace) fn update_live_feeds(&mut self, ctx: &egui::Context) {
-        for source in DataSource::CANDLE_STREAMS {
-            self.update_live_feed(source, ctx);
+    /// Brings the charts' data up to date: takes finished fetches, starts the ones due and reads
+    /// the live feeds. Needs no window, so it serves a tab that is drawn and one that is only
+    /// watched (a script alert on a tab that is not on screen).
+    pub fn update_market_data(&mut self, ctx: &egui::Context) {
+        let timeframe = self.timeframe;
+        for chart in &mut self.charts {
+            chart.receive_fetch(timeframe);
+            chart.receive_older(timeframe);
+            chart.request_older(timeframe, ctx);
+            if chart.refresh_due() {
+                chart.fetch(timeframe, ctx);
+            }
+        }
+        self.tick_link_probation(ctx);
+        self.tick_overlays(ctx);
+        self.update_live_feeds(ctx);
+    }
+
+    fn update_live_feeds(&mut self, ctx: &egui::Context) {
+        for listing in Listing::candle_streams() {
+            self.update_live_feed(listing, ctx);
         }
     }
 
-    fn update_live_feed(&mut self, source: DataSource, ctx: &egui::Context) {
+    fn update_live_feed(&mut self, listing: Listing, ctx: &egui::Context) {
+        let source = listing.source;
         let mut symbols: Vec<String> = self
             .charts
             .iter()
             .filter(|chart| chart.is_market() && chart.source == source)
-            .map(|chart| InstrumentId::new(source, chart.symbol.as_str()).api_symbol())
+            .map(|chart| InstrumentId::new(source, chart.symbol.as_str()))
+            .filter(|instrument| instrument.listing() == listing)
+            .map(|instrument| instrument.canonical_symbol())
             .collect();
         // The markets compared on a chart stream too, once however many overlays name them.
-        for symbol in self.overlay_hub.streamed_symbols(source) {
+        for symbol in self.overlay_hub.streamed_symbols(listing) {
             if !symbols.contains(&symbol) {
                 symbols.push(symbol);
             }
@@ -31,32 +52,32 @@ impl ChartWorkspace {
         // The stream is of the candle length the source serves the timeframe from (one-minute
         // klines for a 22-minute chart, monthly ones for a quarter); a timeframe it cannot reach
         // has none.
-        let base = source
+        let base = listing
             .plan(self.timeframe)
             .map(|plan| plan.base())
             .filter(|_| !symbols.is_empty());
         let wanted = base.map(|base| (symbols, base));
-        let changed = match (self.live_feeds.get(&source), &wanted) {
+        let changed = match (self.live_feeds.get(&listing), &wanted) {
             (Some(feed), Some(wanted)) => feed.signature() != wanted,
             (None, None) => false,
             _ => true,
         };
         if changed {
             let feed = wanted
-                .and_then(|(symbols, base)| LiveFeed::connect(source, symbols, base, ctx.clone()));
+                .and_then(|(symbols, base)| LiveFeed::connect(listing, symbols, base, ctx.clone()));
             match feed {
                 Some(feed) => {
-                    self.live_feeds.insert(source, feed);
+                    self.live_feeds.insert(listing, feed);
                 }
                 None => {
-                    self.live_feeds.remove(&source);
+                    self.live_feeds.remove(&listing);
                 }
             }
         }
 
         let updates = self
             .live_feeds
-            .get(&source)
+            .get(&listing)
             .map(|feed| feed.inbox.drain())
             .unwrap_or_default();
         let Some(base) = base else {
@@ -72,7 +93,7 @@ impl ChartWorkspace {
 
     /// Every chart of `symbol` on `source` takes the kline of `base` candles, whatever else it
     /// shows. A chart's symbol may be spelled any way the source takes (`BTC`, `btc/usdt`): the
-    /// feed names the market as the source does, so they are compared by `api_symbol`.
+    /// feed names the market as the source does, so they are compared by `canonical_symbol`.
     fn apply_live_kline(
         &mut self,
         source: DataSource,
@@ -85,7 +106,7 @@ impl ChartWorkspace {
         for chart in self.charts.iter_mut().filter(|chart| {
             chart.source == source
                 && InstrumentId::new(source, chart.symbol.as_str())
-                    .api_symbol()
+                    .canonical_symbol()
                     .eq_ignore_ascii_case(symbol)
         }) {
             if let Some(open_time) =
@@ -94,7 +115,7 @@ impl ChartWorkspace {
                     .apply(timeframe, base, &mut chart.candles, kline.clone())
             {
                 chart.live = Some(LiveMark::new(open_time, now));
-                chart.last_data_ms = Some(crate::clock::now_ms());
+                chart.note_arrival(timeframe, crate::clock::now_ms());
             }
         }
     }
@@ -106,27 +127,49 @@ mod tests {
     use crate::workspace::chart::Chart;
     use crate::workspace::test_support::{candle, empty_workspace};
 
+    /// A tab that is not on screen is never drawn; its data must arrive all the same.
+    #[test]
+    fn a_fetch_reaches_a_chart_that_is_never_drawn() {
+        let mut workspace = empty_workspace(1);
+        // A source without a live stream or older pages, so nothing here reaches the network.
+        let mut chart = Chart::blank(1, "pair", DataSource::DexScreener);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        sender
+            .send(Ok(crate::workspace::chart::Fetched {
+                candles: vec![candle(0, 5.0)],
+                bars: Vec::new(),
+                series: Vec::new(),
+            }))
+            .expect("send");
+        chart.inbox = Some(receiver);
+        workspace.charts.push(chart);
+
+        workspace.update_market_data(&egui::Context::default());
+
+        assert_eq!(workspace.charts[0].candles.len(), 1);
+    }
+
     #[test]
     fn usdm_second_candles_fold_into_the_matching_perpetual_chart() {
         let mut workspace = empty_workspace(1);
         workspace.timeframe = Timeframe::parse("7s").unwrap();
         workspace.charts = vec![
             Chart::blank(1, "BTCUSDT", DataSource::Binance),
-            Chart::blank(2, "BTCUSDT.P", DataSource::BinanceUsdM),
-            Chart::blank(3, "ETHUSDT.P", DataSource::BinanceUsdM),
+            Chart::blank(2, "BTCUSDT.P", DataSource::Binance),
+            Chart::blank(3, "ETHUSDT.P", DataSource::Binance),
         ];
-        let base = DataSource::BinanceUsdM
+        let base = Listing::BINANCE_PERPETUAL_SECONDS
             .plan(workspace.timeframe)
             .unwrap()
             .base();
-        for (symbol, start_price) in [("BTCUSDT", 5.0), ("ETHUSDT", 3.0)] {
+        for (symbol, start_price) in [("BTCUSDT.P", 5.0), ("ETHUSDT.P", 3.0)] {
             for (open_time, close) in [(7_000, start_price), (8_000, start_price + 1.0)] {
                 let kline = Kline {
                     close_time: open_time + 999,
                     ..candle(open_time, close)
                 };
                 workspace.apply_live_kline(
-                    DataSource::BinanceUsdM,
+                    DataSource::Binance,
                     base,
                     symbol,
                     kline,
@@ -171,6 +214,91 @@ mod tests {
         let lens: Vec<usize> = workspace.charts.iter().map(|c| c.candles.len()).collect();
         assert_eq!(lens, [2, 2, 1]);
         assert!(workspace.charts[0].live.is_some() && workspace.charts[1].live.is_some());
+    }
+
+    /// A 1-minute kline of the bar that holds the clock now.
+    fn minute_bar_now() -> Kline {
+        let now = crate::clock::now_ms();
+        let open = crate::model::market::bucket::bucket_start_ms(Timeframe::MINUTE_1, now);
+        let mut bar = candle(open, 1.0);
+        bar.close_time = open + 60_000 - 1;
+        bar
+    }
+
+    #[test]
+    fn a_live_bar_alone_gives_a_chart_its_countdown_while_the_history_is_still_coming() {
+        let mut workspace = empty_workspace(1);
+        workspace.timeframe = Timeframe::MINUTE_1;
+        workspace
+            .charts
+            .push(Chart::blank(1, "BTCUSDT", DataSource::Binance));
+        let now = crate::clock::now_ms();
+        assert!(
+            workspace.charts[0]
+                .bar_countdown(Timeframe::MINUTE_1, false, now)
+                .is_none(),
+            "nothing has arrived"
+        );
+
+        workspace.apply_live_kline(
+            DataSource::Binance,
+            Timeframe::MINUTE_1,
+            "BTCUSDT",
+            minute_bar_now(),
+            Instant::now(),
+        );
+        assert!(
+            workspace.charts[0]
+                .bar_countdown(Timeframe::MINUTE_1, false, crate::clock::now_ms())
+                .is_some(),
+            "the socket's bar is a bar of this timeframe, REST or no REST"
+        );
+    }
+
+    #[test]
+    fn a_live_bar_of_a_new_timeframe_counts_down_where_old_candles_do_not() {
+        let mut workspace = empty_workspace(1);
+        let mut chart = Chart::blank(1, "BTCUSDT", DataSource::Binance);
+        // The chart was fetched on 5 minutes; the workspace has moved on to 1 minute.
+        chart.candles = vec![candle(1, 1.0)];
+        chart.note_arrival(Timeframe::MINUTE_5, crate::clock::now_ms());
+        workspace.charts.push(chart);
+        workspace.timeframe = Timeframe::MINUTE_1;
+        let at = |workspace: &ChartWorkspace| {
+            workspace.charts[0].bar_countdown(Timeframe::MINUTE_1, false, crate::clock::now_ms())
+        };
+        assert!(
+            at(&workspace).is_none(),
+            "the old candles are not a bar of it"
+        );
+
+        workspace.apply_live_kline(
+            DataSource::Binance,
+            Timeframe::MINUTE_1,
+            "BTCUSDT",
+            minute_bar_now(),
+            Instant::now(),
+        );
+        assert!(at(&workspace).is_some());
+    }
+
+    #[test]
+    fn a_live_bar_the_chart_drops_records_no_arrival() {
+        let mut workspace = empty_workspace(1);
+        workspace.timeframe = Timeframe::MINUTE_1;
+        let mut chart = Chart::blank(1, "BTCUSDT", DataSource::Binance);
+        chart.candles = vec![candle(1_000_000_000_000, 1.0)];
+        workspace.charts.push(chart);
+        // Older than the newest candle: dropped.
+        workspace.apply_live_kline(
+            DataSource::Binance,
+            Timeframe::MINUTE_1,
+            "BTCUSDT",
+            candle(1, 1.0),
+            Instant::now(),
+        );
+        assert_eq!(workspace.charts[0].last_data_ms, None);
+        assert_eq!(workspace.charts[0].data_timeframe, None);
     }
 
     #[test]

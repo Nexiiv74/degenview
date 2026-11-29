@@ -10,7 +10,7 @@
 //! Pure: no egui types. Colours are `[r, g, b, a]` bytes; `None` follows the chart's up/down
 //! palette (and, for borders and wicks, the body colour).
 
-use crate::i18n::tr;
+use crate::i18n::{tr, tr_c};
 use crate::model::{DataSource, Kline};
 use serde::{Deserialize, Serialize};
 
@@ -129,7 +129,7 @@ impl ChartType {
             Self::LineBreak => tr!("Line Break"),
             Self::PointAndFigure => tr!("Point & Figure"),
             Self::Range => tr!("Range"),
-            Self::Line => tr!("Line"),
+            Self::Line => tr_c!("chart type", "Line"),
             Self::LineWithMarkers => tr!("Line with Markers"),
             Self::StepLine => tr!("Step Line"),
             Self::Area => tr!("Area"),
@@ -203,6 +203,16 @@ impl ChartType {
     /// Whether the type builds its own bars, which scripts and indicators then run over.
     pub const fn is_synthetic(self) -> bool {
         matches!(self.data_class(), DataClass::Synthetic)
+    }
+
+    /// Whether a bar of the type closes at a time. Every type does but the ones that close a bar
+    /// when the price has moved far enough: Renko, Kagi, Line Break, Point & Figure and Range.
+    /// Heikin Ashi is built one bar per candle, so it keeps the candle's close.
+    pub const fn is_time_based(self) -> bool {
+        !matches!(
+            self,
+            Self::Renko | Self::Kagi | Self::LineBreak | Self::PointAndFigure | Self::Range
+        )
     }
 
     /// What Pine's `chart.is_*` reads on this type.
@@ -288,10 +298,10 @@ impl PriceSource {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Open => tr!("Open"),
+            Self::Open => tr_c!("price", "Open"),
             Self::High => tr!("High"),
             Self::Low => tr!("Low"),
-            Self::Close => tr!("Close"),
+            Self::Close => tr_c!("price", "Close"),
             // Pine's own names for the series, the same in every language.
             Self::Hl2 => "HL2",
             Self::Hlc3 => "HLC3",
@@ -642,7 +652,7 @@ impl ConstructionSource {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Close => tr!("Close"),
+            Self::Close => tr_c!("price", "Close"),
             Self::HighLow => tr!("High/Low"),
         }
     }

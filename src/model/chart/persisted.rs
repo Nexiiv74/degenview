@@ -76,6 +76,21 @@ impl PersistedChart {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_saved_nex_perpetual_restores_with_its_market_and_seconds() {
+        let mut row = serde_json::to_value(chart()).unwrap();
+        row["source"] = "binance_usd_m".into();
+        row["symbol"] = "BTCUSDT.P".into();
+        let chart: PersistedChart = serde_json::from_value(row).unwrap();
+        let instrument = crate::model::InstrumentId::new(chart.source, chart.symbol);
+        assert_eq!(instrument.key(), "BINANCE:BTCUSDT.P");
+        assert!(
+            instrument
+                .listing()
+                .serves(crate::model::Timeframe::SECOND_1)
+        );
+    }
+
     fn chart() -> PersistedChart {
         PersistedChart {
             id: 1,

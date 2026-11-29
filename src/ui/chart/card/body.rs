@@ -6,6 +6,7 @@ use super::frame::FrameLayout;
 use super::*;
 use crate::i18n::tr;
 use crate::model::chart::sync::TimeAxis;
+use crate::model::{InstrumentId, exchange::Market};
 use crate::pine::time::bucket::seconds_of;
 use crate::ui::paper::chart_trading::{MarkerMenu, PaperOverlayAction};
 
@@ -37,23 +38,25 @@ pub(super) struct OverlayResults {
 
 /// What a script's `syminfo.*` and `chart.is_*` read for this market and chart type.
 pub(super) fn symbol_info(symbol: &str, source: DataSource, chart_type: ChartType) -> SymbolInfo {
+    let perpetual = InstrumentId::new(source, symbol).market() == Market::Perpetual;
     SymbolInfo {
         ticker: symbol.to_owned(),
         ticker_id: format!("{}:{}", source.watchlist_slug(), symbol),
-        currency: if source == DataSource::BinanceUsdM {
-            "USDT"
+        currency: if perpetual {
+            source.quote_asset(symbol)
         } else {
-            "USD"
+            None
         }
-        .to_owned(),
+        .unwrap_or_else(|| "USD".to_owned()),
         kind: if source == DataSource::Alpaca {
             "stock"
         } else {
             "crypto"
         }
         .to_owned(),
-        base_currency: (source == DataSource::BinanceUsdM).then(|| source.base_asset(symbol)),
+        base_currency: perpetual.then(|| source.base_asset(symbol)),
         chart: chart_type.kind(),
+        grid: source.grid(),
     }
 }
 
@@ -355,7 +358,7 @@ impl ChartCard {
         replay: &mut ReplayChartFrame,
     ) -> ChartPointer {
         self.sync_baseline = None;
-        let cooldown = (source == DataSource::BinanceUsdM)
+        let cooldown = (InstrumentId::new(source, symbol).market() == Market::Perpetual)
             .then(crate::service::net::http::usd_m_cooldown)
             .flatten()
             .map(ProviderError::from);
@@ -489,6 +492,7 @@ impl ChartCard {
             outputs: &outputs,
             pending_panes: &pending_panes,
             indicators,
+            countdown: self.countdown,
         };
         let layout = self.frame_layout(
             &data,
@@ -753,5 +757,20 @@ mod tests {
     fn no_candles_or_an_empty_span_give_no_source_bar_length() {
         assert_eq!(source_bar_seconds(&[], None, true), None);
         assert_eq!(source_bar_seconds(&[candle(1_000, 500)], None, true), None);
+    }
+
+    #[test]
+    fn a_stock_chart_hands_scripts_the_session_grid_and_every_other_market_the_utc_one() {
+        use crate::model::market::bucket::Grid;
+        let grid = |source| symbol_info("X", source, ChartType::Candles).grid;
+        assert_eq!(grid(DataSource::Alpaca), Grid::UsEquities);
+        for source in [
+            DataSource::Binance,
+            DataSource::Coinbase,
+            DataSource::Okx,
+            DataSource::DexScreener,
+        ] {
+            assert_eq!(grid(source), Grid::Utc, "{source:?}");
+        }
     }
 }

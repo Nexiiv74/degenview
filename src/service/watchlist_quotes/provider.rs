@@ -4,10 +4,20 @@
 
 use super::engine::Outcome;
 use crate::i18n::tr;
+use crate::lock::lock;
+use crate::model::exchange::Market;
+use crate::model::market::binance::split_market;
+use crate::model::market::oanda::OandaEnvironment;
 use crate::model::watchlist::quote::{SourceQuote, VolumeKind};
-use crate::model::{DataSource, Timeframe};
+use crate::model::{DataSource, Kline, Listing, Timeframe};
+use crate::service::ProviderError;
+use crate::service::keychain::api_keys::OandaCredentials;
+use crate::service::market::binance;
+use crate::service::net::url::encode_component;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// One market to price. `symbol` is the id the provider's quote call takes.
@@ -22,7 +32,8 @@ pub struct QuoteRequest {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum QuoteFailure {
     RateLimited,
-    CredentialsMissing,
+    /// No credentials of the provider are saved.
+    CredentialsMissing(DataSource),
     /// The provider refused the request itself, as it does for an unknown symbol.
     /// Retrying a smaller batch can find which symbol it was.
     Rejected(String),
@@ -34,9 +45,15 @@ impl QuoteFailure {
     pub fn message(&self) -> String {
         match self {
             Self::RateLimited => tr!("Rate limited by the provider").to_owned(),
-            Self::CredentialsMissing => {
-                tr!("Add your Alpaca API key in Settings to see stock quotes").to_owned()
-            }
+            Self::CredentialsMissing(source) => match source {
+                DataSource::Alpaca => {
+                    tr!("Add your Alpaca API key in Settings to see stock quotes").to_owned()
+                }
+                DataSource::Oanda => {
+                    tr!("Add your Oanda credentials in Settings to see Oanda quotes").to_owned()
+                }
+                _ => tr!("Add this provider's API key in Settings to see its quotes").to_owned(),
+            },
             Self::Rejected(message) | Self::Failed(message) => message.clone(),
         }
     }
@@ -46,20 +63,20 @@ impl QuoteFailure {
 /// An adapter that makes several requests reports the ones that failed in the `Outcome`
 /// and keeps the rest; `Err` is for a call that failed as a whole.
 pub trait QuoteProvider: Send + Sync {
-    fn quotes(
-        &self,
-        source: DataSource,
-        requests: &[QuoteRequest],
-    ) -> Result<Outcome, QuoteFailure>;
+    /// `requests` are all of `listing`'s markets.
+    fn quotes(&self, listing: Listing, requests: &[QuoteRequest]) -> Result<Outcome, QuoteFailure>;
 
     /// The network of a DEX pair saved without one, from its address.
     fn resolve_chain(&self, address: &str) -> Option<String>;
 }
 
-/// The most symbols one request carries, per source.
-pub fn chunk_size(source: DataSource) -> usize {
-    match source {
-        DataSource::Binance => 100,
+/// The most symbols one request carries, per listing.
+pub fn chunk_size(listing: Listing) -> usize {
+    match listing.source {
+        // Without a batch size one call answers every market of the listing.
+        DataSource::Binance => binance::endpoints(listing.market)
+            .ticker_batch
+            .unwrap_or(usize::MAX),
         DataSource::Alpaca => 200,
         DataSource::CoinGecko => 250,
         DataSource::Coinbase => 20,
@@ -77,7 +94,21 @@ pub fn chunk_size(source: DataSource) -> usize {
 
 // MARK: Live provider
 
-pub struct LiveProvider;
+pub struct LiveProvider {
+    /// Oanda's pricing answer carries no 24h figure; one hourly candle per instrument supplies it.
+    oanda_day_ago: Arc<Mutex<DayAgoReferences>>,
+    /// Set while a background refresh of those prices runs, so rounds do not stack them.
+    oanda_refreshing: Arc<AtomicBool>,
+}
+
+impl Default for LiveProvider {
+    fn default() -> Self {
+        Self {
+            oanda_day_ago: Arc::default(),
+            oanda_refreshing: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
 
 const COINBASE_URL: &str = "https://api.exchange.coinbase.com";
 const OKX_URL: &str = "https://www.okx.com/api/v5";
@@ -88,17 +119,13 @@ const MEXC_URL: &str = crate::service::market::mexc::BASE_URL;
 const DEX_URL: &str = "https://api.dexscreener.com/latest/dex";
 
 impl QuoteProvider for LiveProvider {
-    fn quotes(
-        &self,
-        source: DataSource,
-        requests: &[QuoteRequest],
-    ) -> Result<Outcome, QuoteFailure> {
+    fn quotes(&self, listing: Listing, requests: &[QuoteRequest]) -> Result<Outcome, QuoteFailure> {
         if requests.is_empty() {
             return Ok(Outcome::default());
         }
+        let source = listing.source;
         match source {
-            DataSource::Binance => binance(requests).map(Outcome::from_quotes),
-            DataSource::BinanceUsdM => binance_usdm(requests).map(Outcome::from_quotes),
+            DataSource::Binance => binance_quotes(listing.market, requests),
             DataSource::Coinbase => Ok(coinbase(requests)),
             DataSource::Okx => okx(requests).map(Outcome::from_quotes),
             DataSource::Kraken => kraken(requests).map(Outcome::from_quotes),
@@ -108,6 +135,8 @@ impl QuoteProvider for LiveProvider {
             DataSource::CoinGecko => coingecko(requests).map(Outcome::from_quotes),
             DataSource::DexScreener => Ok(dexscreener(requests)),
             DataSource::Alpaca => alpaca(requests).map(Outcome::from_quotes),
+            DataSource::Oanda => oanda(requests, &self.oanda_day_ago, &self.oanda_refreshing)
+                .map(Outcome::from_quotes),
             DataSource::Polymarket | DataSource::Kalshi => Ok(prediction(source, requests)),
             DataSource::CoinMarketCap => Ok(Outcome::default()),
         }
@@ -129,9 +158,6 @@ fn get(source: DataSource, url: &str, headers: &[(&str, &str)]) -> Result<String
     match crate::service::net::http::get_text(url, headers, crate::service::net::http::Retry::Never)
     {
         Ok(body) => Ok(body),
-        Err(crate::service::net::http::Error::UsdMCooldown { .. }) => {
-            Err(QuoteFailure::RateLimited)
-        }
         Err(crate::service::net::http::Error::Status(code)) => Err(classify_status(source, code)),
         Err(error) => Err(QuoteFailure::Failed(tr!(
             "Network error: {error}",
@@ -150,8 +176,11 @@ pub fn classify_status(source: DataSource, code: u16) -> QuoteFailure {
         (DataSource::Alpaca, 401 | 403) => QuoteFailure::Failed(
             tr!("Alpaca refused your API key. Check it in Settings").to_owned(),
         ),
-        // Binance answers an unknown symbol in a batch with 400; so does Alpaca.
-        (DataSource::Binance | DataSource::Alpaca, 400) => {
+        (DataSource::Oanda, 401 | 403) => QuoteFailure::Failed(
+            tr!("Oanda refused your access token. Check it in Settings").to_owned(),
+        ),
+        // Binance answers an unknown symbol in a batch with 400; so do Alpaca and Oanda.
+        (DataSource::Binance | DataSource::Alpaca | DataSource::Oanda, 400) => {
             QuoteFailure::Rejected(tr!("The provider answered HTTP 400").to_owned())
         }
         // Bybit refuses some countries, and a client that asks too often, with a 403.
@@ -177,44 +206,87 @@ pub fn classify_status(source: DataSource, code: u16) -> QuoteFailure {
     }
 }
 
-/// The batch ticker URL. `symbols` is a JSON array, so its brackets and quotes are
-/// percent-encoded: sent raw they are not valid in a URL, the HTTP client refuses the request,
-/// and every Binance quote in every watchlist stays empty.
-pub fn binance_url(requests: &[QuoteRequest]) -> String {
+/// The 24-hour ticker URL of `market` for `requests`. Spot takes a list: `symbols` is a JSON
+/// array, so its brackets and quotes are percent-encoded: sent raw they are not valid in a URL,
+/// the HTTP client refuses the request, and every Binance quote in every watchlist stays empty.
+/// The futures API ignores a list: one market is asked for by name, more as the whole exchange.
+pub fn binance_url(market: Market, requests: &[QuoteRequest]) -> String {
+    let endpoints = binance::endpoints(market);
+    if endpoints.ticker_batch.is_none() {
+        return match requests {
+            [one] => format!(
+                "{}?symbol={}",
+                endpoints.ticker_url,
+                encode_component(&binance_pair(&one.symbol))
+            ),
+            _ => endpoints.ticker_url.to_owned(),
+        };
+    }
     let list = requests
         .iter()
-        .map(|request| format!("%22{}%22", request.symbol.to_uppercase()))
+        .map(|request| {
+            let pair = binance_pair(&request.symbol);
+            format!("%22{}%22", encode_component(&pair))
+        })
         .collect::<Vec<_>>()
         .join("%2C");
-    format!("https://api.binance.com/api/v3/ticker/24hr?symbols=%5B{list}%5D&type=MINI")
+    format!("{}?symbols=%5B{list}%5D&type=MINI", endpoints.ticker_url)
 }
 
-fn binance(requests: &[QuoteRequest]) -> Result<HashMap<String, SourceQuote>, QuoteFailure> {
-    let body = get(DataSource::Binance, &binance_url(requests), &[])?;
-    parse_binance(&body, requests)
+/// The pair a symbol of the app names, as Binance's answers write it.
+fn binance_pair(symbol: &str) -> String {
+    split_market(&symbol.to_uppercase()).0.to_owned()
 }
 
-fn binance_usdm(requests: &[QuoteRequest]) -> Result<HashMap<String, SourceQuote>, QuoteFailure> {
-    let base = crate::service::market::binance::USD_M_REST;
-    let mut rows = Vec::new();
-    for symbol in crate::model::market::USD_M_CONTRACTS {
-        if !requests.iter().any(|request| request.symbol == symbol) {
-            continue;
-        }
-        let body = get(
-            DataSource::BinanceUsdM,
-            &format!("{base}/ticker/24hr?symbol={symbol}"),
-            &[],
-        )?;
-        let value = json(&body)?;
-        if !value.is_object() {
-            return Err(QuoteFailure::Failed(
-                tr!("Unexpected Binance response").to_owned(),
-            ));
-        }
-        rows.push(value);
+fn binance_quotes(market: Market, requests: &[QuoteRequest]) -> Result<Outcome, QuoteFailure> {
+    match get(DataSource::Binance, &binance_url(market, requests), &[]) {
+        Ok(body) => binance_outcome(market, &body, requests),
+        Err(failure) => binance_refusal(market, requests, failure),
     }
-    Ok(binance_quotes(&rows, requests))
+}
+
+/// What a failed request says. A futures market asked for by name and refused is one the exchange
+/// never listed; a refused spot batch is left to be halved.
+pub fn binance_refusal(
+    market: Market,
+    requests: &[QuoteRequest],
+    failure: QuoteFailure,
+) -> Result<Outcome, QuoteFailure> {
+    match (failure, requests) {
+        (QuoteFailure::Rejected(_), [one]) if binance::endpoints(market).ticker_batch.is_none() => {
+            Ok(Outcome {
+                rejected: HashSet::from([one.symbol.clone()]),
+                complete: true,
+                ..Outcome::default()
+            })
+        }
+        (failure, _) => Err(failure),
+    }
+}
+
+/// The quotes of an answer. A futures answer also says which of the asked markets do not exist,
+/// those it lacks: a spot request for an unknown one is refused instead, and found by halving.
+pub fn binance_outcome(
+    market: Market,
+    body: &str,
+    requests: &[QuoteRequest],
+) -> Result<Outcome, QuoteFailure> {
+    let mut outcome = Outcome::from_quotes(parse_binance(body, requests)?);
+    if binance::endpoints(market).ticker_batch.is_none() {
+        let answer = json(body)?;
+        let listed: HashSet<String> = binance_tickers(&answer)
+            .into_iter()
+            .flatten()
+            .filter_map(|ticker| Some(ticker.get("symbol")?.as_str()?.to_uppercase()))
+            .collect();
+        outcome.rejected = requests
+            .iter()
+            .filter(|request| !listed.contains(&binance_pair(&request.symbol)))
+            .map(|request| request.symbol.clone())
+            .collect();
+        outcome.complete = true;
+    }
+    Ok(outcome)
 }
 
 /// How many answers in a row may fail before an adapter stops asking: the endpoint is
@@ -326,8 +398,9 @@ fn coingecko(requests: &[QuoteRequest]) -> Result<HashMap<String, SourceQuote>, 
     // One `/coins/markets` call prices every coin id, costing the limiter a single slot.
     super::super::net::rate_limit::coingecko().wait_for_slot();
     let url = format!(
-        "https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&ids={ids}\
+        "{}/coins/markets?vs_currency=usd&ids={ids}\
          &sparkline=false&price_change_percentage=24h&per_page={}",
+        crate::service::market::coingecko::BASE_URL,
         requests.len().min(250)
     );
     parse_coingecko_markets(&get(DataSource::CoinGecko, &url, &[])?, requests)
@@ -347,7 +420,7 @@ fn dexscreener(requests: &[QuoteRequest]) -> Outcome {
     let mut outcome = Outcome::default();
     let mut limited = false;
     for (chain, pairs) in by_chain {
-        for page in pairs.chunks(chunk_size(DataSource::DexScreener)) {
+        for page in pairs.chunks(chunk_size(DataSource::DexScreener.into())) {
             let names: Vec<String> = page.iter().map(|request| request.symbol.clone()).collect();
             if limited {
                 outcome.failed.push((names, QuoteFailure::RateLimited));
@@ -372,7 +445,7 @@ fn dexscreener(requests: &[QuoteRequest]) -> Outcome {
 
 fn alpaca(requests: &[QuoteRequest]) -> Result<HashMap<String, SourceQuote>, QuoteFailure> {
     let Some((key, secret)) = crate::service::keychain::api_keys::alpaca_credentials() else {
-        return Err(QuoteFailure::CredentialsMissing);
+        return Err(QuoteFailure::CredentialsMissing(DataSource::Alpaca));
     };
     let symbols = requests
         .iter()
@@ -388,13 +461,222 @@ fn alpaca(requests: &[QuoteRequest]) -> Result<HashMap<String, SourceQuote>, Quo
     parse_alpaca_snapshots(&body, requests)
 }
 
+/// Oanda's `/accounts/{id}/pricing`: the mid of the inside bid and ask of every instrument
+/// asked for, plus the price about a day ago so the change column has a basis. The day-ago
+/// prices are read from the cache only; the ones it lacks are refreshed in the background, so
+/// one slow candle request cannot stall the quote round for every provider.
+fn oanda(
+    requests: &[QuoteRequest],
+    day_ago: &Arc<Mutex<DayAgoReferences>>,
+    refreshing: &Arc<AtomicBool>,
+) -> Result<HashMap<String, SourceQuote>, QuoteFailure> {
+    let Some(login) = crate::service::keychain::api_keys::oanda_credentials() else {
+        return Err(QuoteFailure::CredentialsMissing(DataSource::Oanda));
+    };
+    let symbols = requests
+        .iter()
+        .map(|request| request.symbol.to_uppercase())
+        .collect::<Vec<_>>()
+        .join(",");
+    let request = crate::service::market::oanda::api_request(
+        &login,
+        &format!(
+            "/accounts/{}/pricing?instruments={symbols}",
+            login.account_id
+        ),
+    );
+    let body = get(
+        DataSource::Oanda,
+        &request.url,
+        &[("Authorization", request.authorization.as_str())],
+    )?;
+    let mut quotes = parse_oanda_pricing(&body, requests)?;
+    let now = crate::clock::now_ms();
+    let environment = login.environment;
+    let stale = {
+        let references = lock(day_ago);
+        references.fill(environment, &mut quotes, requests, now);
+        references.stale(environment, requests, now)
+    };
+    if !stale.is_empty()
+        && refreshing
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    {
+        let references = Arc::clone(day_ago);
+        let flag = Arc::clone(refreshing);
+        crate::service::work_queue::submit_for(DataSource::Oanda, move || {
+            for instrument in stale {
+                if let Ok(reference) = oanda_day_ago_price(&login, &instrument, now) {
+                    lock(&references).insert(environment, instrument, reference);
+                }
+            }
+            flag.store(false, Ordering::Release);
+        });
+    }
+    Ok(quotes)
+}
+
+const HOUR_MS: i64 = 3_600_000;
+
+#[derive(Clone, Copy)]
+struct DayAgoReference {
+    hour: i64,
+    price: Option<f64>,
+}
+
+fn day_ago_hour(now: i64) -> i64 {
+    (now - 24 * HOUR_MS).div_euclid(HOUR_MS) * HOUR_MS
+}
+
+/// Each Oanda instrument's reference for a given cutoff hour, apart by environment: a practice
+/// quote is never measured against a live candle, nor the other way round.
+#[derive(Default)]
+struct DayAgoReferences(HashMap<(OandaEnvironment, String), DayAgoReference>);
+
+impl DayAgoReferences {
+    fn current(
+        &self,
+        environment: OandaEnvironment,
+        instrument: &str,
+        now: i64,
+    ) -> Option<DayAgoReference> {
+        self.0
+            .get(&(environment, instrument.to_uppercase()))
+            .copied()
+            .filter(|reference| reference.hour == day_ago_hour(now))
+    }
+
+    /// Attach references already obtained for the current cutoff hour.
+    fn fill(
+        &self,
+        environment: OandaEnvironment,
+        quotes: &mut HashMap<String, SourceQuote>,
+        requests: &[QuoteRequest],
+        now: i64,
+    ) {
+        for request in requests {
+            if let Some(quote) = quotes.get_mut(&request.symbol)
+                && let Some(reference) = self.current(environment, &request.symbol, now)
+            {
+                quote.previous_day_price = reference.price;
+            }
+        }
+    }
+
+    /// The instruments that have no reference for the current cutoff hour.
+    fn stale(
+        &self,
+        environment: OandaEnvironment,
+        requests: &[QuoteRequest],
+        now: i64,
+    ) -> Vec<String> {
+        requests
+            .iter()
+            .map(|request| request.symbol.to_uppercase())
+            .filter(|instrument| self.current(environment, instrument, now).is_none())
+            .collect()
+    }
+
+    fn insert(
+        &mut self,
+        environment: OandaEnvironment,
+        instrument: String,
+        reference: DayAgoReference,
+    ) {
+        self.0.insert((environment, instrument), reference);
+    }
+}
+
+/// The opening midpoint of the candle covering 24 hours ago. A closed market
+/// has no reference for that hour.
+fn oanda_day_ago_price(
+    login: &OandaCredentials,
+    instrument: &str,
+    now: i64,
+) -> Result<DayAgoReference, ProviderError> {
+    day_ago_reference(now, |start, end| {
+        crate::service::market::oanda::klines_range(
+            login,
+            instrument,
+            Timeframe::HOUR_1,
+            start,
+            end,
+            1,
+        )
+        .map(crate::service::normalize)
+    })
+}
+
+fn day_ago_reference(
+    now: i64,
+    fetch: impl FnOnce(i64, i64) -> Result<Vec<Kline>, ProviderError>,
+) -> Result<DayAgoReference, ProviderError> {
+    let hour = day_ago_hour(now);
+    let price = fetch(hour, hour + HOUR_MS)?
+        .into_iter()
+        .find(|candle| candle.open_time == hour)
+        .map(|candle| candle.open);
+    Ok(DayAgoReference { hour, price })
+}
+
+/// `{"prices": [{"instrument": "EUR_USD", "bids": [{"price": "1.08501"}], "asks": [{"price":
+/// "1.08521"}], "time": ISO}]}`: the quote of a market is the mid of its inside bid and ask.
+/// A market that is not tradeable right now has empty level arrays, so the closeout prices
+/// are the fallback.
+pub fn parse_oanda_pricing(
+    body: &str,
+    requests: &[QuoteRequest],
+) -> Result<HashMap<String, SourceQuote>, QuoteFailure> {
+    let value = json(body)?;
+    let prices = value
+        .get("prices")
+        .and_then(Value::as_array)
+        .ok_or_else(|| QuoteFailure::Failed(tr!("Unexpected Oanda response").to_owned()))?;
+    let mut quotes = HashMap::new();
+    for request in requests {
+        let Some(price) = prices.iter().find(|price| {
+            price
+                .get("instrument")
+                .and_then(Value::as_str)
+                .is_some_and(|name| name.eq_ignore_ascii_case(&request.symbol))
+        }) else {
+            continue;
+        };
+        let bid = number(price.pointer("/bids/0/price"))
+            .or_else(|| number(price.pointer("/closeoutBid")));
+        let ask = number(price.pointer("/asks/0/price"))
+            .or_else(|| number(price.pointer("/closeoutAsk")));
+        let mid = match (bid, ask) {
+            (Some(bid), Some(ask)) => (bid + ask) / 2.0,
+            _ => continue,
+        };
+        if mid > 0.0 {
+            quotes.insert(
+                request.symbol.clone(),
+                SourceQuote {
+                    price: mid,
+                    previous_day_price: None,
+                    volume_24h: None,
+                    volume_kind: None,
+                    timestamp_ms: price
+                        .pointer("/time")
+                        .and_then(Value::as_str)
+                        .and_then(crate::format::parse_iso8601),
+                },
+            );
+        }
+    }
+    Ok(quotes)
+}
+
 /// The hourly points a prediction market's quote reads: a month of them, from which the price a
 /// day before the last one is picked.
 const PREDICTION_POINTS: u32 = 720;
 
 /// The price a day before the last point of `series` (oldest first), or the oldest one when the
 /// market has not been traded that long.
-fn day_before(series: &[crate::model::Kline]) -> Option<f64> {
+fn day_before(series: &[Kline]) -> Option<f64> {
     const DAY_MS: i64 = 86_400_000;
     let last = series.last()?;
     series
@@ -466,6 +748,20 @@ const DOLLAR_QUOTES: [&str; 8] = [
     "USDT", "USDC", "BUSD", "FDUSD", "TUSD", "USDP", "DAI", "USD",
 ];
 
+/// The tickers of a `/ticker/24hr` answer: a list, or the one object of a market asked for alone.
+/// A futures market asked for alone that no longer trades is answered with an empty object. An
+/// empty list says nothing about any market, so it is no answer.
+fn binance_tickers(answer: &Value) -> Option<&[Value]> {
+    match answer {
+        Value::Array(tickers) if !tickers.is_empty() => Some(tickers),
+        Value::Object(ticker) if ticker.is_empty() => Some(&[]),
+        Value::Object(ticker) if ticker.contains_key("symbol") => {
+            Some(std::slice::from_ref(answer))
+        }
+        _ => None,
+    }
+}
+
 /// `/ticker/24hr?type=MINI`: `openPrice` is the rolling 24h open, a truer day-change
 /// reference than a candle picked from the last 25 hours.
 pub fn parse_binance(
@@ -473,20 +769,14 @@ pub fn parse_binance(
     requests: &[QuoteRequest],
 ) -> Result<HashMap<String, SourceQuote>, QuoteFailure> {
     let value = json(body)?;
-    let rows = value
-        .as_array()
-        .ok_or_else(|| QuoteFailure::Failed(tr!("Unexpected Binance response").to_owned()))?;
-    Ok(binance_quotes(rows, requests))
-}
-
-fn binance_quotes(rows: &[Value], requests: &[QuoteRequest]) -> HashMap<String, SourceQuote> {
-    let tickers: HashMap<String, &Value> = rows
+    let tickers: HashMap<String, &Value> = binance_tickers(&value)
+        .ok_or_else(|| QuoteFailure::Failed(tr!("Unexpected Binance response").to_owned()))?
         .iter()
         .filter_map(|ticker| Some((ticker.get("symbol")?.as_str()?.to_uppercase(), ticker)))
         .collect();
     let mut quotes = HashMap::new();
     for request in requests {
-        let symbol = request.symbol.to_uppercase();
+        let symbol = binance_pair(&request.symbol);
         let Some(ticker) = tickers.get(&symbol) else {
             continue;
         };
@@ -510,7 +800,7 @@ fn binance_quotes(rows: &[Value], requests: &[QuoteRequest]) -> HashMap<String, 
         }
         quotes.insert(request.symbol.clone(), quote);
     }
-    quotes
+    Ok(quotes)
 }
 
 /// `/ticker/24hr`: every spot market in one answer (its `symbols` parameter is ignored); the
@@ -939,8 +1229,32 @@ pub fn parse_alpaca_snapshots(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn one_futures_market_is_asked_by_name_and_more_as_the_whole_list() {
+        let ask = |symbol: &str| QuoteRequest {
+            symbol: symbol.to_owned(),
+            chain: None,
+        };
+        assert_eq!(
+            binance_url(Market::Perpetual, &[ask("BTCUSDT.P")]),
+            "https://fapi.binance.com/fapi/v1/ticker/24hr?symbol=BTCUSDT"
+        );
+        assert_eq!(
+            binance_url(Market::Perpetual, &[ask("BTCUSDT.P"), ask("ETHUSDT.P")]),
+            "https://fapi.binance.com/fapi/v1/ticker/24hr"
+        );
+        let one = r#"{"symbol":"BTCUSDT","lastPrice":"2","openPrice":"1","quoteVolume":"5"}"#;
+        let outcome = binance_outcome(Market::Perpetual, one, &[ask("BTCUSDT.P")]).expect("parsed");
+        assert_eq!(outcome.quotes["BTCUSDT.P"].price, 2.0);
+        assert!(outcome.rejected.is_empty());
+        let body = r#"[{"symbol":"BTCUSDT","lastPrice":"2","openPrice":"1","quoteVolume":"5"}]"#;
+        let quotes = parse_binance(body, &[ask("BTCUSDT.P")]).expect("parsed");
+        assert_eq!(quotes["BTCUSDT.P"].price, 2.0);
+        assert_eq!(quotes["BTCUSDT.P"].volume_24h, Some(5.0), "dollar quoted");
+    }
+
+    #[test]
     fn a_prediction_quote_compares_with_the_price_a_day_earlier() {
-        use crate::model::Kline;
+        use Kline;
         let point = |hours: i64, price: f64| Kline {
             open_time: hours * 3_600_000,
             close_time: hours * 3_600_000,
@@ -1333,7 +1647,7 @@ mod tests {
 
     #[test]
     fn the_binance_url_encodes_its_symbol_list() {
-        let url = binance_url(&[request("btcusdt"), request("ETHUSDT")]);
+        let url = binance_url(Market::Spot, &[request("btcusdt"), request("ETHUSDT")]);
         assert_eq!(
             url,
             "https://api.binance.com/api/v3/ticker/24hr?symbols=%5B%22BTCUSDT%22%2C%22ETHUSDT%22%5D&type=MINI"
@@ -1462,13 +1776,163 @@ mod tests {
     }
 
     #[test]
+    fn oanda_quotes_are_the_mid_of_the_inside_bid_and_ask() {
+        // Oanda answers with arrays of price levels; the first of each is the inside market.
+        let body = r#"{
+            "prices":[
+                {"instrument":"EUR_USD","bids":[{"price":"1.08501","liquidity":10000000}],"asks":[{"price":"1.08521","liquidity":10000000}],"status":"tradeable","time":"2026-10-09T13:00:00Z"},
+                {"instrument":"XAU_USD","bids":[{"price":"2650.10"}],"asks":[{"price":"2650.30"}],"status":"tradeable","time":"2026-10-09T13:00:00Z"},
+                {"instrument":"HALTED","bids":[],"asks":[],"closeoutBid":"1.10000","closeoutAsk":"1.10020","status":"halted","time":"2026-10-09T13:00:00Z"},
+                {"instrument":"NOLEVELS","status":"halted"}
+            ]
+        }"#;
+        let quotes = parse_oanda_pricing(
+            body,
+            &[
+                request("eur_usd"),
+                request("XAU_USD"),
+                request("HALTED"),
+                request("NOLEVELS"),
+                request("ABSENT"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(quotes.len(), 3);
+        assert_eq!(quotes["eur_usd"].price, 1.08511);
+        assert_eq!(
+            quotes["eur_usd"].timestamp_ms,
+            Some(crate::format::days_from_civil(2026, 10, 9) * 86_400_000 + 13 * 3_600_000)
+        );
+        assert_eq!(quotes["XAU_USD"].price, 2650.2);
+        // A halted market still has a price, from its closeout levels.
+        assert_eq!(quotes["HALTED"].price, 1.10010);
+        assert!(parse_oanda_pricing("not json", &[request("EUR_USD")]).is_err());
+        assert!(
+            parse_oanda_pricing(r#"{"errorMessage":"bad"}"#, &[request("EUR_USD")])
+                .expect_err("no prices")
+                == QuoteFailure::Failed("Unexpected Oanda response".to_owned())
+        );
+    }
+
+    #[test]
+    fn the_day_ago_reference_requests_the_hour_covering_the_cutoff() {
+        let hour = crate::format::parse_iso8601("2026-11-25T17:00:00Z").unwrap();
+        let now = hour + 24 * HOUR_MS + 123_456;
+        let reference = day_ago_reference(now, |start, end| {
+            assert_eq!((start, end), (hour, hour + HOUR_MS));
+            Ok(vec![Kline {
+                open_time: start,
+                close_time: end - 1,
+                open: 5100.0,
+                high: 5110.0,
+                low: 5090.0,
+                close: 5105.0,
+                volume: 1.0,
+            }])
+        })
+        .unwrap();
+        assert_eq!(reference.price, Some(5100.0));
+    }
+
+    #[test]
+    fn a_closed_hour_has_no_reference_and_is_not_fetched_again() {
+        let now = crate::format::parse_iso8601("2026-11-29T23:00:00Z").unwrap();
+        let reference = day_ago_reference(now, |_, _| Ok(Vec::new())).unwrap();
+        assert_eq!(reference.price, None);
+        let mut references = DayAgoReferences::default();
+        references.insert(OandaEnvironment::Live, "EUR_USD".to_owned(), reference);
+        assert!(
+            references
+                .stale(OandaEnvironment::Live, &[request("EUR_USD")], now + 1)
+                .is_empty()
+        );
+    }
+
+    fn quote(price: f64) -> SourceQuote {
+        SourceQuote {
+            price,
+            previous_day_price: None,
+            volume_24h: None,
+            volume_kind: None,
+            timestamp_ms: None,
+        }
+    }
+
+    #[test]
+    fn the_publication_path_reads_only_the_cache_and_the_rest_is_stale() {
+        let requests = vec![
+            request("EUR_USD"),
+            request("SPX500_USD"),
+            request("NOQUOTE"),
+        ];
+        let mut quotes: HashMap<String, SourceQuote> = requests
+            .iter()
+            .map(|request| (request.symbol.clone(), quote(1.0)))
+            .collect();
+        let now = 25 * HOUR_MS - 1;
+        let live = OandaEnvironment::Live;
+        let mut references = DayAgoReferences::default();
+        references.insert(
+            live,
+            "EUR_USD".to_owned(),
+            DayAgoReference {
+                hour: day_ago_hour(now),
+                price: Some(1.05),
+            },
+        );
+        references.fill(live, &mut quotes, &requests, now);
+        assert_eq!(quotes["EUR_USD"].previous_day_price, Some(1.05));
+        assert_eq!(
+            quotes["SPX500_USD"].previous_day_price, None,
+            "no network read on the publication path"
+        );
+        assert_eq!(
+            references.stale(live, &requests, now),
+            ["SPX500_USD", "NOQUOTE"],
+            "the instruments to refresh in the background"
+        );
+        // Once the entry ages out it is stale too, and a fresh quote is left without a change.
+        let aged = now + 1;
+        assert_eq!(
+            references.stale(live, &requests, aged),
+            ["EUR_USD", "SPX500_USD", "NOQUOTE"]
+        );
+        let mut fresh: HashMap<String, SourceQuote> =
+            HashMap::from([(request("EUR_USD").symbol, quote(1.1))]);
+        references.fill(live, &mut fresh, &requests, aged);
+        assert_eq!(fresh["EUR_USD"].previous_day_price, None);
+    }
+
+    #[test]
+    fn a_reference_serves_only_the_environment_it_was_read_from() {
+        let now = 25 * HOUR_MS;
+        let requests = vec![request("EUR_USD")];
+        let mut references = DayAgoReferences::default();
+        references.insert(
+            OandaEnvironment::Live,
+            "EUR_USD".to_owned(),
+            DayAgoReference {
+                hour: day_ago_hour(now),
+                price: Some(1.05),
+            },
+        );
+        let mut quotes = HashMap::from([(requests[0].symbol.clone(), quote(1.1))]);
+        references.fill(OandaEnvironment::Practice, &mut quotes, &requests, now);
+        assert_eq!(quotes["EUR_USD"].previous_day_price, None);
+        assert_eq!(
+            references.stale(OandaEnvironment::Practice, &requests, now),
+            ["EUR_USD"]
+        );
+    }
+
+    #[test]
     fn failures_describe_themselves() {
         assert_eq!(
             QuoteFailure::RateLimited.message(),
             "Rate limited by the provider"
         );
         assert!(
-            QuoteFailure::CredentialsMissing
+            QuoteFailure::CredentialsMissing(DataSource::Alpaca)
                 .message()
                 .contains("Alpaca")
         );
@@ -1477,15 +1941,18 @@ mod tests {
 
     #[test]
     fn chunk_sizes_respect_each_providers_limit() {
-        assert_eq!(chunk_size(DataSource::Coinbase), 20);
-        assert_eq!(chunk_size(DataSource::DexScreener), 30);
-        assert_eq!(chunk_size(DataSource::CoinGecko), 250);
+        assert_eq!(chunk_size(DataSource::Coinbase.into()), 20);
+        assert_eq!(chunk_size(DataSource::DexScreener.into()), 30);
+        assert_eq!(chunk_size(DataSource::CoinGecko.into()), 250);
     }
 
     #[test]
     fn a_quote_failure_is_worded_in_the_language() {
         use crate::i18n::{Locale, with_locale};
-        for failure in [QuoteFailure::RateLimited, QuoteFailure::CredentialsMissing] {
+        for failure in [
+            QuoteFailure::RateLimited,
+            QuoteFailure::CredentialsMissing(DataSource::Oanda),
+        ] {
             let english = failure.message();
             assert_ne!(with_locale(Locale::PSEUDO, || failure.message()), english);
         }

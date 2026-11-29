@@ -10,7 +10,7 @@ mod warning;
 use super::search_box::compact_search_box;
 use super::{self as kit, MenuRow, scroll};
 use crate::i18n::tr;
-use crate::model::{DataSource, Timeframe};
+use crate::model::{Listing, Timeframe};
 use crate::ui::{icons::Icon, theme};
 use catalog::Catalog;
 use eframe::egui::{self, Align, Id, Layout, Response, Sense, Ui, vec2};
@@ -25,7 +25,7 @@ pub struct TimeframePickerInput<'a> {
     pub favorites: &'a [Timeframe],
     pub custom: &'a [Timeframe],
     /// The chart sources that will use the picked timeframe.
-    pub sources: &'a [DataSource],
+    pub sources: &'a [Listing],
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
