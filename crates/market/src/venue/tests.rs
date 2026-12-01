@@ -80,7 +80,7 @@ fn a_venue_without_a_time_range_refuses_one_asked_of_it_directly_and_makes_no_re
 }
 
 #[test]
-fn a_chart_takes_its_forming_candle_from_a_socket_on_six_venues_and_seven_listings() {
+fn a_chart_takes_its_forming_candle_from_a_socket_on_six_venues_and_eight_listings() {
     assert_eq!(
         having(|venue| venue.candle_stream().is_some()),
         [Binance, Okx, Kraken, Bybit, Gate, Mexc]
@@ -95,6 +95,7 @@ fn a_chart_takes_its_forming_candle_from_a_socket_on_six_venues_and_seven_listin
         [
             Listing::spot(Binance),
             Listing::BINANCE_PERPETUAL,
+            Listing::BINANCE_PERPETUAL_SECONDS,
             Listing::spot(Okx),
             Listing::spot(Kraken),
             Listing::spot(Bybit),

@@ -880,11 +880,21 @@ mod tests {
             let (shown, rest) = favorites_and_the_rest(&Timeframe::PRESETS, width);
             let (_, without) = favorites_and_the_rest(&[], width);
             assert_eq!(rest, without, "a favorite cost a button at {width}");
-            assert_eq!(
-                shown,
-                Timeframe::PRESETS[..shown.len()],
-                "the first favorites stay at {width}"
+            let current = input(&[], true).timeframe;
+            assert!(
+                shown.contains(&current),
+                "the current favorite stays at {width}"
             );
+            let other: Vec<_> = shown
+                .into_iter()
+                .filter(|timeframe| *timeframe != current)
+                .collect();
+            let first: Vec<_> = Timeframe::PRESETS
+                .into_iter()
+                .filter(|timeframe| *timeframe != current)
+                .take(other.len())
+                .collect();
+            assert_eq!(other, first, "the first other favorites stay at {width}");
         }
         let few = [Timeframe::MINUTE_15, Timeframe::HOUR_4, Timeframe::DAY_1];
         assert_eq!(favorites_and_the_rest(&few, 1600.0).0, few);
@@ -913,12 +923,13 @@ mod tests {
                 });
             });
             output.textures_delta.clear();
-            // Where the popover's own "45s" chip is drawn: no favorite below is "45s".
+            // The description only appears in the menu's interval row.
+            let seconds = crate::model::labels::timeframe_description(Timeframe::SECOND_45);
             let chip = output
                 .shapes
                 .iter()
                 .find_map(|clipped| match &clipped.shape {
-                    egui::Shape::Text(text) if text.galley.text() == "45s" => Some(text.pos),
+                    egui::Shape::Text(text) if text.galley.text() == seconds => Some(text.pos),
                     _ => None,
                 });
             (egui::Popup::is_any_open(&ctx), chip)

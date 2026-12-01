@@ -352,7 +352,7 @@ mod tests {
         );
         let limited = error_of("BTCUSDT.P", Err(http::Error::Status(429)));
         assert_eq!(limited.kind, ErrorKind::RateLimited);
-        assert_eq!(limited.venue, Listing::BINANCE_PERPETUAL);
+        assert_eq!(limited.venue, Listing::BINANCE_PERPETUAL_SECONDS);
         assert_eq!(
             error_of("BTCUSDT", Ok(r#"{"code":-1121,"msg":"Invalid symbol."}"#)).kind,
             ErrorKind::Malformed("expected a candle array".to_owned())
@@ -428,7 +428,7 @@ mod tests {
         assert!(spot.endpoints.klines_url.contains("api.binance.com/api/v3"));
         let perp = Target::of(&symbol("btcusdt.p"));
         assert_eq!(perp.pair, "BTCUSDT");
-        assert_eq!(perp.listing, Listing::BINANCE_PERPETUAL);
+        assert_eq!(perp.listing, Listing::BINANCE_PERPETUAL_SECONDS);
         assert!(
             perp.endpoints
                 .klines_url
@@ -437,6 +437,29 @@ mod tests {
         assert_eq!(Target::of(&symbol("龙USDT.P")).pair, "%E9%BE%99USDT");
         assert_eq!(Target::of(&symbol("btc.p")).pair, "BTCUSDT");
         assert_eq!(Target::of(&symbol("btc/usdt")).pair, "BTCUSDT");
+    }
+
+    #[test]
+    fn only_supported_perpetual_seconds_use_the_continuous_rest_route() {
+        let rig = Rig::new();
+        let body = format!(r#"[[{},"10","12","9","11","2",{}]]"#, NOON, NOON + 999,);
+        rig.http.on(
+            "/continuousKlines?pair=BTCUSDT&contractType=PERPETUAL&interval=1s",
+            &body,
+        );
+        let binance = venue(&rig);
+        let btc = symbol("BTCUSDT.P");
+        let candles = binance
+            .fetch_candles(&CandleRequest::latest(&btc, Timeframe::SECOND_1, 1))
+            .unwrap();
+        assert_eq!(candles.len(), 1);
+        assert_eq!(candles[0].open_time, NOON);
+
+        let sol = symbol("SOLUSDT.P");
+        let error = binance
+            .fetch_candles(&CandleRequest::latest(&sol, Timeframe::SECOND_1, 1))
+            .unwrap_err();
+        assert!(error.is_unsupported_interval());
     }
 
     #[test]

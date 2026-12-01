@@ -325,11 +325,6 @@ impl ChartRuns {
         self.handed = None;
     }
 
-    pub fn reset(&mut self) {
-        self.stop_all();
-        self.logging_paused.clear();
-    }
-
     /// The new series has no bars of its own yet.
     pub fn suspend_series(&mut self) {
         self.suspended = true;

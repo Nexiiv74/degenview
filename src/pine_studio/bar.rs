@@ -62,8 +62,8 @@ fn items(state: &BarState) -> (Vec<BarItem>, Vec<BarItem>) {
     timeframe.keep_label = true;
     timeframe.weight = SEMIBOLD;
     timeframe.access = Some(tr!(
-        "Timeframe: {description}. Choose another",
-        description = crate::model::labels::timeframe_description(state.market.timeframe)
+        "Timeframe: {timeframe}. Choose another",
+        timeframe = crate::model::labels::timeframe_description(state.market.timeframe)
     ));
     left.push(Item::Button(timeframe));
     left.push(Item::Separator);
