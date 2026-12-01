@@ -166,14 +166,16 @@ anchors, or an anchor to the latest bar).
   pair of rows beside it (two above against two below; one if only one is left; a tie grows upward) until it
   holds the value area percentage (70 by default, **doc**) of the volume. This is the classical market-profile
   method: TradingView does not document its own (**inferred**), and the area is not simply the middle 70 % of the price range.
-- Drawn: bars from the range's left edge (or its right, leftwards) up to 70 % of its width; rows outside
-  the value area dimmer; the point of control (optionally run on to the edge of the chart) and the value area's
-  high and low as lines.
+- The histogram grows from the range's left edge (or its right edge, leftwards) and uses up to 70 %
+  of the range width by default. Rows are separated by a small gap when the zoom allows it.
+- The Style tab has separate up/down colors for volume inside and outside the value area. The outside
+  colors default to two shades of gray. The value area's high and low share a color, thickness and
+  line style. The point of control has its own stroke and can extend to the right edge of the chart.
 
 **What the data can and cannot say.** A bar carries one volume and a range, not the trades inside it. TradingView
 refines a profile with lower-timeframe bars (down to one second, stepping through 1, 5, 15, 30, 60, 240 minutes and a day until
-the range holds fewer than 5,000 bars); this build has no bars under an hour, so a profile here is a distribution of
-the chart's own bars and must not be read as tick-accurate. Volume is not comparable across sources (CoinGecko,
+the range holds fewer than 5,000 bars). DegenView profiles use the chart's own bars.
+Volume is not comparable across sources (CoinGecko,
 Polymarket, Kalshi and CoinMarketCap send none; Binance and Coinbase send base volume, GeckoTerminal quote volume;
 Alpaca's volume is IEX's, a few percent of the market, below 1D and consolidated from 1D), so a profile's absolute volume is not labelled, only its shape. A range that starts before the
 oldest bar the chart has loaded covers the loaded bars only, and says so (`From the loaded bars only`): scrolling
@@ -208,8 +210,9 @@ move a position's stop and draw another ghost run (each uploads one record), and
 
 ## Not done, approximate or unverified
 
-- **Nothing was compared with TradingView**; every visual (label plates, zone and candle colours, arrow heads, the profile's
-  look) is chosen here or taken from the Charting Library's defaults.
+- The fixed range profile's row spacing, outside colors and line controls were compared with
+  reference screenshots. The other tools' visuals were chosen here or taken from the Charting
+  Library's defaults.
 - **Inferred**: the Bars pattern's placement clicks and its mirror and flip; the Ghost feed's candle model; the Sector's construction;
   the Position forecast's success rule; how a new position is sized; a double-hit bar counting as the stop; the value area
   and point of control methods; the profile's width, placement and colours; the VWAP not resetting and its default bands;

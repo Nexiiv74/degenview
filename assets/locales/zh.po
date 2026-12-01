@@ -7314,6 +7314,10 @@ msgstr "内部"
 msgid "Inside pitchfork"
 msgstr "内部叉子线"
 
+#: src/ui/drawing/properties/forecast_pages.rs
+msgid "Inside value area"
+msgstr "价值区内"
+
 #: src/model/editor_theme/roles.rs
 msgid "Integer and decimal literals."
 msgstr "整数和小数字面量。"
@@ -10426,6 +10430,10 @@ msgstr "空心星"
 #: src/ui/pine/style_view.rs
 msgid "Outputs without a color well take their color bar by bar from the script."
 msgstr "没有颜色框的输出，其颜色由脚本逐根K线决定。"
+
+#: src/ui/drawing/properties/forecast_pages.rs
+msgid "Outside value area"
+msgstr "价值区外"
 
 #: src/ui/portfolio/cards/top_performers.rs
 msgid "Over {period}"

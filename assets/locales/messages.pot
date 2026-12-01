@@ -8364,6 +8364,10 @@ msgid ""
 "watchlists you want to bring over."
 msgstr ""
 
+#: src/ui/drawing/properties/forecast_pages.rs
+msgid "Inside value area"
+msgstr ""
+
 #: src/model/editor_theme/roles.rs
 msgid "Integer and decimal literals."
 msgstr ""
@@ -11951,6 +11955,10 @@ msgstr ""
 #: src/ui/pine/style_view.rs
 msgid ""
 "Outputs without a color well take their color bar by bar from the script."
+msgstr ""
+
+#: src/ui/drawing/properties/forecast_pages.rs
+msgid "Outside value area"
 msgstr ""
 
 #: src/ui/portfolio/cards/top_performers.rs

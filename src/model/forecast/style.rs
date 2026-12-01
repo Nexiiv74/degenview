@@ -9,7 +9,8 @@
 //! otherwise (**inferred**). Pure: no egui types.
 
 use crate::i18n::tr;
-use crate::model::chart::kind::{PriceSource, Rgba};
+use crate::model::chart::kind::{LineDash, PriceSource, Rgba};
+use crate::model::drawings::style::MAX_STROKE_WIDTH;
 use serde::{Deserialize, Serialize};
 
 /// `value` when finite and within `range`, clamped into it; `fallback` when it is not a number.
@@ -298,10 +299,17 @@ pub struct ProfileOptions {
     pub value_area_lines: bool,
     /// Run the point of control on to the right edge of the plot.
     pub extend_poc: bool,
+    /// Up and down volume colors within the value area.
     pub up: Rgba,
     pub down: Rgba,
+    pub outside_up: Rgba,
+    pub outside_down: Rgba,
     pub poc_color: Rgba,
+    pub poc_width: f32,
+    pub poc_dash: LineDash,
     pub value_area_color: Rgba,
+    pub value_area_width: f32,
+    pub value_area_dash: LineDash,
 }
 
 impl Default for ProfileOptions {
@@ -319,8 +327,14 @@ impl Default for ProfileOptions {
             extend_poc: false,
             up: [41, 98, 255, 153],
             down: [251, 192, 45, 153],
+            outside_up: [160, 164, 170, 153],
+            outside_down: [100, 105, 113, 153],
             poc_color: [242, 54, 69, 255],
+            poc_width: 1.5,
+            poc_dash: LineDash::Solid,
             value_area_color: [41, 98, 255, 255],
+            value_area_width: 2.0,
+            value_area_dash: LineDash::Solid,
         }
     }
 }
@@ -334,6 +348,10 @@ impl ProfileOptions {
         self.ticks = self.ticks.clamp(1, MAX_ROW_TICKS);
         self.value_area = within(self.value_area, (0.0, 100.0), default.value_area);
         self.width = within(self.width, (5.0, 100.0), default.width);
+        let line_widths = (0.5, MAX_STROKE_WIDTH);
+        self.poc_width = within(self.poc_width, line_widths, default.poc_width);
+        self.value_area_width =
+            within(self.value_area_width, line_widths, default.value_area_width);
         self
     }
 }
@@ -482,5 +500,34 @@ mod tests {
         let partial: PositionOptions = serde_json::from_str(r#"{"account": 5000.0}"#).unwrap();
         assert_eq!(partial.account, 5_000.0);
         assert_eq!(partial.risk, 25.0);
+    }
+
+    #[test]
+    fn existing_profiles_keep_their_colors_and_accept_new_style_settings() {
+        let mut profile: ProfileOptions = serde_json::from_str(
+            r#"{"rows":200,"width":30,"up":[0,128,255,190],"down":[116,60,194,180],
+                "poc_color":[255,255,255,255],"value_area_color":[40,100,255,255]}"#,
+        )
+        .unwrap();
+        assert_eq!((profile.rows, profile.width), (200, 30.0));
+        assert_eq!(profile.up, [0, 128, 255, 190]);
+        assert_eq!(profile.down, [116, 60, 194, 180]);
+        assert_eq!(profile.poc_color, [255, 255, 255, 255]);
+        assert_eq!(profile.value_area_color, [40, 100, 255, 255]);
+        assert_eq!(profile.outside_down, ProfileOptions::default().outside_down);
+        assert_eq!(profile.value_area_dash, LineDash::Solid);
+
+        profile.outside_up = [220, 220, 220, 128];
+        profile.outside_down = [80, 80, 80, 200];
+        profile.poc_width = 1.0;
+        profile.value_area_width = 3.0;
+        profile.value_area_dash = LineDash::Dashed;
+        let json = serde_json::to_string(&profile).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ProfileOptions>(&json)
+                .unwrap()
+                .sanitized(),
+            profile
+        );
     }
 }

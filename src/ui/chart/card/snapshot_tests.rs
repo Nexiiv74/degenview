@@ -1384,6 +1384,14 @@ fn forecast_drawings() -> Vec<(&'static str, Drawing)> {
     };
     let candles = super::canvas_tests::series(300);
     let pattern = BarsPattern::capture(&candles, 200, 236, at(255, 232.0)).expect("a pattern");
+    let profile = Tool::FixedRangeVolumeProfile;
+    let mut profile_style = profile.default_style();
+    profile_style.profile.rows = 200;
+    profile_style.profile.width = 30.0;
+    profile_style.profile.up = [0, 147, 226, 186];
+    profile_style.profile.down = [118, 63, 206, 186];
+    profile_style.profile.poc_color = [255, 255, 255, 255];
+    profile_style.profile.poc_width = 1.0;
     vec![
         (
             "long-position",
@@ -1429,10 +1437,8 @@ fn forecast_drawings() -> Vec<(&'static str, Drawing)> {
         ),
         (
             "fixed-range-volume-profile",
-            build(
-                Tool::FixedRangeVolumeProfile,
-                &[at(225, 230.0), at(272, 230.0)],
-            ),
+            Drawing::build(profile, 1, &[at(225, 230.0), at(272, 230.0)], profile_style)
+                .expect("a fixed range profile"),
         ),
         (
             "anchored-volume-profile",

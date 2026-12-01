@@ -312,6 +312,7 @@ pub(in crate::ui) struct Projection<'a> {
 #[derive(Clone, Copy, PartialEq)]
 struct ProjectionKey {
     plot: Rect,
+    pixels_per_point: f32,
     slot_width: f32,
     start: usize,
     lead: f32,
@@ -378,6 +379,7 @@ impl Projection<'_> {
         let len = self.times.len();
         ProjectionKey {
             plot: self.plot,
+            pixels_per_point: self.pixels_per_point,
             slot_width: self.slot_width,
             start: self.start,
             lead: self.lead,

@@ -7350,6 +7350,10 @@ msgstr "Dentro"
 msgid "Inside pitchfork"
 msgstr "Horquilla interior"
 
+#: src/ui/drawing/properties/forecast_pages.rs
+msgid "Inside value area"
+msgstr "Dentro del área de valor"
+
 #: src/model/editor_theme/roles.rs
 msgid "Integer and decimal literals."
 msgstr "Literales enteros y decimales."
@@ -10462,6 +10466,10 @@ msgstr "Estrella con contorno"
 #: src/ui/pine/style_view.rs
 msgid "Outputs without a color well take their color bar by bar from the script."
 msgstr "Las salidas sin selector de color toman su color barra a barra del script."
+
+#: src/ui/drawing/properties/forecast_pages.rs
+msgid "Outside value area"
+msgstr "Fuera del área de valor"
 
 #: src/ui/portfolio/cards/top_performers.rs
 msgid "Over {period}"

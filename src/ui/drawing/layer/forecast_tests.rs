@@ -786,19 +786,19 @@ fn a_profile_is_a_histogram_of_each_rows_volume_beside_the_range() {
     let options = profile_style(4).profile;
     assert_eq!(screen.boxes.len(), 2, "the two rows with volume");
     // The longest bar is 70 % of 300 wide, from the range's left edge: the bottom row (99 to 101.5,
-    // y = 210 to 185) is the longest, the top (106.5 to 109, y = 135 to 110) half of it. All
-    // of it is down volume (the bars close where they open), inside the value area.
+    // y = 210 to 185) is the longest, the top (106.5 to 109, y = 135 to 110) half of it.
+    // At 2x, the half-pixel inset is a quarter point per edge. All volume here is down.
     let same = |rect: Rect, left: f32, top: f32, right: f32, bottom: f32| {
         near(rect.left_top(), pos2(left, top)) && near(rect.right_bottom(), pos2(right, bottom))
     };
     assert!(
-        same(screen.boxes[0].rect, 0.0, 185.0, 210.0, 210.0),
+        same(screen.boxes[0].rect, 0.0, 185.25, 210.0, 209.75),
         "{:?}",
         screen.boxes[0].rect
     );
     assert_eq!(screen.boxes[0].color, options.down);
     assert!(
-        same(screen.boxes[1].rect, 0.0, 110.0, 105.0, 135.0),
+        same(screen.boxes[1].rect, 0.0, 110.25, 105.0, 134.75),
         "{:?}",
         screen.boxes[1].rect
     );
@@ -806,17 +806,22 @@ fn a_profile_is_a_histogram_of_each_rows_volume_beside_the_range() {
 
 #[test]
 fn the_point_of_control_and_the_value_area_are_drawn_across_the_range() {
+    let mut style = profile_style(4);
+    style.profile.poc_width = 1.0;
+    style.profile.poc_dash = LineDash::Dotted;
+    style.profile.value_area_width = 3.0;
     let screen = built_on(
         Tool::FixedRangeVolumeProfile,
         &[at(0, 100.0), at(2, 100.0)],
-        profile_style(4),
+        style,
         &clustered(),
         false,
     );
-    let options = profile_style(4).profile;
+    let options = style.profile;
     // The point of control is the middle of the lowest row: 100.25, y = 197.5.
     let poc = &screen.styled[0];
     assert_eq!(poc.color, options.poc_color);
+    assert_eq!((poc.width, poc.dash), (1.0, LineDash::Dotted));
     assert!(near(poc.path[0], pos2(0.0, 197.5)) && near(poc.path[1], pos2(300.0, 197.5)));
     // The value area (70 % of 3 = 2.1: the lowest row has 2, so it grows by the pair above it,
     // which holds the top row's 1) spans every row: its edges are 109 and 99.
@@ -830,30 +835,86 @@ fn the_point_of_control_and_the_value_area_are_drawn_across_the_range() {
     assert!(
         screen.styled[1..]
             .iter()
-            .all(|line| line.dash == LineDash::Dashed)
+            .all(|line| line.width == 3.0 && line.dash == LineDash::Solid)
     );
 }
 
 #[test]
-fn rows_outside_the_value_area_are_dimmer() {
-    // Nearly all the volume in the lowest row: the value area is that row alone, and the faint
-    // volume at the top is outside it.
-    let mut data = bars(&[
-        100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 108.0,
-    ]);
-    data[11].volume = 0.1;
+fn rows_above_and_below_the_value_area_use_their_own_up_and_down_colors() {
+    let mut data = bars(&[100.0, 100.0, 105.0, 110.0, 110.0]);
+    data[0].close = 101.0;
+    data[2].volume = 20.0;
+    data[3].close = 111.0;
+    let mut style = profile_style(3);
+    style.profile.outside_up = [240, 240, 240, 128];
+    style.profile.outside_down = [80, 80, 80, 200];
     let screen = built_on(
         Tool::FixedRangeVolumeProfile,
-        &[at(0, 100.0), at(11, 100.0)],
-        profile_style(4),
+        &[at(0, 100.0), at(4, 110.0)],
+        style,
         &data,
         false,
     );
-    let options = profile_style(4).profile;
-    assert_eq!(screen.boxes[0].color, options.down);
-    let faint = screen.boxes.last().unwrap().color;
-    assert!(faint[3] < options.down[3], "{faint:?}");
-    assert_eq!(faint[0..3], options.down[0..3]);
+    let options = style.profile;
+    assert_eq!(
+        screen.boxes.iter().map(|bar| bar.color).collect::<Vec<_>>(),
+        [
+            options.outside_up,
+            options.outside_down,
+            options.down,
+            options.outside_up,
+            options.outside_down,
+        ]
+    );
+}
+
+#[test]
+fn histogram_rows_are_separate_and_dense_rows_do_not_overlap() {
+    let data = bars(&[100.0, 100.0]);
+    let scale = scale(false);
+    let mut proj = projection(&data, &scale);
+    let high_dpi = proj.key();
+    proj.pixels_per_point = 1.0;
+    assert!(
+        proj.key() != high_dpi,
+        "the gutter depends on the window DPI"
+    );
+
+    for (count, pixels_per_point, gap) in [(4, 1.0, 1.0), (4, 2.0, 0.5), (200, 2.0, 0.0)] {
+        proj.pixels_per_point = pixels_per_point;
+        let drawing = Drawing::build(
+            Tool::FixedRangeVolumeProfile,
+            1,
+            &[at(0, 100.0), at(1, 100.0)],
+            profile_style(count),
+        )
+        .unwrap();
+        let screen = shape::build(&drawing, &proj).unwrap();
+        assert_eq!(screen.boxes.len(), count as usize);
+        for pair in screen.boxes.windows(2) {
+            assert!(pair[0].rect.height() > 0.0);
+            assert!((pair[0].rect.top() - pair[1].rect.bottom() - gap).abs() < 0.001);
+        }
+    }
+}
+
+#[test]
+fn all_volume_at_one_price_is_still_visible() {
+    let mut data = bars(&[100.0, 100.0]);
+    for bar in &mut data {
+        bar.low = bar.close;
+        bar.high = bar.close;
+    }
+    let screen = built_on(
+        Tool::FixedRangeVolumeProfile,
+        &[at(0, 100.0), at(1, 100.0)],
+        profile_style(200),
+        &data,
+        false,
+    );
+    assert_eq!(screen.boxes.len(), 1);
+    let row = screen.boxes[0].rect;
+    assert_eq!((row.center().y, row.height()), (200.0, 0.5));
 }
 
 #[test]

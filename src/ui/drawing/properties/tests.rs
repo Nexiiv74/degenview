@@ -546,6 +546,11 @@ fn gallery_of_the_new_pages() {
             Tab::Inputs,
         ),
         (
+            "dialog-profile-style",
+            Tool::FixedRangeVolumeProfile,
+            Tab::Style,
+        ),
+        (
             "dialog-measure-inputs",
             Tool::DateAndPriceRange,
             Tab::Inputs,

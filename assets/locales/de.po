@@ -7350,6 +7350,10 @@ msgstr "Innen"
 msgid "Inside pitchfork"
 msgstr "Inside-Pitchfork"
 
+#: src/ui/drawing/properties/forecast_pages.rs
+msgid "Inside value area"
+msgstr "Innerhalb des Wertbereichs"
+
 #: src/model/editor_theme/roles.rs
 msgid "Integer and decimal literals."
 msgstr "Ganzzahl- und Dezimalliterale."
@@ -10462,6 +10466,10 @@ msgstr "Stern (Umriss)"
 #: src/ui/pine/style_view.rs
 msgid "Outputs without a color well take their color bar by bar from the script."
 msgstr "Ausgaben ohne Farbfeld erhalten ihre Farbe Balken für Balken vom Skript."
+
+#: src/ui/drawing/properties/forecast_pages.rs
+msgid "Outside value area"
+msgstr "Außerhalb des Wertbereichs"
 
 #: src/ui/portfolio/cards/top_performers.rs
 msgid "Over {period}"

@@ -162,6 +162,7 @@ fn has_style_page(caps: Caps) -> bool {
         Caps::MIDDLE_POINT,
         Caps::BOX,
         Caps::EMOJI,
+        Caps::PROFILE,
     ]
     .into_iter()
     .any(|cap| caps.has(cap))

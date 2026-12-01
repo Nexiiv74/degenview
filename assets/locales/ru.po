@@ -7916,6 +7916,10 @@ msgstr "Внутри"
 msgid "Inside pitchfork"
 msgstr "Внутренние вилы"
 
+#: src/ui/drawing/properties/forecast_pages.rs
+msgid "Inside value area"
+msgstr "Внутри зоны стоимости"
+
 #: src/model/editor_theme/roles.rs
 msgid "Integer and decimal literals."
 msgstr "Целочисленные и десятичные литералы."
@@ -11262,6 +11266,10 @@ msgstr "Контурная звезда"
 msgid ""
 "Outputs without a color well take their color bar by bar from the script."
 msgstr "Выходы без ячейки цвета берут цвет побарно из скрипта."
+
+#: src/ui/drawing/properties/forecast_pages.rs
+msgid "Outside value area"
+msgstr "Вне зоны стоимости"
 
 #: src/ui/portfolio/cards/top_performers.rs
 msgid "Over {period}"

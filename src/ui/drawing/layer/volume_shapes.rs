@@ -22,10 +22,6 @@ use eframe::egui::{Pos2, Rect, pos2, vec2};
 
 /// How far (px) beyond the shape its labels may reach, for its bounds.
 const REACH: f32 = 60.0;
-/// A row shorter than this (px) is still drawn this tall, so a thin row is not invisible.
-const MIN_ROW_HEIGHT: f32 = 0.5;
-/// The share of its colour's opacity a row outside the value area keeps.
-const OUTSIDE_VALUE_AREA: f32 = 0.55;
 /// The opacity of the shade between a VWAP's bands.
 const BAND_SHADE: f32 = 0.12;
 
@@ -257,8 +253,8 @@ fn profile(
             built.poc_price(),
             to,
             options.poc_color,
-            1.5,
-            LineDash::Solid,
+            options.poc_width,
+            options.poc_dash,
         ));
     }
     if options.value_area_lines {
@@ -267,8 +263,8 @@ fn profile(
                 price,
                 right,
                 options.value_area_color,
-                1.0,
-                LineDash::Dashed,
+                options.value_area_width,
+                options.value_area_dash,
             ));
         }
     }
@@ -288,7 +284,7 @@ fn profile(
 }
 
 /// The bars of the histogram, from the range's left edge (or its right, leftwards) as wide as the
-/// longest bar is allowed, each in its mode's colours, those outside the value area faded.
+/// longest bar is allowed, with separate colors inside and outside the value area.
 fn histogram(
     screen: &mut Screen,
     built: &forecast::volume_profile::Profile,
@@ -315,15 +311,27 @@ fn histogram(
         return;
     }
     let length = |volume: f64| (volume / scale) as f32 * longest;
+    let pixel = 1.0 / proj.pixels_per_point;
     for (index, row) in built.rows.iter().enumerate() {
         let (y0, y1) = (proj.scale.y(row.high), proj.scale.y(row.low));
         let (top, bottom) = (y0.min(y1), y0.max(y1));
         if bottom < proj.plot.top() - 1.0 || top > proj.plot.bottom() + 1.0 {
             continue;
         }
-        let bottom = bottom.max(top + MIN_ROW_HEIGHT);
-        let inside = index >= built.value_area.0 && index <= built.value_area.1;
-        let tint = |color: Rgba| faded(color, if inside { 1.0 } else { OUTSIDE_VALUE_AREA });
+        // A single row can contain all volume at one price. Give it at least one pixel.
+        // Between multiple rows, leave a pixel of space where the chart scale has room.
+        let space = bottom - top - pixel;
+        let inset = if built.rows.len() == 1 {
+            space.min(0.0) / 2.0
+        } else {
+            space.clamp(0.0, pixel) / 2.0
+        };
+        let (top, bottom) = (top + inset, bottom - inset);
+        let (up_color, down_color) = if (built.value_area.0..=built.value_area.1).contains(&index) {
+            (options.up, options.down)
+        } else {
+            (options.outside_up, options.outside_down)
+        };
         let mut bar = |from: f32, to: f32, color: Rgba| {
             if (to - from).abs() > 0.0 {
                 screen.boxes.push(ColorBox {
@@ -331,27 +339,23 @@ fn histogram(
                         pos2(origin + direction * from, top),
                         pos2(origin + direction * to, bottom),
                     ),
-                    color: tint(color),
+                    color,
                 });
             }
         };
         match options.volume {
-            ProfileVolume::Total => bar(0.0, length(row.total()), options.up),
+            ProfileVolume::Total => bar(0.0, length(row.total()), up_color),
             ProfileVolume::UpDown => {
                 let up = length(row.up);
-                bar(0.0, up, options.up);
-                bar(up, up + length(row.down), options.down);
+                bar(0.0, up, up_color);
+                bar(up, up + length(row.down), down_color);
             }
             ProfileVolume::Delta => {
                 let delta = row.up - row.down;
                 bar(
                     0.0,
                     length(delta.abs()),
-                    if delta >= 0.0 {
-                        options.up
-                    } else {
-                        options.down
-                    },
+                    if delta >= 0.0 { up_color } else { down_color },
                 );
             }
         }
