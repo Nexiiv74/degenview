@@ -1440,7 +1440,20 @@ mod tests {
                 let height = if typed.is_some() { 520.0 } else { HEIGHT };
                 let mut screen = Screen::new(vec2(width, height));
                 theme::apply(&screen.ctx, app_theme);
-                let (at, _) = timeframe_button(&input, width);
+                let bar_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, HEIGHT));
+                let mut at = None;
+                screen.run(vec![], |ui| {
+                    let mut bar_ui = ui.new_child(egui::UiBuilder::new().max_rect(bar_rect));
+                    let (_, buttons) =
+                        bar::geometry(&bar_ui, &left_items(&input), &right_items(&input), width);
+                    let button = buttons
+                        .iter()
+                        .find(|button| button.menu == Some(Menu::Timeframe))
+                        .expect("timeframe button is visible");
+                    at = Some(pos2((button.from + button.to) * 0.5, HEIGHT * 0.5));
+                    show(&mut bar_ui, &input);
+                });
+                let at = at.expect("the first frame measured the toolbar");
                 let click = |pressed| egui::Event::PointerButton {
                     pos: at,
                     button: egui::PointerButton::Primary,
@@ -1476,10 +1489,14 @@ mod tests {
                         show(&mut bar_ui, &input);
                     }));
                 }
-                screen.save(
-                    &format!("timeframe-picker-{name}-{theme_name}"),
-                    last.expect("a frame"),
-                );
+                let last = last.expect("a frame");
+                if typed.is_some() {
+                    assert!(
+                        egui::Popup::is_any_open(&screen.ctx),
+                        "{name} has the picker open"
+                    );
+                }
+                screen.save(&format!("timeframe-picker-{name}-{theme_name}"), last);
             }
         }
     }
