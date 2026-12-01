@@ -33,7 +33,9 @@ The offset counts from the **newest** bar. Two consequences are deliberate:
   pointer, as there; the compensation for a held view is applied to the drag too.
 
 The Canvas right margin stays the default placement of the newest bar; panning into empty space is
-temporary viewport state and never writes the Canvas setting.
+temporary viewport state and never writes the Canvas setting. It goes on until two bars are left on
+screen (`MIN_BARS_AHEAD`, Lightweight Charts' minimum), so what a script or a drawing put ahead of
+the last bar can be brought into view.
 
 ## Gestures
 
@@ -173,20 +175,32 @@ in bars, not pixels); a symbol or timeframe change resets it as before (`reset_v
 
 ## Older history
 
-`model::market::history` holds the pure rules; `workspace::Chart::{request_older, receive_older}` own the
+`degenview_market_core::market::history` holds the pure rules; `workspace::Chart::{request_older, receive_older}` own the
 request. When the view is within two screens of the oldest candle held (`ChartCard::near_oldest_bar`),
 or right after the first fetch (`OlderHistory::untouched`, so the first page is already there when
 the user scrolls), or while a script on the chart is visible and the chart holds fewer than
 `history::SCRIPT_DEPTH` candles (5,000, what TradingView's Basic plan runs a script over; a script
 keeps state over days, so over the first 500 candles it draws less than it does there), the chart
-asks `service::fetch_klines_range` for the 1,000 candles before it,
+asks `service::fetch_candles` (`Span::Between` from 0) for the 1,000 candles before it,
 through the work queue. One request is out at a time, a failure waits 15 s, an empty page marks the
-start of history, and a page for a market or timeframe the chart has left is dropped. A refresh
-keeps the older candles it did not bring (`history::with_older`) once a page has been loaded or
-while one is in flight (a bar that opened meanwhile moves the oldest bar held, and the page, asked
-for with the old end, would leave it missing); the chart holds at most 100,000 candles.
+start of history, and a page for a market or timeframe the chart has left is dropped; the chart
+holds at most 100,000 candles; a full series drops its oldest 1,000 at once and is not paged back
+where it was cut.
 
-`DataSource::supports_older_history(timeframe)` says what can page. Coarser bars (1w, 1M, 3M, 1Y)
+A refresh asks for the newest candles and never forgets the ones before them
+(`history::refreshed`), paged or not: a provider that answers a window of its latest candles moves
+the window on with every new bar, and a series that moved with it would be another history each
+time (scripts would start over, silently, and a new bar's once-per-bar alerts would be lost with
+the replay). The series starts again only when it does not have the candle an answer begins with:
+what lies between is unknown (a sleeping computer, or a live candle added after an outage), and what
+was known of the older history is forgotten with it. An empty answer changes nothing. One gap is not
+seen: a live feed that kept adding candles for longer than an answer spans while every refresh failed,
+with candles of its own missing. Line charts (prediction markets,
+CoinMarketCap) are the window they were asked for, so each answer replaces them.
+
+`service::pages_back(source, timeframe)` says what can page: a source whose venue serves older
+pages (`Candles::serves_ranges`) and whose history goes on past one page of its base candles
+(`DataSource::history_outlasts_a_page`, which only GeckoTerminal's 180 days limit). Coarser bars (1w, 1M, 3M, 1Y)
 are folded from finer pages with `bucket::Grid::fold`, whose first bucket is dropped when the
 page was cut by the request, so a bar is never split across two pages.
 
@@ -200,8 +214,8 @@ page was cut by the request, so a bar is never split across two pages.
 | Kraken | Once. Its `OHLC` always answers the newest 720 candles of an interval (`since` cannot page back), so a chart holds 12 hours of 1m, 30 days of 1h, 120 days of 4h and 2 years of 1D: the first 500 load with the chart, the first older page brings the other 220 and the next one is empty. 1W / 1M / 1Y fold from those days, and a fold's first fragment is dropped. |
 | OKX | Yes, every timeframe (`history-candles` pages of 300 with an `after` cursor, folded; spaced 100 ms for its 20 requests per 2 seconds). Bucket opens match Binance and Coinbase (`live_sources_cut_the_same_buckets`). |
 | Alpaca | Yes, every timeframe (needs the API keys; `start`/`end` bars). Not verified live. |
-| DexScreener | Hourly only. GeckoTerminal's free API serves the last 180 days (`before_timestamp` older than that is HTTP 401, taken as the start of history), so daily bars arrive whole (about 180) and 1W / 1M / 3M / 1Y are shallow by nature. |
-| CoinGecko, prediction markets, CoinMarketCap | No: no time-range fetch is implemented. The chart stops at what a refresh brings. |
+| DexScreener | Hourly only. A first candle that began before the 180 days is left out. GeckoTerminal's free API serves the last 180 days (`before_timestamp` older than that is HTTP 401, taken as the start of history), so daily bars arrive whole (about 180) and 1W / 1M / 3M / 1Y are shallow by nature. |
+| CoinGecko, prediction markets, CoinMarketCap | No: no time-range fetch is implemented. The chart reaches back to its first load (CoinGecko keeps what later refreshes leave behind; line charts do not). |
 
 There is no loading indicator; the view does not move while a page loads.
 
@@ -253,9 +267,8 @@ compared.
 **Not verified against TradingView.** TradingView's public docs do not state axis-drag direction,
 double-click behavior, right-side whitespace limits, or when autoscale turns off. These are
 inferred: dragging the body vertically turns autoscale off; dragging the price axis keeps it on
-(the app's existing behavior); the time axis stretches with the newest bar fixed; whitespace is
-bounded so that 20 bars remain on screen; the 4 pt vertical lock-in. Check them against the
-product before calling any of them final.
+(the app's existing behavior); the time axis stretches with the newest bar fixed; the 4 pt
+vertical lock-in. Check them against the product before calling any of them final.
 
 ## Not done
 

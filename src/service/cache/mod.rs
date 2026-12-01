@@ -10,15 +10,15 @@ pub mod control;
 pub mod disk;
 pub mod lookup;
 
-use crate::model::{DataSource, Kline, Listing, Timeframe};
-use crate::service::ProviderError;
+use crate::service::for_source;
+use degenview_market::error::ProviderError;
+use degenview_market::venue::candles::TAIL_LIMIT;
+use degenview_market::venue::info::Caching;
+use degenview_market_core::{DataSource, Kline, Listing, Timeframe};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-/// Candles a refresh asks for when it only needs the end of a held series. Four is at least two
-/// whole buckets of a folded interval, so the oldest (cut by the request) can be dropped.
-pub const TAIL_LIMIT: u32 = 4;
 /// Series kept at once; the least recently fetched goes first.
 const MAX_ENTRIES: usize = 64;
 /// A series older than this is fetched whole again rather than patched.
@@ -31,33 +31,24 @@ pub struct Policy {
     pub fresh: Duration,
 }
 
-/// The series worth holding, and for how long they are served as they are. Binance answers a
-/// length of its own in one cheap request and has a live feed; folded from a finer one, a series
-/// can take a dozen requests, so it is held and refreshed by its tail like the other folds. OKX
-/// answers 300 candles a request, so even a chart of its own length takes two. The
-/// line charts are small.
+/// The series worth holding, and for how long they are served as they are: what the venue says of
+/// its own series (`Caching`). The line charts are small and not held.
 pub fn policy(listing: impl Into<Listing>, timeframe: Timeframe) -> Option<Policy> {
     let listing = listing.into();
-    let fresh = match listing.source {
-        DataSource::CoinGecko => 120,
-        DataSource::DexScreener => 30,
-        DataSource::Coinbase | DataSource::Okx | DataSource::Alpaca => 0,
-        DataSource::Binance if listing.has_continuous_seconds() && timeframe.is_subminute() => {
-            return None;
-        }
-        DataSource::Binance if listing == Listing::BINANCE_PERPETUAL_SECONDS => 1,
-        DataSource::Binance | DataSource::Bybit | DataSource::Gate | DataSource::Mexc
-            if listing
-                .plan(timeframe)
-                .is_some_and(|plan| !plan.is_native()) =>
-        {
-            0
-        }
-        _ => return None,
+    if listing.has_continuous_seconds() {
+        return (!timeframe.is_subminute()).then_some(Policy {
+            fresh: Duration::from_secs(1),
+        });
+    }
+    let fresh = match for_source(listing.source).info().caching {
+        Caching::Never => return None,
+        Caching::Always(fresh) => fresh,
+        Caching::WhenFolded => listing
+            .plan(timeframe)
+            .is_some_and(|plan| !plan.is_native())
+            .then_some(Duration::ZERO)?,
     };
-    Some(Policy {
-        fresh: Duration::from_secs(fresh),
-    })
+    Some(Policy { fresh })
 }
 
 struct Entry {
@@ -129,7 +120,7 @@ pub fn fetch(
     let flight = {
         let mut held = held()
             .lock()
-            .map_err(|_| ProviderError::other("The candle cache stopped"))?;
+            .map_err(|_| ProviderError::interrupted(source))?;
         // Series nobody waits on are forgotten, so the table follows the entries.
         if held.flights.len() > MAX_ENTRIES * 4 {
             held.flights
@@ -139,12 +130,12 @@ pub fn fetch(
     };
     let _turn = flight
         .lock()
-        .map_err(|_| ProviderError::other("The candle cache stopped"))?;
+        .map_err(|_| ProviderError::interrupted(source))?;
 
     let current = {
         let held = held()
             .lock()
-            .map_err(|_| ProviderError::other("The candle cache stopped"))?;
+            .map_err(|_| ProviderError::interrupted(source))?;
         held.entries
             .get(&key)
             .filter(|entry| entry.requested >= limit)
@@ -223,7 +214,7 @@ fn forget_where(forget: impl Fn(&str) -> bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::service::net::http;
+    use degenview_market::ports::http;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn candle(open_time: i64, close: f64) -> Kline {
@@ -341,7 +332,10 @@ mod tests {
         let provider = |limit: u32| {
             asked.lock().unwrap().push(limit);
             if limit == TAIL_LIMIT {
-                Err(ProviderError::other("No data in that window"))
+                Err(ProviderError::refused(
+                    degenview_market_core::DataSource::Alpaca,
+                    "No data in that window",
+                ))
             } else {
                 Ok(series(0..10))
             }
@@ -373,7 +367,10 @@ mod tests {
         let provider = |limit: u32| {
             asked.lock().unwrap().push(limit);
             if limit == TAIL_LIMIT {
-                Err(ProviderError::from(http::Error::Status(429)))
+                Err(ProviderError::http(
+                    DataSource::Coinbase,
+                    http::Error::Status(429),
+                ))
             } else {
                 Ok(series(0..10))
             }
@@ -411,7 +408,12 @@ mod tests {
             ok,
         )
         .unwrap();
-        let broken = |_: u32| Err(ProviderError::from(http::Error::Network("down".to_owned())));
+        let broken = |_: u32| {
+            Err(ProviderError::http(
+                DataSource::Coinbase,
+                http::Error::Network("down".to_owned()),
+            ))
+        };
         assert!(
             fetch(
                 DataSource::Coinbase,
@@ -490,6 +492,33 @@ mod tests {
         assert!(policy(DataSource::Binance, Timeframe::HOUR_1).is_none());
         assert!(policy(DataSource::Polymarket, Timeframe::HOUR_1).is_none());
         assert!(policy(DataSource::DexScreener, Timeframe::HOUR_1).is_some());
+    }
+
+    #[test]
+    fn each_source_is_held_for_the_time_it_always_was() {
+        let fresh = |source: DataSource| {
+            policy(source, Timeframe::HOUR_1).map(|policy| policy.fresh.as_secs())
+        };
+        let expected = [
+            (DataSource::Binance, None),
+            (DataSource::Coinbase, Some(0)),
+            (DataSource::Okx, Some(0)),
+            (DataSource::Kraken, None),
+            (DataSource::Bybit, None),
+            (DataSource::Gate, None),
+            (DataSource::Mexc, None),
+            (DataSource::CoinGecko, Some(120)),
+            (DataSource::DexScreener, Some(30)),
+            (DataSource::Alpaca, Some(0)),
+            (DataSource::Oanda, None),
+            (DataSource::Polymarket, None),
+            (DataSource::Kalshi, None),
+            (DataSource::CoinMarketCap, None),
+        ];
+        assert_eq!(expected.map(|(source, _)| source), DataSource::ALL);
+        for (source, held) in expected {
+            assert_eq!(fresh(source), held, "{source:?}");
+        }
     }
 
     #[test]

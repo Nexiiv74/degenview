@@ -1,6 +1,6 @@
 //! What the field holds and which timeframe it points at. Pure: no drawing.
 
-use crate::model::{Timeframe, TimeframeParseError};
+use degenview_market_core::{Timeframe, TimeframeParseError};
 
 /// The field's text, read as a timeframe.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

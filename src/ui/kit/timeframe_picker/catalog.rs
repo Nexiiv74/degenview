@@ -1,7 +1,7 @@
 //! The available timeframes and keyboard order of the picker.
 
 use crate::i18n::tr;
-use crate::model::{Section, TimeUnit, Timeframe};
+use degenview_market_core::{Section, TimeUnit, Timeframe};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Step {

@@ -4,11 +4,12 @@ use super::alerts::AlertRequest;
 use super::{ChartWorkspace, WorkspaceAction};
 use crate::host::tradingview::Start;
 use crate::i18n::tr;
-use crate::model::{ChartType, DataSource, InstrumentId, Listing, Timeframe};
+use crate::model::ChartType;
 use crate::ui::chart::settings::ChartSettingsState;
 use crate::ui::kit::timeframe_picker::TimeframePick;
 use crate::ui::workspace::layout_prompts::NamePrompt;
 use crate::ui::workspace::toolbar::{self, ToolbarAction};
+use degenview_market_core::{DataSource, InstrumentId, Listing, Timeframe};
 use eframe::egui;
 
 impl ChartWorkspace {
@@ -45,7 +46,8 @@ impl ChartWorkspace {
         };
         let snapshot_shortcut =
             |action| crate::ui::shortcut::snapshot(action).map(|shortcut| shortcut.label());
-        let timeframes = crate::lock::lock(&self.store).timeframe_preferences_cached();
+        let timeframes =
+            degenview_market_core::lock::lock(&self.store).timeframe_preferences_cached();
         let sources: Vec<Listing> = self
             .charts
             .iter()
@@ -173,21 +175,24 @@ impl ChartWorkspace {
         match pick {
             TimeframePick::Chart(timeframe) => self.set_timeframe(timeframe, ctx),
             TimeframePick::ChartAndFavorite(timeframe) => {
-                let _ = crate::lock::lock(&self.store).set_timeframe_favorite(timeframe, true);
+                let _ = degenview_market_core::lock::lock(&self.store)
+                    .set_timeframe_favorite(timeframe, true);
                 self.set_timeframe(timeframe, ctx);
             }
             TimeframePick::AddCustom {
                 timeframe,
                 favorite,
             } => {
-                let _ = crate::lock::lock(&self.store).add_custom_timeframe(timeframe, favorite);
+                let _ = degenview_market_core::lock::lock(&self.store)
+                    .add_custom_timeframe(timeframe, favorite);
                 self.set_timeframe(timeframe, ctx);
             }
             TimeframePick::SetFavorite {
                 timeframe,
                 favorite,
             } => {
-                let _ = crate::lock::lock(&self.store).set_timeframe_favorite(timeframe, favorite);
+                let _ = degenview_market_core::lock::lock(&self.store)
+                    .set_timeframe_favorite(timeframe, favorite);
             }
         }
     }
@@ -249,8 +254,8 @@ mod tests {
 
     #[test]
     fn editing_a_star_updates_the_shared_list_without_switching_the_chart() {
-        use crate::model::Timeframe;
         use crate::ui::kit::timeframe_picker::TimeframePick;
+        use degenview_market_core::Timeframe;
         let mut workspace = empty_workspace(1);
         let timeframe = Timeframe::SECOND_5;
         let original = workspace.timeframe;
@@ -263,7 +268,8 @@ mod tests {
                 },
                 &ctx,
             );
-            let intervals = crate::lock::lock(&workspace.store).timeframe_preferences_cached();
+            let intervals =
+                degenview_market_core::lock::lock(&workspace.store).timeframe_preferences_cached();
             assert_eq!(intervals.favorites.contains(&timeframe), favorite);
             assert_eq!(workspace.timeframe, original);
         }

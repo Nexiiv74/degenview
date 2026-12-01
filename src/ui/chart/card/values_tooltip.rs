@@ -9,7 +9,7 @@
 use super::*;
 use crate::i18n::tr_c;
 use crate::pine::outputs::DISPLAY_DATA_WINDOW;
-use crate::ui::pine::geometry::BarAlignment;
+use crate::ui::pine::geometry::series_index;
 use std::time::Duration;
 
 /// How long the button is held still before the tooltip appears (**ours**: TradingView documents
@@ -170,15 +170,14 @@ impl ChartCard {
         }
         // The scripts' plots that ask for the data window, on the chart and in their panes, at the
         // same bar the replay-cut candles are at.
+        let hovered_from_end = info.shown_len + info.tail;
         for output in info.pine.iter().chain(&info.pane_pine) {
-            let alignment = BarAlignment::new(output, info.chart_bars, info.shown_len, info.tail);
             for plot in output
                 .plots
                 .iter()
                 .filter(|plot| plot.display & DISPLAY_DATA_WINDOW != 0)
             {
-                let Some(value) = alignment
-                    .series_slot(plot.values.len(), index)
+                let Some(value) = series_index(plot.values.len(), hovered_from_end, index)
                     .and_then(|slot| plot.values[slot])
                 else {
                     continue;
@@ -234,7 +233,7 @@ impl ChartCard {
             job.wrap.break_anywhere = true;
             painter.layout_job(job)
         };
-        let bar_color = self.bar_color(candle, previous_close);
+        let bar_color = self.bar_colors(info.chart_type).of(candle, previous_close);
         // Rows in order while they fit, keeping room for the counter when some are left out.
         let mut shown: Vec<(&str, std::sync::Arc<egui::Galley>, f32)> = Vec::new();
         let mut used = 0.0;

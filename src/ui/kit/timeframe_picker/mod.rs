@@ -10,9 +10,10 @@ mod warning;
 use super::search_box::compact_search_box;
 use super::{self as kit, MenuRow, scroll};
 use crate::i18n::tr;
-use crate::model::{Listing, Timeframe};
+use crate::model::labels;
 use crate::ui::{icons::Icon, theme};
 use catalog::Catalog;
+use degenview_market_core::{Listing, Timeframe};
 use eframe::egui::{self, Align, Id, Layout, Response, Sense, Ui, vec2};
 use keys::Keys;
 use state::{State, Typed};
@@ -56,7 +57,7 @@ pub fn show(ui: &Ui, button: &Response, input: &TimeframePickerInput) -> Option<
         .unwrap_or_default();
     let catalog = Catalog::new(input.favorites, input.custom);
     let placeholder = tr!("Add custom timeframe…");
-    let descriptions: Vec<_> = catalog.all().map(Timeframe::description).collect();
+    let descriptions: Vec<_> = catalog.all().map(labels::timeframe_description).collect();
     let header_width = kit::menu_width_for(ui, &[placeholder], 0.0);
     let list_width = kit::menu_width_for(ui, &descriptions, 0.0)
         + STAR_WIDTH
@@ -192,7 +193,7 @@ fn rows(
                         kit::menu_heading(ui, catalog::title(*section));
                         for &timeframe in timeframes {
                             let favorite = input.favorites.contains(&timeframe);
-                            let description = timeframe.description();
+                            let description = labels::timeframe_description(timeframe);
                             let (response, star) = interval_row(
                                 ui,
                                 timeframe,

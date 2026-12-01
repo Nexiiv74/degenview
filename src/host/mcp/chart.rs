@@ -13,12 +13,11 @@ use crate::mcp::types::{
     IndicatorsInfo, PineInstanceInfo, WorkspaceInfo,
 };
 use crate::model::pine::bundled;
-use crate::model::{
-    ChartType, DataSource, Drawing, DrawingCommand, IndicatorConfig, InstrumentId, Timeframe,
-};
+use crate::model::{ChartType, Drawing, DrawingCommand, IndicatorConfig};
 use crate::workspace::{
     ChartSummary, ChartTypeError, ChartWorkspace, IndicatorError, IndicatorOutcome, RemoveOutcome,
 };
+use degenview_market_core::{DataSource, InstrumentId, Timeframe};
 use eframe::egui;
 
 /// Runs a chart command on the app thread, on the workspace it names.
@@ -367,10 +366,7 @@ pub fn chart_candles(
     let meta = data::CandleMeta {
         workspace_id: workspace.id(),
         chart_id,
-        older_supported: data
-            .instrument
-            .source
-            .supports_older_history(workspace.timeframe()),
+        older_supported: crate::service::pages_back(data.instrument.source, workspace.timeframe()),
         instrument: data.instrument,
         timeframe: workspace.timeframe().label(),
         chart_type: data.chart_type,

@@ -1,10 +1,11 @@
 //! Keeping the charts' candles current: fetches, and the live candle feeds, one per streamed
 //! source on the workspace, folding its candles into the charts.
 
-use crate::model::market::live::LiveMark;
-use crate::model::{DataSource, InstrumentId, Kline, Listing, Timeframe};
-use crate::service::market::live::LiveFeed;
+use crate::service;
+use crate::service::live::LiveFeed;
 use crate::workspace::ChartWorkspace;
+use degenview_market_core::market::live::LiveMark;
+use degenview_market_core::{DataSource, InstrumentId, Kline, Listing, Timeframe, VenueSymbol};
 use eframe::egui;
 use std::time::Instant;
 
@@ -28,20 +29,20 @@ impl ChartWorkspace {
     }
 
     fn update_live_feeds(&mut self, ctx: &egui::Context) {
-        for listing in Listing::candle_streams() {
+        for listing in service::candle_stream_listings() {
             self.update_live_feed(listing, ctx);
         }
     }
 
     fn update_live_feed(&mut self, listing: Listing, ctx: &egui::Context) {
         let source = listing.source;
-        let mut symbols: Vec<String> = self
+        let mut symbols: Vec<VenueSymbol> = self
             .charts
             .iter()
             .filter(|chart| chart.is_market() && chart.source == source)
             .map(|chart| InstrumentId::new(source, chart.symbol.as_str()))
             .filter(|instrument| instrument.listing() == listing)
-            .map(|instrument| instrument.canonical_symbol())
+            .map(|instrument| instrument.venue_symbol())
             .collect();
         // The markets compared on a chart stream too, once however many overlays name them.
         for symbol in self.overlay_hub.streamed_symbols(listing) {
@@ -63,8 +64,10 @@ impl ChartWorkspace {
             _ => true,
         };
         if changed {
-            let feed = wanted
-                .and_then(|(symbols, base)| LiveFeed::connect(listing, symbols, base, ctx.clone()));
+            let feed = wanted.and_then(|(symbols, base)| {
+                let stream = service::for_source(source).candle_stream()?;
+                LiveFeed::connect(stream, listing, symbols, base, ctx.into())
+            });
             match feed {
                 Some(feed) => {
                     self.live_feeds.insert(listing, feed);
@@ -219,7 +222,7 @@ mod tests {
     /// A 1-minute kline of the bar that holds the clock now.
     fn minute_bar_now() -> Kline {
         let now = crate::clock::now_ms();
-        let open = crate::model::market::bucket::bucket_start_ms(Timeframe::MINUTE_1, now);
+        let open = degenview_market_core::market::bucket::bucket_start_ms(Timeframe::MINUTE_1, now);
         let mut bar = candle(open, 1.0);
         bar.close_time = open + 60_000 - 1;
         bar
@@ -482,7 +485,7 @@ mod tests {
             );
             assert_eq!(
                 chart.live.map(|mark| mark.for_refresh(Instant::now())),
-                Some(crate::model::market::live::LiveRefresh::Quiet)
+                Some(degenview_market_core::market::live::LiveRefresh::Quiet)
             );
         }
     }

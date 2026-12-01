@@ -63,7 +63,7 @@ fn items(state: &BarState) -> (Vec<BarItem>, Vec<BarItem>) {
     timeframe.weight = SEMIBOLD;
     timeframe.access = Some(tr!(
         "Timeframe: {description}. Choose another",
-        description = state.market.timeframe.description()
+        description = crate::model::labels::timeframe_description(state.market.timeframe)
     ));
     left.push(Item::Button(timeframe));
     left.push(Item::Separator);
@@ -89,7 +89,8 @@ impl PineStudio {
             chart_visible: self.prefs.chart_visible,
             market: self.preview.summary(),
         };
-        let timeframes = crate::lock::lock(&self.shared).timeframe_preferences_cached();
+        let timeframes =
+            degenview_market_core::lock::lock(&self.shared).timeframe_preferences_cached();
         let (left, right) = items(&state);
         let preview = &mut self.preview;
         let picker = &mut self.picker;
@@ -124,23 +125,24 @@ impl PineStudio {
                     self.preview.select_timeframe(timeframe);
                 }
                 BarAction::Timeframe(TimeframePick::ChartAndFavorite(timeframe)) => {
-                    let _ = crate::lock::lock(&self.shared).set_timeframe_favorite(timeframe, true);
+                    let _ = degenview_market_core::lock::lock(&self.shared)
+                        .set_timeframe_favorite(timeframe, true);
                     self.preview.select_timeframe(timeframe);
                 }
                 BarAction::Timeframe(TimeframePick::AddCustom {
                     timeframe,
                     favorite,
                 }) => {
-                    let _ =
-                        crate::lock::lock(&self.shared).add_custom_timeframe(timeframe, favorite);
+                    let _ = degenview_market_core::lock::lock(&self.shared)
+                        .add_custom_timeframe(timeframe, favorite);
                     self.preview.select_timeframe(timeframe);
                 }
                 BarAction::Timeframe(TimeframePick::SetFavorite {
                     timeframe,
                     favorite,
                 }) => {
-                    let _ =
-                        crate::lock::lock(&self.shared).set_timeframe_favorite(timeframe, favorite);
+                    let _ = degenview_market_core::lock::lock(&self.shared)
+                        .set_timeframe_favorite(timeframe, favorite);
                 }
             }
         }
@@ -150,8 +152,8 @@ impl PineStudio {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{DataSource, Timeframe};
     use crate::ui::kit::bar::{EDGE, HEIGHT};
+    use degenview_market_core::{DataSource, Timeframe};
     use eframe::egui::{self, Rect, pos2, vec2};
 
     /// Longer than the bar lets a label be: it is cut, and nothing else gives way.

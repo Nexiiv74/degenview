@@ -1,12 +1,12 @@
 //! The names the picker's markets are described with, loaded in the background.
 
 use super::search::Backend;
-use crate::model::DataSource;
-use crate::model::market::asset_name::AssetNames;
-use crate::service::SearchResult;
-use crate::service::market::coin_index::CoinIndex;
-use crate::service::market::names::{Directory, Listed};
+use crate::service::discovery::coin_index::CoinIndex;
+use crate::service::discovery::names::{Directory, Listed};
 use crate::service::work_queue::{self, Pending};
+use degenview_market::venue::search::SearchResult;
+use degenview_market_core::DataSource;
+use degenview_market_core::market::asset_name::AssetNames;
 use eframe::egui;
 use std::sync::Arc;
 
@@ -36,11 +36,11 @@ impl Names {
             let coins = backend.coin_names;
             self.coins = Some(work_queue::start_for(
                 DataSource::CoinGecko,
-                Some(ctx),
+                Some(ctx.into()),
                 coins,
             ));
             let listed = backend.listed_names;
-            self.listed = Some(work_queue::start(Some(ctx), listed));
+            self.listed = Some(work_queue::start(Some(ctx.into()), listed));
         }
         if let Some(coins) = self.coins.as_mut().and_then(Pending::poll)
             && !coins.is_empty()
@@ -52,6 +52,13 @@ impl Names {
         {
             self.directory.listed = listed;
         }
+    }
+
+    /// Whether a load may still change the names, for a test to wait on.
+    #[cfg(test)]
+    pub fn is_loading(&self) -> bool {
+        self.coins.as_ref().is_some_and(Pending::is_pending)
+            || self.listed.as_ref().is_some_and(Pending::is_pending)
     }
 
     pub fn of(&self, result: &SearchResult) -> AssetNames {

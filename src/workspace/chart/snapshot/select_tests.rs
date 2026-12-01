@@ -3,13 +3,13 @@
 use super::select::{Input, Selecting, Step};
 use super::*;
 use crate::host::paper::PaperHost;
-use crate::model::Kline;
 use crate::model::Tool;
 use crate::model::chart::snapshot::studio::{Area, Style};
 use crate::ui::ChartCard;
 use crate::ui::snapshot_studio::capture::{Capture, ChartCapture, LayoutCapture};
 use crate::workspace::test_support::empty_workspace;
 use crate::workspace::test_support::rectangle;
+use degenview_market_core::Kline;
 use eframe::egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2, pos2, vec2};
 
 pub(super) const HOUR: i64 = 3_600_000;
@@ -562,7 +562,8 @@ fn the_portion_shows_the_bars_and_prices_under_the_selection() {
     let frame = rig.frame_of(0);
     let whole = {
         let index = rig.workspace.chart_index(rig.ids[0]).expect("chart");
-        let parts = rig.workspace.chart_parts(&rig.ctx, index, false);
+        let now = crate::clock::now_ms();
+        let parts = rig.workspace.chart_parts(&rig.ctx, index, false, now);
         ChartCapture::new(rig.card(0), parts, 2.0, None).expect("the whole chart")
     };
     rig.begin();

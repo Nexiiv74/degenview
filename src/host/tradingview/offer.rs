@@ -1,12 +1,12 @@
 //! The offer to import from TradingView, made once: on the first launch that finds something of
 //! TradingView's to bring over. After that the import is only opened by hand.
 
-use crate::lock::lock;
 use crate::model::tradingview::library::Contents;
 use crate::service::tradingview;
 use crate::service::work_queue::{self, Pending};
 use crate::store::SharedStore;
 use crate::ui::tradingview::welcome::{self, Choice, Occasion};
+use degenview_market_core::lock::lock;
 use eframe::egui;
 use std::sync::{Arc, Mutex};
 
@@ -57,7 +57,7 @@ impl ImportOffer {
         let state = if offered(&store) {
             State::Over
         } else {
-            State::Looking(work_queue::SNAPSHOTS.start(Some(ctx), look))
+            State::Looking(work_queue::SNAPSHOTS.start(Some(ctx.into()), look))
         };
         Self {
             store,

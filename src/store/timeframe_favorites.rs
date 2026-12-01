@@ -2,7 +2,7 @@
 //! The shared setting keeps both lists together so adding and starring an interval is one write.
 
 use super::Store;
-use crate::model::Timeframe;
+use degenview_market_core::Timeframe;
 use serde::{Deserialize, Serialize};
 
 pub const KEY: &str = "timeframePicker.favorites";
@@ -29,6 +29,13 @@ pub struct TimeframePreferences {
 struct Saved {
     favorites: Vec<String>,
     custom: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Stored {
+    Nex(Saved),
+    Official(Vec<String>),
 }
 
 impl Saved {
@@ -100,7 +107,11 @@ impl Store {
 
     fn saved_timeframes(&self) -> rusqlite::Result<Saved> {
         match self.setting_strict(KEY)? {
-            Some(saved) => Ok(saved),
+            Some(Stored::Nex(saved)) => Ok(saved),
+            Some(Stored::Official(favorites)) => Ok(Saved {
+                favorites,
+                custom: self.setting_strict(LEGACY_KEY)?.unwrap_or_default(),
+            }),
             None => Ok(Saved::from_pins(
                 self.setting_strict(LEGACY_KEY)?.unwrap_or_default(),
             )),
@@ -189,4 +200,19 @@ mod tests {
             ["future interval"]
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn reads_the_official_release_favorites_and_pins_together() {
+    let store = Store::open_in_memory().unwrap();
+    store.set_setting(KEY, &["5s", "4h"]).unwrap();
+    store.set_setting(LEGACY_KEY, &["22m"]).unwrap();
+    let saved = store.timeframe_preferences();
+    assert_eq!(saved.favorites, [Timeframe::SECOND_5, Timeframe::HOUR_4]);
+    assert_eq!(saved.custom, [Timeframe::parse("22m").unwrap()]);
+    store
+        .set_timeframe_favorite(Timeframe::SECOND_5, false)
+        .unwrap();
+    assert_eq!(store.timeframe_preferences().favorites, [Timeframe::HOUR_4]);
 }

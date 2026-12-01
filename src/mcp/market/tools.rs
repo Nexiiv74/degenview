@@ -21,8 +21,9 @@ use crate::model::mcp::Permission;
 use crate::model::watchlist::WatchlistInstrument;
 use crate::model::watchlist::quote::{Freshness, WatchlistQuote};
 use crate::model::watchlist::text::market_item;
-use crate::model::{DataSource, InstrumentId};
+use crate::service::provider_message;
 use crate::store::watchlist::{ListChanges, Place};
+use degenview_market_core::{DataSource, InstrumentId};
 use rmcp::handler::server::wrapper::{Json, Parameters};
 use rmcp::model::CallToolResult;
 use rmcp::{tool, tool_router};
@@ -444,7 +445,10 @@ fn search_all(
     query: &str,
     alpaca_ready: bool,
     oanda_ready: bool,
-) -> Vec<(McpSource, Result<Vec<crate::service::SearchResult>, String>)> {
+) -> Vec<(
+    McpSource,
+    Result<Vec<degenview_market::venue::search::SearchResult>, String>,
+)> {
     std::thread::scope(|scope| {
         let handles: Vec<_> = sources
             .iter()
@@ -467,7 +471,10 @@ fn search_all(
                         );
                     }
                     // MCP reports each source's failure as text, next to its own.
-                    (source, search(data, query).map_err(|error| error.to_string()))
+                    (
+                        source,
+                        search(data, query).map_err(|error| provider_message::message(&error)),
+                    )
                 })
             })
             .collect();
@@ -664,7 +671,10 @@ impl DegenViewMcp {
             Ok(Ok(Ok(candles))) => candles,
             Ok(Ok(Err(error))) => {
                 return Err(failure(&McpError::AppUnavailable(
-                    error.to_string().chars().take(300).collect::<String>(),
+                    provider_message::message(&error)
+                        .chars()
+                        .take(300)
+                        .collect::<String>(),
                 )));
             }
             Ok(Err(_)) => {
@@ -968,7 +978,7 @@ impl DegenViewMcp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::watchlist::quote::SourceQuote;
+    use degenview_market_core::market::quote::SourceQuote;
 
     fn market(source: McpSource, symbol: &str) -> MarketRef {
         MarketRef {

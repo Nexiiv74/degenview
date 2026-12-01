@@ -6,13 +6,14 @@ use super::{
     TIMEFRAME_KEY,
 };
 use crate::format;
-use crate::i18n::tr;
-use crate::model::market::history::{MAX_CANDLES, with_older};
-use crate::model::market::live::LiveMark;
-use crate::model::{InstrumentId, Timeframe};
-use crate::service::market::live::LiveFeed;
+use crate::service::live::LiveFeed;
 use crate::service::work_queue;
-use crate::service::{self, ProviderError};
+use crate::service::{self};
+use degenview_market::error::ProviderError;
+use degenview_market_core::InstrumentId;
+use degenview_market_core::Timeframe;
+use degenview_market_core::market::history::{MAX_CANDLES, refreshed};
+use degenview_market_core::market::live::LiveMark;
 use eframe::egui;
 use std::time::Instant;
 
@@ -33,7 +34,7 @@ impl PreviewState {
         let live = self.streams_seconds();
         self.inbox = Some(work_queue::start_for(
             self.instrument().listing(),
-            Some(ctx),
+            Some(ctx.into()),
             move || {
                 if live {
                     service::fetch_klines_live(
@@ -71,11 +72,15 @@ impl PreviewState {
         };
         let base = plan.base();
         if self.live_feed.is_none() {
+            let Some(stream) = service::for_source(instrument.source).candle_stream() else {
+                return;
+            };
             self.live_feed = LiveFeed::connect(
+                stream,
                 instrument.listing(),
-                vec![instrument.canonical_symbol()],
+                vec![instrument.venue_symbol()],
                 base,
-                ctx.clone(),
+                ctx.into(),
             );
         }
         let Some(feed) = &self.live_feed else { return };
@@ -101,11 +106,8 @@ impl PreviewState {
         let Some(fetch) = &mut self.inbox else {
             return;
         };
-        let Some(result) = fetch.poll_or(|| {
-            Err(ProviderError::other(tr!(
-                "The candles could not be loaded."
-            )))
-        }) else {
+        let source = self.market.source;
+        let Some(result) = fetch.poll_or(|| Err(ProviderError::interrupted(source))) else {
             return;
         };
         self.inbox = None;
@@ -125,7 +127,7 @@ impl PreviewState {
                         live.unwrap_or_default(),
                         CANDLE_LIMIT as usize,
                     );
-                    with_older(&self.candles, candles, true)
+                    refreshed(self.market.source, &self.candles, candles).candles
                 } else {
                     fresh.candles
                 };
@@ -138,10 +140,8 @@ impl PreviewState {
 
     pub(super) fn select_market(&mut self, market: PreviewMarket) {
         if market != self.market {
-            self.set_candles(Vec::new());
-            self.show_newest_bars();
+            self.forget_candles();
             self.market = market.clone();
-            self.reset_fetch();
         }
         self.recents.retain(|m| m != &market);
         self.recents.insert(0, market);
@@ -152,15 +152,16 @@ impl PreviewState {
 
     pub(in crate::pine_studio) fn select_timeframe(&mut self, timeframe: Timeframe) {
         if timeframe != self.timeframe {
+            self.forget_candles();
             self.timeframe = timeframe;
-            self.set_candles(Vec::new());
-            self.show_newest_bars();
-            self.reset_fetch();
             self.save(TIMEFRAME_KEY, &timeframe);
         }
     }
 
-    fn reset_fetch(&mut self) {
+    /// Drop the old series and the work that could send a late answer for it.
+    fn forget_candles(&mut self) {
+        self.set_candles(Vec::new());
+        self.show_newest_bars();
         self.inbox = None;
         self.live_feed = None;
         self.live_fold.reset();

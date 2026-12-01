@@ -11,6 +11,7 @@ use crate::pine::syntax::ast::{
     Argument, AssignmentOperator, BinaryOperator, DeclarationMode, Expression, FunctionKind,
     Literal, Qualifier, Statement, TypeAnnotation, TypeRef, UnaryOperator,
 };
+use crate::pine::syntax::scopes;
 use crate::pine::syntax::traversal::assigned_names;
 use crate::pine::{Diagnostic, DiagnosticCategory, SourceRange, ValueType};
 
@@ -63,6 +64,15 @@ pub struct Checked {
     /// `label.set_text`), by call-site number, where the receiver's type is known. A call to a
     /// method the script declares is a `resolutions` entry instead.
     pub builtin_methods: HashMap<usize, String>,
+    /// For a call site the checker could not settle, the script's callables that could take it, by
+    /// position like `resolutions`. A method called on a value of unknown type that is not a
+    /// parameter without a type has none if a builtin method has its name.
+    pub candidates: HashMap<usize, Vec<usize>>,
+    /// The call sites of `candidates` that may also run the builtin method of that name.
+    pub maybe_builtin: HashSet<usize>,
+    /// The names (by source offset) whose history is read while they hold a value of a user type,
+    /// an object or an enum.
+    pub user_type_histories: HashSet<usize>,
 }
 
 type Scope = HashMap<String, Inferred>;
@@ -70,6 +80,11 @@ type Scope = HashMap<String, Inferred>;
 pub struct TypeChecker {
     diagnostics: Vec<Diagnostic>,
     reassigned: HashSet<String>,
+    /// The names of `for [x, y] in` that mean an outer variable in the loop (`scopes::resolve`),
+    /// by the loop's slot: whether that variable is a global.
+    outer_reads: HashMap<scopes::Slot, bool>,
+    /// What the function being checked saw before its parameters were added.
+    function_globals: Scope,
     types: Types,
     enums: HashSet<String>,
     /// The fields of each user type the script declares, in order.
@@ -87,6 +102,11 @@ pub struct TypeChecker {
     edges: Vec<(usize, usize, SourceRange)>,
     resolutions: HashMap<usize, usize>,
     builtin_methods: HashMap<usize, String>,
+    candidates: HashMap<usize, Vec<usize>>,
+    maybe_builtin: HashSet<usize>,
+    user_type_histories: HashSet<usize>,
+    /// The parameters without a type of the function being checked.
+    untyped_parameters: HashSet<String>,
     /// The value of the statement just checked, which a function returns when it is the last.
     last: Inferred,
     /// Whether the script imports a library, whose methods this checker cannot see.
@@ -126,6 +146,12 @@ impl TypeChecker {
         let mut checker = Self {
             diagnostics: Vec::new(),
             reassigned: assigned_names(statements),
+            outer_reads: scopes::resolve(statements)
+                .unread()
+                .iter()
+                .map(|(slot, variable)| (*slot, matches!(variable, scopes::Binding::Global(_))))
+                .collect(),
+            function_globals: Scope::new(),
             types: Types::default(),
             enums,
             udts,
@@ -137,6 +163,10 @@ impl TypeChecker {
             edges: Vec::new(),
             resolutions: HashMap::new(),
             builtin_methods: HashMap::new(),
+            candidates: HashMap::new(),
+            maybe_builtin: HashSet::new(),
+            user_type_histories: HashSet::new(),
+            untyped_parameters: HashSet::new(),
             last: Inferred::Unknown,
             imports,
         };
@@ -158,6 +188,9 @@ impl TypeChecker {
             diagnostics: checker.diagnostics,
             resolutions: checker.resolutions,
             builtin_methods: checker.builtin_methods,
+            candidates: checker.candidates,
+            maybe_builtin: checker.maybe_builtin,
+            user_type_histories: checker.user_type_histories,
         }
     }
 
@@ -167,6 +200,9 @@ impl TypeChecker {
         self.edges.clear();
         self.resolutions.clear();
         self.builtin_methods.clear();
+        self.candidates.clear();
+        self.maybe_builtin.clear();
+        self.user_type_histories.clear();
         self.last = Inferred::Unknown;
         self.current = None;
         self.read_unsettled = false;
@@ -262,10 +298,26 @@ impl TypeChecker {
                     };
                     let mut inner = scope.clone();
                     let series = Some(Qualifier::Series);
-                    if let Some(index) = index {
-                        inner.insert(index.clone(), self.inferred_of(&first, series));
+                    let names = [(index.as_ref(), first), (Some(value), element)];
+                    for (slot, (name, ty)) in names.into_iter().enumerate() {
+                        let Some(name) = name else {
+                            continue;
+                        };
+                        match self.outer_reads.get(&(range.start.offset, slot)) {
+                            // The body reads the outer variable, so the name has its type. A
+                            // global wins over a parameter of its name.
+                            Some(true) => {
+                                if let Some(global) = self.function_globals.get(name) {
+                                    inner.insert(name.clone(), *global);
+                                }
+                            }
+                            Some(false) => {}
+                            None => {
+                                let value = self.inferred_of(&ty, series);
+                                inner.insert(name.clone(), value);
+                            }
+                        }
                     }
-                    inner.insert(value.clone(), self.inferred_of(&element, series));
                     self.check_statements(body, &mut inner);
                 }
                 Statement::WhileLoop {
@@ -333,6 +385,7 @@ impl TypeChecker {
                     range,
                     ..
                 } => {
+                    self.function_globals.clone_from(scope);
                     let mut inner = scope.clone();
                     for parameter in parameters {
                         if let Some(default) = &parameter.default_value {
@@ -349,9 +402,15 @@ impl TypeChecker {
                         };
                         inner.insert(parameter.name.clone(), value);
                     }
+                    self.untyped_parameters = parameters
+                        .iter()
+                        .filter(|parameter| parameter.type_ref.is_none())
+                        .map(|parameter| parameter.name.clone())
+                        .collect();
                     let outer = self.current;
                     self.current = self.callables.at(range.start.offset);
                     self.check_statements(body, &mut inner);
+                    self.untyped_parameters.clear();
                     if let Some(id) = self.current {
                         self.returns[id] = self.last;
                         self.settled[id] = true;
@@ -685,6 +744,11 @@ impl TypeChecker {
             Expression::History { base, offset, .. } => {
                 let value = self.infer(base, scope);
                 self.infer(offset, scope);
+                if let Expression::Identifier(_, name) = base.as_ref()
+                    && matches!(self.ty_of(value), Ty::Udt(_) | Ty::Enum(_))
+                {
+                    self.user_type_histories.insert(name.start.offset);
+                }
                 if let Inferred::Known(kind, _) = value {
                     return Inferred::Known(kind, Some(Qualifier::Series));
                 }
@@ -717,7 +781,7 @@ impl TypeChecker {
                     .iter()
                     .map(|argument| self.infer(&argument.value, scope))
                     .collect();
-                self.method_call(receiver, name, arguments, &values, *site, *range)
+                self.method_call(receiver, false, name, arguments, &values, *site, *range)
             }
             Expression::Statement(statement, _) => {
                 self.block(std::slice::from_ref(statement.as_ref()), scope);
@@ -884,7 +948,9 @@ impl TypeChecker {
             // be declared by the script.
             let builtin = registry::is_function(name) && self.callables.declared(member).is_empty();
             if !builtin && let Some(receiver) = self.receiver_value(path, member, scope) {
-                return self.method_call(receiver, member, arguments, &values, site, range);
+                let parameter = self.untyped_parameters.contains(path);
+                return self
+                    .method_call(receiver, parameter, member, arguments, &values, site, range);
             }
             if !self.callables.declared(member).is_empty() {
                 return Inferred::Unknown;
@@ -921,6 +987,9 @@ impl TypeChecker {
         }
         if let Some(arity) = builtin_types::tuple_arity(name) {
             return Inferred::Tuple(arity);
+        }
+        if name == "array.from" {
+            self.check_array_elements(arguments, &values);
         }
         let result = builtin_types::call(name, arguments, &values, qualifier);
         if let Some(member) = name.strip_prefix("map.")
@@ -1009,6 +1078,22 @@ impl TypeChecker {
         match builtin_types::identifier(path) {
             Inferred::Unknown => None,
             known => Some(known),
+        }
+    }
+
+    /// `array.from` takes its element type from its arguments, so no written template names it:
+    /// refuses a collection there, as the parser does in one (TradingView refuses the argument's
+    /// type).
+    fn check_array_elements(&mut self, arguments: &[Argument], values: &[Inferred]) {
+        for (index, (argument, value)) in arguments.iter().zip(values).enumerate() {
+            let ty = self.ty_of(*value);
+            if matches!(ty, Ty::Array(_) | Ty::Matrix(_) | Ty::Map(..)) {
+                let message = format!(
+                    "Cannot call \"array.from\" with argument \"arg_{index}\". An argument of \"{}\" type was used, and an array cannot hold a collection. Create a user-defined type with that collection as a field and use it instead.",
+                    ty.describe()
+                );
+                self.error("CE10123", message, argument.value.range());
+            }
         }
     }
 
@@ -1135,7 +1220,10 @@ impl TypeChecker {
         let given = self.given(None, arguments, values);
         match self.callables.resolve(name, &given, false) {
             Resolution::Selected(id) => self.select(id, site, range),
-            Resolution::Dynamic => Inferred::Unknown,
+            Resolution::Dynamic(ids) => {
+                self.candidates.insert(site, ids);
+                Inferred::Unknown
+            }
             Resolution::Ambiguous(ids) => {
                 self.ambiguous(name, &ids, range);
                 Inferred::Unknown
@@ -1147,6 +1235,10 @@ impl TypeChecker {
                         .all(|(id, _)| self.callables.get(*id).kind == FunctionKind::Method);
                 if only_methods {
                     self.refused(name, &reasons, arguments, false, range);
+                } else {
+                    // Not refused, so the run still calls one of them by name.
+                    let declared = self.callables.declared(name).to_vec();
+                    self.candidates.insert(site, declared);
                 }
                 Inferred::Unknown
             }
@@ -1154,9 +1246,12 @@ impl TypeChecker {
     }
 
     /// `receiver.member(a, b)`.
+    /// `untyped_parameter`: the receiver is a parameter declared without a type.
+    #[allow(clippy::too_many_arguments)]
     fn method_call(
         &mut self,
         receiver: Inferred,
+        untyped_parameter: bool,
         member: &str,
         arguments: &[Argument],
         values: &[Inferred],
@@ -1166,12 +1261,30 @@ impl TypeChecker {
         let receiver_ty = self.ty_of(receiver);
         // Nothing is known of the receiver, so which method runs is for the run to say.
         if receiver_ty == Ty::Any {
+            // Where a builtin method has the name too, TradingView takes the script's for a
+            // parameter without a type, and the builtin where it knows the receiver's type.
+            let builtin = registry::is_builtin_method(member);
+            if !builtin || untyped_parameter {
+                let given = self.given(Some(receiver), arguments, values);
+                let ids = match self.callables.resolve(member, &given, true) {
+                    Resolution::Selected(id) => vec![id],
+                    Resolution::Dynamic(ids) | Resolution::Ambiguous(ids) => ids,
+                    Resolution::NoFit(_) => Vec::new(),
+                };
+                self.candidates.insert(site, ids);
+                if builtin {
+                    self.maybe_builtin.insert(site);
+                }
+            }
             return Inferred::Unknown;
         }
         let given = self.given(Some(receiver), arguments, values);
         match self.callables.resolve(member, &given, true) {
             Resolution::Selected(id) => self.select(id, site, range),
-            Resolution::Dynamic => Inferred::Unknown,
+            Resolution::Dynamic(ids) => {
+                self.candidates.insert(site, ids);
+                Inferred::Unknown
+            }
             Resolution::Ambiguous(ids) => {
                 self.ambiguous(member, &ids, range);
                 Inferred::Unknown

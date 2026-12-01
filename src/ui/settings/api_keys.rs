@@ -5,13 +5,12 @@
 //! tested against in-memory stores.
 
 use crate::i18n::tr;
-use crate::model::DataSource;
-use crate::model::market::oanda::OandaEnvironment;
-use crate::service::ProviderError;
+use crate::model::labels;
 use crate::service::keychain::api_keys::{
     AlpacaCredentials, AlpacaCredentialsStore, CoinMarketCapKeyStore, CredentialPair,
-    CredentialsStore, OandaCredentials, OandaCredentialsStore,
+    CredentialsStore, OandaCredentialsStore,
 };
+use crate::service::provider_message;
 use crate::service::work_queue;
 use crate::ui::icons::{self, Icon};
 use crate::ui::kit::loading::LoadingIndicator;
@@ -21,6 +20,9 @@ use crate::ui::settings::card::StatusMessage;
 use crate::ui::settings::connection_test::ConnectionTest;
 use crate::ui::settings::window::{card, section, status_message};
 use crate::ui::{kit, theme};
+use degenview_market::error::ProviderError;
+use degenview_market_core::DataSource;
+use degenview_market_core::market::oanda::{OandaCredentials, OandaEnvironment};
 use eframe::egui;
 
 pub type AlpacaForm = CredentialForm<AlpacaCredentials>;
@@ -62,6 +64,8 @@ pub trait CredentialFormCopy: CredentialPair + PartialEq + Send + 'static {
     fn saved_label() -> &'static str;
     fn removed_message() -> &'static str;
     fn remove_error(error: String) -> String;
+    /// The stored credentials were saved or removed.
+    fn stored_changed() {}
 }
 
 impl CredentialFormCopy for AlpacaCredentials {
@@ -77,6 +81,10 @@ impl CredentialFormCopy for AlpacaCredentials {
 
     fn remove_error(error: String) -> String {
         tr!("Could not remove the keys: {error}", error = error)
+    }
+
+    fn stored_changed() {
+        crate::service::fundamentals::keys_changed();
     }
 }
 
@@ -124,6 +132,7 @@ impl<C: CredentialFormCopy> CredentialForm<C> {
         self.status = Some(match store.save(&self.credentials) {
             Ok(()) => {
                 self.is_saved = self.can_save();
+                C::stored_changed();
                 StatusMessage::saved_securely()
             }
             Err(error) => StatusMessage::error(tr!("Could not save: {error}", error = error.0)),
@@ -149,7 +158,9 @@ impl<C: CredentialFormCopy> CredentialForm<C> {
         let credentials = self.credentials.clone();
         let tested = credentials.clone();
         self.test.start(tested, || {
-            work_queue::start_for(C::SOURCE, repaint, move || test(credentials))
+            work_queue::start_for(C::SOURCE, repaint.map(Into::into), move || {
+                test(credentials)
+            })
         });
     }
 
@@ -171,6 +182,7 @@ impl<C: CredentialFormCopy> CredentialForm<C> {
             Ok(()) => {
                 self.credentials = C::default();
                 self.is_saved = false;
+                C::stored_changed();
                 StatusMessage::ok(C::removed_message())
             }
             Err(error) => StatusMessage::error(C::remove_error(error.0)),
@@ -254,8 +266,9 @@ impl CmcForm {
         test: impl FnOnce() -> Result<(), ProviderError> + Send + 'static,
     ) {
         self.status = None;
-        self.test
-            .start((), || work_queue::SNAPSHOTS.start(repaint, test));
+        self.test.start((), || {
+            work_queue::SNAPSHOTS.start(repaint.map(Into::into), test)
+        });
     }
 
     /// Takes the connection test's answer when it has arrived.
@@ -275,7 +288,7 @@ impl CmcForm {
 fn connection_status(outcome: Option<Result<(), ProviderError>>) -> StatusMessage {
     match outcome {
         Some(Ok(())) => StatusMessage::ok(tr!("Connection successful.")),
-        Some(Err(error)) => StatusMessage::error(error.to_string()),
+        Some(Err(error)) => StatusMessage::error(provider_message::message(&error)),
         None => StatusMessage::error(tr!("The connection test stopped unexpectedly.")),
     }
 }
@@ -409,7 +422,8 @@ pub fn oanda_body(ui: &mut egui::Ui, state: &mut ApiKeysState, store: &OandaCred
                 kit::segmented(
                     ui,
                     egui::Id::new("oanda-environment"),
-                    &OandaEnvironment::ALL.map(|environment| (environment, environment.label())),
+                    &OandaEnvironment::ALL
+                        .map(|environment| (environment, labels::oanda_environment(environment))),
                     &mut form.credentials.environment,
                 );
                 if form.credentials.environment != chosen {
@@ -525,7 +539,7 @@ pub fn coinmarketcap_body(
                 if form.is_testing() {
                     ui.add(LoadingIndicator::new().size(14.0));
                 } else if kit::sheet_button(ui, tr!("Test Connection"), false, true).clicked() {
-                    form.start_test(Some(ui.ctx()), crate::service::market::cmc::test_connection);
+                    form.start_test(Some(ui.ctx()), crate::service::cmc_test_connection);
                 }
                 open_button(
                     ui,
@@ -727,7 +741,10 @@ mod tests {
             "a new test clears the old message"
         );
         form.start_test(None, || {
-            Err(ProviderError::other("ignored: one test at a time"))
+            Err(ProviderError::refused(
+                degenview_market_core::DataSource::CoinMarketCap,
+                "ignored: one test at a time",
+            ))
         });
         wait_for_test(&mut form);
         assert!(!form.is_testing());
@@ -736,12 +753,16 @@ mod tests {
                 .eq([&StatusMessage::ok("Connection successful.")])
         );
 
-        form.start_test(None, || Err(ProviderError::other("Invalid API key")));
+        form.start_test(None, || {
+            Err(ProviderError::new(
+                degenview_market_core::DataSource::CoinMarketCap,
+                degenview_market::error::ErrorKind::Unauthorized,
+            ))
+        });
         wait_for_test(&mut form);
-        assert!(
-            form.statuses()
-                .eq([&StatusMessage::error("Invalid API key")])
-        );
+        assert!(form.statuses().eq([&StatusMessage::error(
+            "CoinMarketCap refused your API key. Check it in Settings"
+        )]));
 
         form.save(&cmc_store());
         assert!(

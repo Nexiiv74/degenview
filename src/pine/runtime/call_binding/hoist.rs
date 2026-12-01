@@ -15,8 +15,9 @@
 //! ```
 //!
 //! The ordinary history of a variable then does the rest; the interpreter has nothing new to run.
-//! It runs before `bind`, so a moved call is routed like any other, and before the scope analysis
-//! (`mark_shadowing`, the `request.security` slices) so those see the synthetic statements.
+//! It runs after `syntax::rename`, so that a name stands for one variable and an unrelated one of
+//! the same name cannot keep a call where it is; before `bind`, so a moved call is routed like any
+//! other; and before the `request.security` slices, so those see the synthetic statements.
 //!
 //! A *lazy* operand is the right side of `and`/`or`, either arm of `?:`, the arms of an `if` or
 //! `switch` used for its value, and a `switch` arm's condition after the first. Only a *total*
@@ -55,6 +56,7 @@ use super::total::is_total;
 use super::{Targets, collect_captured, route_for};
 use crate::pine::SourceRange;
 use crate::pine::compiler::program::CompiledProgram;
+use crate::pine::compiler::registry;
 use crate::pine::syntax::ast::{
     BinaryOperator, DeclarationMode, Expression, FunctionKind, Literal, Parameter, SYNTHETIC,
     Statement, TypeAnnotation, UnaryOperator,
@@ -144,6 +146,8 @@ struct Calls<'c> {
     pure: Vec<bool>,
     /// For each of them: what a call costs, as `Work` counts it.
     work: Vec<u64>,
+    /// The enums declared, whose members are dotted names that read no field.
+    enums: HashSet<String>,
 }
 
 impl<'c> Calls<'c> {
@@ -171,6 +175,13 @@ impl<'c> Calls<'c> {
             by_name,
             pure: vec![true; bodies.len()],
             work: Vec::new(),
+            enums: statements
+                .iter()
+                .filter_map(|statement| match statement {
+                    Statement::EnumDeclaration { name, .. } => Some(name.clone()),
+                    _ => None,
+                })
+                .collect(),
         };
         // What a call of each function costs, which no other function's purity changes.
         calls.work = Work::new(&calls, &bodies).of_each();
@@ -194,7 +205,7 @@ impl<'c> Calls<'c> {
     /// A body that only computes: it assigns nothing but its own names and calls only what is safe,
     /// and so do the defaults of its parameters, which every call that leaves one out evaluates.
     fn body_is_pure(&self, parameters: &[Parameter], body: &[Statement]) -> bool {
-        let mut locals: HashSet<String> = parameters.iter().map(|p| p.name.clone()).collect();
+        let mut locals: HashSet<String> = parameters.iter().map(|p| p.slot.clone()).collect();
         for statement in body {
             visit_statements(statement, &mut |inner| declared(inner, &mut locals));
         }
@@ -264,7 +275,8 @@ impl<'c> Calls<'c> {
     fn expression(&self, expression: &Expression, locals: &HashSet<String>) -> bool {
         let total = |operand: &Expression| self.expression(operand, locals);
         match expression {
-            Expression::Literal(..) | Expression::Identifier(..) => true,
+            Expression::Literal(..) => true,
+            Expression::Identifier(name, _) => !self.may_read_field(name),
             Expression::Unary { operand, .. } => total(operand),
             Expression::Binary { lhs, rhs, .. } => total(lhs) && total(rhs),
             Expression::Ternary {
@@ -280,15 +292,25 @@ impl<'c> Calls<'c> {
                 site,
                 ..
             } => self.call(name, *site) && arguments.iter().all(|argument| total(&argument.value)),
-            // A history fails for a negative offset (PINE4006): only one written as a
-            // non-negative number is known not to, whatever a guard around it says.
+            // A history fails for a negative offset (PINE4006): only one written as a number that
+            // reaches back is known not to, whatever a guard around it says.
             Expression::History { base, offset, .. } => {
-                matches!(**offset, Expression::Literal(Literal::Int(n), _) if n >= 0) && total(base)
+                matches!(&**offset, Expression::Literal(value, _)
+                    if value.history_bars().is_some_and(|bars| bars >= 0))
+                    && total(base)
             }
             // A field read of an object that is not there, a method that changes its receiver.
             Expression::Member { .. } | Expression::MethodCall { .. } => false,
             Expression::Statement(statement, _) => self.statement(statement, locals),
         }
+    }
+
+    /// Whether the name may be a field read (`zone.top`: the parser folds the dots of a variable's
+    /// field into one name), which fails when the object is `na`. A plain name, a builtin and an
+    /// enum member read none.
+    fn may_read_field(&self, name: &str) -> bool {
+        name.split_once('.')
+            .is_some_and(|(head, _)| !registry::is_value(name) && !self.enums.contains(head))
     }
 
     /// Whether running the call on a bar its branch skips is harmless.
@@ -605,7 +627,6 @@ impl Hoister<'_, '_> {
             mode: DeclarationMode::Ordinary,
             value: std::mem::replace(call, read),
             range: SourceRange::new(start, start),
-            shadows: None,
         };
         // The call's own arguments may hold operands that run ahead too; they come first.
         let mut inner = Vec::new();

@@ -5,12 +5,12 @@
 
 use std::collections::HashMap;
 
-use crate::model::Kline;
 use crate::pine::compiler::program::SymbolInfo;
 use crate::pine::compiler::{self, NoLibraries};
 use crate::pine::runtime::session::Session;
 use crate::pine::runtime::value::RuntimeValue;
 use crate::pine::syntax::token::{Diagnostic, DiagnosticSeverity, Limits};
+use degenview_market_core::Kline;
 
 fn bars(count: usize) -> Vec<Kline> {
     (0..count)
@@ -866,4 +866,13 @@ fn a_method_in_an_alert_condition_alerts_as_its_function_twin_does() {
     let by_method = ticked(&alerting(true));
     assert_eq!(by_method, ticked(&alerting(false)));
     assert!(by_method.iter().any(|(.., alerts)| *alerts > 0));
+}
+
+#[test]
+fn no_overload_names_the_receiver_as_written() {
+    let error = super::no_overload("b#12.area", crate::pine::SourceRange::ZERO);
+    assert_eq!(
+        error.message,
+        "No overload of 'b.area' accepts these arguments."
+    );
 }

@@ -1,14 +1,15 @@
 use super::*;
 use crate::model::portfolio::card::CardKind;
 use crate::model::watchlist::quote::Freshness;
-use crate::model::{Kline, Timeframe};
-use crate::service::market::coin_index::CoinIndex;
-use crate::service::market::names::Listed;
-use crate::service::net::http;
-use crate::service::{EventInfo, ProviderError};
+use crate::service::discovery::coin_index::CoinIndex;
+use crate::service::discovery::names::Listed;
 use crate::ui::render_tests::{Screen, gallery_dir};
+use degenview_market::error::{ErrorKind, ProviderError};
+use degenview_market::ports::http;
+use degenview_market::venue::search::EventInfo;
+use degenview_market_core::{Kline, Timeframe};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn pair(source: DataSource, symbol: &str, base: &str, quote: &str) -> SearchResult {
     SearchResult::new(source, symbol, symbol).pair(base, quote)
@@ -48,9 +49,9 @@ fn stub_search(source: DataSource, query: &str) -> Result<Vec<SearchResult>, Pro
             pair(Binance, "ETHBTC", "ETH", "BTC"),
         ]),
         (Coinbase, "eth") => Ok(vec![pair(Coinbase, "ETH-USD", "ETH", "USD")]),
-        (Alpaca, _) => Err(ProviderError::MissingKey(Alpaca)),
+        (Alpaca, _) => Err(ProviderError::new(Alpaca, ErrorKind::MissingKey)),
         (DataSource::Oanda, "eurusd") => Ok(vec![pair(DataSource::Oanda, "EUR_USD", "EUR", "USD")]),
-        (DataSource::Oanda, _) => Err(ProviderError::MissingKey(DataSource::Oanda)),
+        (DataSource::Oanda, _) => Err(ProviderError::new(DataSource::Oanda, ErrorKind::MissingKey)),
         (DataSource::Polymarket, "fed") => Ok(vec![
             chance(DataSource::Polymarket, "Fed decision", "Cut", Some(0.2)),
             chance(DataSource::Polymarket, "Fed decision", "Hold", Some(0.7)),
@@ -61,7 +62,10 @@ fn stub_search(source: DataSource, query: &str) -> Result<Vec<SearchResult>, Pro
             chance(DataSource::Kalshi, "Fed rate", "Above 5%", Some(0.6)),
             chance(DataSource::Kalshi, "Fed rate", "Below 5%", Some(0.3)),
         ]),
-        (DataSource::Kalshi, "boom") => Err(ProviderError::other("Kalshi is down")),
+        (DataSource::Kalshi, "boom") => Err(ProviderError::refused(
+            degenview_market_core::DataSource::Kalshi,
+            "Kalshi is down",
+        )),
         _ => Ok(Vec::new()),
     }
 }
@@ -73,7 +77,7 @@ fn chance(source: DataSource, event: &str, label: &str, chance: Option<f64>) -> 
         event: Some(EventInfo {
             title: event.into(),
             stats: Box::new(if event == "Fed decision" {
-                crate::service::EventStats {
+                degenview_market::venue::search::EventStats {
                     volume: Some(31_625_167),
                     volume_24h: Some(4_615_988),
                     liquidity: Some(1_834_558),
@@ -86,7 +90,7 @@ fn chance(source: DataSource, event: &str, label: &str, chance: Option<f64>) -> 
                     ),
                 }
             } else {
-                crate::service::EventStats::default()
+                degenview_market::venue::search::EventStats::default()
             }),
             ..EventInfo::default()
         }),
@@ -132,13 +136,13 @@ const STUB: Backend = Backend {
 
 /// A day that rose, for every market but the ones that have no history.
 fn stub_candles(
-    _source: DataSource,
+    source: DataSource,
     symbol: &str,
     _timeframe: Timeframe,
     limit: u32,
 ) -> Result<Vec<Kline>, ProviderError> {
     if symbol.contains("NOHISTORY") {
-        return Err(ProviderError::other("no history"));
+        return Err(ProviderError::new(source, ErrorKind::NoData));
     }
     let level = if symbol.starts_with("BTC") {
         75_400.0
@@ -290,11 +294,40 @@ impl Rig {
         (found, output)
     }
 
-    /// Runs frames until the searches have answered.
+    /// Whether the picker still waits for something it draws: a search (or the pause before it),
+    /// the highlighted asset's other markets, the names or the preview's chart.
+    fn is_waiting(&mut self) -> bool {
+        if !self.picker.is_open() {
+            return false;
+        }
+        let ctx = self.screen.ctx.clone();
+        let highlighted = self.picker.highlighted.as_ref().and_then(Item::market);
+        let highlighted = highlighted.cloned();
+        self.picker.listing(&ctx).searching
+            || highlighted.is_some_and(|of| self.picker.search.related(&ctx, &of).is_none())
+            || self.picker.caches.names.is_loading()
+            || self.picker.caches.chart.is_loading(&ctx)
+    }
+
+    /// Runs frames until every answer is in and drawn, then a few more for egui's animations
+    /// (the harness's clock moves a tenth of a second a frame).
     fn settle(&mut self) {
-        for _ in 0..40 {
+        /// Frames in a row with nothing to wait for.
+        const STILL: usize = 5;
+        // Only ends a test whose answer never comes; nothing waits this long when it does.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut still = 0;
+        while still < STILL {
+            // Idle on both sides of the frame: it drew every answer and asked for nothing new.
+            let idle = !self.is_waiting();
             self.frame(Vec::new());
-            std::thread::sleep(Duration::from_millis(10));
+            if idle && !self.is_waiting() {
+                still += 1;
+            } else {
+                still = 0;
+                assert!(Instant::now() < deadline, "the picker never settled");
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
     }
 
@@ -585,7 +618,10 @@ fn a_missing_alpaca_key_is_a_card_with_a_settings_button_not_a_hint() {
     let mut listing = rig.picker.listing(&ctx);
     listing.errors = vec![(
         DataSource::Alpaca,
-        ProviderError::from(http::Error::Network("timed out".to_owned())),
+        ProviderError::http(
+            DataSource::Alpaca,
+            http::Error::Network("timed out".to_owned()),
+        ),
     )];
     let notice = rig.picker.notice(&listing, &lookup).expect("a failure");
     assert_eq!(notice.title, "Stocks could not be searched");
@@ -1125,7 +1161,7 @@ fn an_index_replaces_the_chart_like_a_market_and_a_view_adds_a_card() {
     assert_eq!(result.source, DataSource::CoinMarketCap);
     assert_eq!(
         result.full_symbol,
-        crate::model::market::cmc::CHART_TYPES[0].0
+        degenview_market_core::market::cmc::CHART_TYPES[0].0
     );
     assert!(recents::load_recents(&rig.store.lock().unwrap()).is_empty());
 
@@ -1653,7 +1689,6 @@ fn gallery_of_the_symbol_picker() {
         let mut rig = Rig::sized(width, height, query);
         rig.quote = Some(bitcoin.clone());
         rig.can_overlay = true;
-        std::thread::sleep(Duration::from_millis(250));
         rig.settle();
         let (_, output) = rig.frame_with_output(Vec::new());
         rig.screen.save(name, output);

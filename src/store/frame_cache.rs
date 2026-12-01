@@ -201,6 +201,7 @@ impl Store {
 mod tests {
     use super::*;
     use crate::store::pine::tests::subscription;
+    use degenview_market_core::Timeframe;
 
     #[test]
     fn a_cached_read_is_reused_until_a_write() {
@@ -242,7 +243,7 @@ mod tests {
     /// change through `write_raw_rows`, and the cached read sees it.
     #[test]
     fn a_remote_change_applied_by_sync_is_seen() {
-        use crate::model::{SavedView, Timeframe};
+        use crate::model::SavedView;
         let store = Store::open_in_memory().expect("open");
         assert!(store.layout_index().layouts.is_empty());
         let view = SavedView {

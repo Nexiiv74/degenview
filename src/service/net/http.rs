@@ -3,13 +3,14 @@
 
 use super::agent::FollowingAgent;
 use crate::i18n::tr;
-use crate::lock::lock;
+use degenview_market_core::lock::lock;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use ureq::http::Response;
 
 const TIMEOUT: Duration = Duration::from_secs(12);
-const MAX_BODY_BYTES: u64 = 8 * 1024 * 1024;
+/// The most a body may hold unless the caller asks for more.
+pub(in crate::service) const MAX_BODY_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(Default)]
 struct Cooldown(Mutex<Option<Instant>>);

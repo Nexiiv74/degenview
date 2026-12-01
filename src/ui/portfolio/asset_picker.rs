@@ -4,11 +4,8 @@
 //! chosen `SearchResult`; the host turns it into a `PortfolioAsset`.
 
 use crate::i18n::tr;
-use crate::model::DataSource;
-use crate::model::exchange::Market;
-use crate::model::market::well_known;
+use crate::service::provider_message;
 use crate::service::work_queue::{self, PendingAll};
-use crate::service::{ProviderError, SearchResult};
 use crate::store::SharedStore;
 use crate::ui::chart::picker_kit::recents::{self, RecentMarket};
 use crate::ui::chart::picker_kit::suggestions::{self, Chip, prediction_topics};
@@ -16,6 +13,11 @@ use crate::ui::chart::picker_kit::{self, art, results, widgets};
 use crate::ui::icons::Icon;
 use crate::ui::kit;
 use crate::ui::theme;
+use degenview_market::error::ProviderError;
+use degenview_market::venue::search::SearchResult;
+use degenview_market_core::DataSource;
+use degenview_market_core::exchange::Market;
+use degenview_market_core::market::well_known;
 use eframe::egui::{self, Color32, Id, Rect, Stroke, Ui, pos2, vec2};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -262,7 +264,9 @@ impl AssetPickerState {
         let searches = self.sources().into_iter().map(|source| {
             let search = Arc::clone(&self.search);
             let query = query.clone();
-            work_queue::start_search(source, Some(ctx), move || (source, search(source, &query)))
+            work_queue::start_search(source, Some(ctx.into()), move || {
+                (source, search(source, &query))
+            })
         });
         self.inbox = Some(PendingAll::new(searches));
     }
@@ -295,7 +299,7 @@ impl AssetPickerState {
                     source,
                     result.map(|mut hits| {
                         hits.retain(offers);
-                        crate::service::rank_results(hits, &query)
+                        crate::service::discovery::rank::rank_results(hits, &query)
                     }),
                 )
             })
@@ -615,13 +619,14 @@ impl AssetPickerState {
     fn first_error(&self) -> Option<String> {
         self.results
             .iter()
-            .find_map(|(_, result)| result.as_ref().err().map(ToString::to_string))
+            .find_map(|(_, result)| result.as_ref().err().map(provider_message::message))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use degenview_market::error::ErrorKind;
     use eframe::egui::Rect;
     use std::sync::Mutex;
 
@@ -655,7 +660,10 @@ mod tests {
                 | DataSource::Bybit
                 | DataSource::Gate
                 | DataSource::Mexc => Ok(vec![]),
-                DataSource::CoinGecko => Err(ProviderError::other("rate limited")),
+                DataSource::CoinGecko => Err(ProviderError::new(
+                    DataSource::CoinGecko,
+                    ErrorKind::RateLimited,
+                )),
                 _ => Ok(vec![hit(source, "BTC/WETH", "0xabc")]),
             }
         });
@@ -737,7 +745,10 @@ mod tests {
         assert!(state.results()[6].1.as_ref().is_ok_and(Vec::is_empty));
         assert_eq!(
             state.results()[7].1.as_ref().err(),
-            Some(&ProviderError::other("rate limited"))
+            Some(&ProviderError::new(
+                DataSource::CoinGecko,
+                ErrorKind::RateLimited
+            ))
         );
     }
 

@@ -6,7 +6,7 @@
 //! chart settings act on the focused chart.
 
 use crate::i18n::tr;
-use crate::model::{ChartType, DataSource, Listing, Timeframe};
+use crate::model::ChartType;
 use crate::ui::chart::type_menu;
 use crate::ui::icons::{self, Icon};
 use crate::ui::kit::bar::{self, Glyph};
@@ -14,6 +14,7 @@ use crate::ui::kit::timeframe_picker::{self, TimeframePick};
 use crate::ui::kit::{self, BOLD, REGULAR, SEMIBOLD, size};
 use crate::ui::shortcut;
 use crate::ui::theme;
+use degenview_market_core::{DataSource, Listing, Timeframe};
 use eframe::egui::{self, Color32, Id, Rect, Response, Sense, Ui, Vec2, pos2, vec2};
 use std::sync::Arc;
 
@@ -209,12 +210,15 @@ fn left_items(input: &ToolbarInput) -> Vec<Item> {
     items.push(Item::Separator);
     for &timeframe in input.favorites {
         let current = timeframe == input.timeframe;
-        let mut favorite = Button::new(("favorite-timeframe", timeframe), timeframe.description())
-            .label(timeframe.label())
-            .active(current)
-            .compact()
-            .optional(!current)
-            .on_click(ToolbarAction::Timeframe(TimeframePick::Chart(timeframe)));
+        let mut favorite = Button::new(
+            ("favorite-timeframe", timeframe),
+            crate::model::labels::timeframe_description(timeframe),
+        )
+        .label(timeframe.label())
+        .active(current)
+        .compact()
+        .optional(!current)
+        .on_click(ToolbarAction::Timeframe(TimeframePick::Chart(timeframe)));
         favorite.quiet = true;
         items.push(Item::Button(favorite));
     }
@@ -228,7 +232,7 @@ fn left_items(input: &ToolbarInput) -> Vec<Item> {
     }
     timeframe.access = Some(tr!(
         "Timeframe: {timeframe}. Choose another",
-        timeframe = input.timeframe.description()
+        timeframe = crate::model::labels::timeframe_description(input.timeframe)
     ));
     items.push(Item::Button(timeframe));
     items.push(Item::Separator);
@@ -613,8 +617,8 @@ fn layout_row(ui: &mut Ui, id: u64, name: &str, current: bool) -> Option<LayoutR
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::exchange::Market;
     use crate::ui::kit::bar::{EDGE, HEIGHT};
+    use degenview_market_core::exchange::Market;
 
     const BINANCE_SPOT: [Listing; 1] = [Listing::new(DataSource::Binance, Market::Spot)];
 
@@ -852,6 +856,95 @@ mod tests {
         });
     }
 
+    /// The timeframes the bar has a button for at `width`, and everything else it asks for.
+    fn favorites_and_the_rest(
+        favorites: &[Timeframe],
+        width: f32,
+    ) -> (Vec<Timeframe>, Vec<ToolbarAction>) {
+        let mut data = input(&[], true);
+        data.favorites = favorites;
+        let mut shown = Vec::new();
+        let mut rest = Vec::new();
+        for action in layout_at(&data, width).1.into_iter().filter_map(|b| b.2) {
+            match action {
+                ToolbarAction::Timeframe(TimeframePick::Chart(timeframe)) => shown.push(timeframe),
+                other => rest.push(other),
+            }
+        }
+        (shown, rest)
+    }
+
+    #[test]
+    fn favorites_give_way_before_any_other_button() {
+        for width in [960.0_f32, 1100.0, 1300.0, 1600.0] {
+            let (shown, rest) = favorites_and_the_rest(&Timeframe::PRESETS, width);
+            let (_, without) = favorites_and_the_rest(&[], width);
+            assert_eq!(rest, without, "a favorite cost a button at {width}");
+            assert_eq!(
+                shown,
+                Timeframe::PRESETS[..shown.len()],
+                "the first favorites stay at {width}"
+            );
+        }
+        let few = [Timeframe::MINUTE_15, Timeframe::HOUR_4, Timeframe::DAY_1];
+        assert_eq!(favorites_and_the_rest(&few, 1600.0).0, few);
+    }
+
+    /// The popover hangs from the timeframe button: it has to stay that button, in that place,
+    /// while stars come and go.
+    #[test]
+    fn the_timeframe_picker_stays_open_and_put_while_favorites_change() {
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        let mut frame = |favorites: &[Timeframe], events: Vec<egui::Event>| {
+            time += 0.1;
+            let mut data = input(&[], true);
+            data.favorites = favorites;
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1600.0, 900.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(raw, |ui| {
+                let bar = Rect::from_min_size(pos2(0.0, 0.0), vec2(1600.0, HEIGHT));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(bar), |ui| {
+                    show(ui, &data);
+                });
+            });
+            output.textures_delta.clear();
+            // Where the popover's own "45s" chip is drawn: no favorite below is "45s".
+            let chip = output
+                .shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) if text.galley.text() == "45s" => Some(text.pos),
+                    _ => None,
+                });
+            (egui::Popup::is_any_open(&ctx), chip)
+        };
+        let (at, _) = timeframe_button(&input(&[], true), 1600.0);
+        let click = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        frame(&[], vec![]);
+        frame(&[], vec![egui::Event::PointerMoved(at)]);
+        frame(&[], vec![click(true)]);
+        frame(&[], vec![click(false)]);
+        frame(&[], vec![]);
+        let (open, start) = frame(&[], vec![]);
+        assert!(open && start.is_some(), "the picker opened");
+        let both = [Timeframe::MINUTE_15, Timeframe::HOUR_4];
+        for favorites in [&both[..1], &both[..], &[]] {
+            frame(favorites, vec![]);
+            frame(favorites, vec![]);
+            assert_eq!(frame(favorites, vec![]), (true, start), "{favorites:?}");
+        }
+    }
+
     /// Clicks the centre of the button that asks for `target` and returns what the bar asked for.
     fn click_on(input: &ToolbarInput, width: f32, target: ToolbarAction) -> Vec<ToolbarAction> {
         let (_, buttons) = layout_at(input, width);
@@ -932,7 +1025,9 @@ mod tests {
     fn favorites_are_sorted_and_the_current_one_survives_overflow() {
         let mut input = input(&[], true);
         let favorites: Vec<_> = (1..=30)
-            .map(|seconds| Timeframe::new(seconds, crate::model::TimeUnit::Second).unwrap())
+            .map(|seconds| {
+                Timeframe::new(seconds, degenview_market_core::TimeUnit::Second).unwrap()
+            })
             .chain([Timeframe::HOUR_4])
             .collect();
         input.favorites = &favorites;
@@ -1027,7 +1122,7 @@ mod tests {
     fn a_timeframe_typed_in_the_picker_asks_to_add_and_chart_it() {
         let layouts = Vec::new();
         let input = input(&layouts, true);
-        let custom = Timeframe::new(22, crate::model::TimeUnit::Minute).unwrap();
+        let custom = Timeframe::new(22, degenview_market_core::TimeUnit::Minute).unwrap();
         assert_eq!(
             through_the_picker(&input, "22m", egui::Modifiers::NONE),
             vec![ToolbarAction::Timeframe(TimeframePick::AddCustom {
@@ -1041,7 +1136,7 @@ mod tests {
     fn shift_return_in_the_picker_asks_to_add_chart_and_star_it() {
         let layouts = Vec::new();
         let input = input(&layouts, true);
-        let custom = Timeframe::new(22, crate::model::TimeUnit::Minute).unwrap();
+        let custom = Timeframe::new(22, degenview_market_core::TimeUnit::Minute).unwrap();
         assert_eq!(
             through_the_picker(&input, "22m", egui::Modifiers::SHIFT),
             vec![ToolbarAction::Timeframe(TimeframePick::AddCustom {
@@ -1172,8 +1267,19 @@ mod tests {
             pos2((from + to) / 2.0, HEIGHT / 2.0)
         };
         type Tweak = fn(&mut ToolbarInput);
-        let cases: [(&str, f32, Tweak, Option<ToolbarAction>); 8] = [
+        let favorites: Tweak = |input| {
+            input.favorites = &[
+                Timeframe::MINUTE_15,
+                Timeframe::HOUR_1,
+                Timeframe::HOUR_4,
+                Timeframe::DAY_1,
+                Timeframe::WEEK_1,
+            ];
+        };
+        let cases: [(&str, f32, Tweak, Option<ToolbarAction>); 10] = [
             ("toolbar-wide", 1400.0, |_| {}, None),
+            ("toolbar-favorites", 1400.0, favorites, None),
+            ("toolbar-favorites-narrow", 960.0, favorites, None),
             (
                 "toolbar-hover",
                 1400.0,
@@ -1287,8 +1393,8 @@ mod tests {
     #[test]
     #[ignore = "writes images for a person to look at"]
     fn gallery_of_the_timeframe_picker() {
-        use crate::model::TimeUnit;
         use crate::ui::render_tests::{Screen, gallery_dir};
+        use degenview_market_core::TimeUnit;
         if gallery_dir().is_none() {
             return;
         }

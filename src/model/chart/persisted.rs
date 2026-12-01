@@ -7,7 +7,8 @@ use crate::model::drawings::market::MarketDrawings;
 use crate::model::overlay::OverlayList;
 use crate::model::pine::instance::PineInstance;
 use crate::model::portfolio::card::PortfolioCard;
-use crate::model::{ChartAppearance, DataSource, IndicatorConfig};
+use crate::model::{ChartAppearance, IndicatorConfig};
+use degenview_market_core::DataSource;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -46,7 +47,7 @@ pub struct PersistedChart {
     pub title: Option<String>,
     /// Prediction markets: the choices drawn together as lines; empty for a single market.
     #[serde(default)]
-    pub pm_series: Vec<crate::model::PmSeries>,
+    pub pm_series: Vec<degenview_market_core::PmSeries>,
     /// Provider artwork retained so a chart added to a watchlist keeps its image.
     #[serde(default)]
     pub image_url: Option<String>,
@@ -82,12 +83,12 @@ mod tests {
         row["source"] = "binance_usd_m".into();
         row["symbol"] = "BTCUSDT.P".into();
         let chart: PersistedChart = serde_json::from_value(row).unwrap();
-        let instrument = crate::model::InstrumentId::new(chart.source, chart.symbol);
+        let instrument = degenview_market_core::InstrumentId::new(chart.source, chart.symbol);
         assert_eq!(instrument.key(), "BINANCE:BTCUSDT.P");
         assert!(
             instrument
                 .listing()
-                .serves(crate::model::Timeframe::SECOND_1)
+                .serves(degenview_market_core::Timeframe::SECOND_1)
         );
     }
 
@@ -419,8 +420,8 @@ mod tests {
 
     #[test]
     fn overlays_round_trip_and_an_old_row_has_none() {
-        use crate::model::InstrumentId;
         use crate::model::overlay::OverlayList;
+        use degenview_market_core::InstrumentId;
         let mut saved = chart();
         let main = InstrumentId::new(DataSource::Binance, "BTCUSDT");
         saved.overlays.add(

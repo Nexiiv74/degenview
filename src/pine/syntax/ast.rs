@@ -116,10 +116,6 @@ impl Expression {
     }
 }
 
-/// Identifies a name a block's declaration may hide, among the program's: an index into the names
-/// the session keeps.
-pub type ShadowId = u32;
-
 #[derive(Clone, Debug, PartialEq)]
 pub enum Statement {
     Declaration {
@@ -131,11 +127,6 @@ pub enum Statement {
         mode: DeclarationMode,
         value: Expression,
         range: SourceRange,
-        /// Set when the session is built (`scopes::resolve_with`): the id of this name among the
-        /// ones a block's declaration hides from an outer variable, for an ordinary declaration in
-        /// a block whose name is already visible there. Only such a declaration saves and puts back
-        /// the outer value (`Session::run_block`).
-        shadows: Option<ShadowId>,
     },
     Assignment {
         name: String,
@@ -167,10 +158,6 @@ pub enum Statement {
         step: Option<Expression>,
         body: Vec<Statement>,
         range: SourceRange,
-        /// Like `Declaration::shadows`, for the counter: set when it hides a name visible at the
-        /// loop. The loop saves the outer value once its bounds are evaluated and puts it back
-        /// when it ends (`Session::run_for_range`).
-        shadows: Option<ShadowId>,
     },
     /// `for value in array`, `for [index, value] in array` or `for [key, value] in map`.
     ForIn {
@@ -179,8 +166,6 @@ pub enum Statement {
         collection: Expression,
         body: Vec<Statement>,
         range: SourceRange,
-        /// Like `ForRange::shadows`, for the index and the value, in that order.
-        shadows: [Option<ShadowId>; 2],
     },
     WhileLoop {
         condition: Expression,
@@ -206,8 +191,6 @@ pub enum Statement {
         names: Vec<String>,
         value: Expression,
         range: SourceRange,
-        /// Like `Declaration::shadows`, per name; empty when none of them shadows anything.
-        shadows: Vec<Option<ShadowId>>,
     },
     LoopControl(LoopControl, SourceRange),
     /// `type Name` and its indented field lines.
@@ -382,6 +365,24 @@ pub struct Argument {
     pub name_range: Option<SourceRange>,
 }
 
+/// How many bars back a history offset reaches. TradingView drops the fraction, toward zero:
+/// `close[1.9]` is `close[1]`, `close[-0.5]` is `close`. The cast saturates, and an offset that far
+/// back reaches no bar. The one rule for the runtime and for what reads offsets before a run.
+pub fn history_bars(offset: f64) -> i64 {
+    offset.trunc() as i64
+}
+
+impl Literal {
+    /// The [`history_bars`] of a number written as an offset.
+    pub fn history_bars(&self) -> Option<i64> {
+        match self {
+            Self::Int(n) => Some(*n),
+            Self::Float(n) if n.is_finite() => Some(history_bars(*n)),
+            _ => None,
+        }
+    }
+}
+
 /// What a `Statement::Function` was declared with: `name(…) =>` or `method name(…) =>`. A method is
 /// the same callable with its first parameter as the receiver of `receiver.name(…)`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -403,7 +404,11 @@ pub struct TypeRef {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Parameter {
+    /// The name the call labels the argument with (`f(length = 3)`) and the editor shows.
     pub name: String,
+    /// The variable the parameter is in the function's body. `name` until the session renames the
+    /// declarations that share a name (`syntax::rename`).
+    pub slot: String,
     /// None when the parameter has no type keyword (`double(x) => …`).
     pub type_ref: Option<TypeRef>,
     /// `const`, `input`, `simple` or `series` as written; None when the parameter has no qualifier.
@@ -452,6 +457,8 @@ pub struct TypeField {
     /// Declared `varip`: the field keeps its value across the ticks of a realtime bar, where the
     /// object's other fields roll back.
     pub persistent: bool,
+    /// The field's name in the source.
+    pub range: SourceRange,
 }
 
 impl TypeField {}
@@ -461,6 +468,8 @@ impl TypeField {}
 pub struct EnumMember {
     pub name: String,
     pub title: String,
+    /// The member's name in the source.
+    pub range: SourceRange,
 }
 
 #[cfg(test)]

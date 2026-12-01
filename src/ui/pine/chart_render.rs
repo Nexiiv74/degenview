@@ -5,14 +5,13 @@
 //!
 //! The caller owns the chart's coordinate system and hands it in as two closures: where a visible
 //! candle slot sits horizontally (slots may be negative or past the last candle, for drawings
-//! anchored outside the view) and where a price sits vertically. Both series and drawing objects
-//! use the candle snapshot that the script evaluated.
+//! anchored outside the view) and where a price sits vertically. Per-bar series are right-aligned
+//! with the candles; drawing objects carry absolute `bar_index` coordinates.
 //!
 //! Filled shapes are triangle meshes (egui's polygon fill assumes convex shapes): quad strips for
 //! fills and areas, and a fan from the centroid for closed polylines, which is exact for convex and
 //! star-shaped outlines.
 
-use crate::model::Kline;
 use crate::model::chart::look::drawn_extremes;
 use crate::pine::compiler::program::VisualOutput;
 use crate::pine::outputs::{
@@ -20,12 +19,17 @@ use crate::pine::outputs::{
     MarkerOutput, MarkerShape, PlotOutput, PlotStyle, Size, TableOutput, YLocation,
 };
 use crate::pine::strategy::StrategyReport;
-use crate::ui::chart::series::{WICK_WIDTH, candle_half_width, snap_candle, snap_rows};
-use crate::ui::pine::geometry::{
-    self as geometry, BarAlignment, LabelGlyph, LabelShape, arrowhead, arrowheads, band_triangles,
-    block_font_size, box_text_placement, dash_pattern, extended_box, extended_line, faded,
-    is_visible, label_font_size, label_layout, polyline_points, rgba, shape_radius,
+use crate::ui::chart::canvas;
+use crate::ui::chart::series::{
+    WICK_WIDTH, candle_half_width, snap_candle, snap_column, snap_rows,
 };
+use crate::ui::pine::geometry::{
+    self as geometry, LabelGlyph, LabelShape, arrowhead, arrowheads, band_triangles,
+    block_font_size, box_text_placement, candle_index_for_bar, dash_pattern, extended_box,
+    extended_line, faded, is_visible, label_font_size, label_layout, polyline_points, rgba,
+    series_index, shape_radius,
+};
+use degenview_market_core::Kline;
 use eframe::egui::{
     self, Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, Vec2,
     epaint::{Mesh, Vertex, WHITE_UV},
@@ -83,9 +87,9 @@ pub fn hover_targets_in_order(
 
 pub struct PineLayer<'a> {
     pub pine: &'a VisualOutput,
-    /// The candles in view, and the whole candle series they were cut from.
+    /// The candles in view; per-bar series are right-aligned with these, ending `tail` bars before
+    /// the last one when the chart is scrolled back.
     pub candles: &'a [Kline],
-    pub chart: &'a [Kline],
     /// How many bars lie after the last one in view.
     pub tail: usize,
     /// In its own pane there are no candles to anchor `abovebar` / `belowbar` markers to.
@@ -96,8 +100,13 @@ pub struct PineLayer<'a> {
     pub slot_width: f32,
     /// The x of the centre of visible candle slot `i` (negative or past the end allowed).
     pub x_for_index: &'a dyn Fn(i64) -> f32,
-    /// The y of a price (or pane value).
+    /// The y of a value the script wrote (a plot, a drawing's price, `location.absolute`): a price
+    /// on the chart's axis, a value of the pane's own scale in a script pane, or of the hidden
+    /// scale of an overlay on `scale.none`.
     pub y_for: &'a dyn Fn(f64) -> f32,
+    /// The y of a price of the chart: what hangs off a candle (the high and low a label or marker
+    /// sits against) and what a strategy traded at. It differs from `y_for` only on `scale.none`.
+    pub price_y: &'a dyn Fn(f64) -> f32,
 }
 
 /// `barcolor()` for visible candle `index` of `count` (the last of them `tail` bars before the
@@ -105,7 +114,6 @@ pub struct PineLayer<'a> {
 /// call that gave the bar a colour (not `na`) wins.
 pub fn bar_color_at(
     pine: &VisualOutput,
-    chart: &[Kline],
     count: usize,
     tail: usize,
     index: usize,
@@ -114,8 +122,7 @@ pub fn bar_color_at(
         .iter()
         .rev()
         .find_map(|series| {
-            BarAlignment::new(pine, chart, count, tail)
-                .series_slot(series.colors.len(), index)
+            series_index(series.colors.len(), count + tail, index)
                 .and_then(|slot| series.colors[slot])
         })
         .map(rgba)
@@ -183,7 +190,7 @@ fn stroke_path(painter: &Painter, points: &[Pos2], stroke: Stroke, dashes: &[f32
         return;
     }
     if let [dash, gap] = dashes {
-        painter.extend(Shape::dashed_line(points, stroke, *dash, *gap));
+        painter.extend(canvas::dashed(points, stroke, *dash, *gap));
     } else {
         painter.add(Shape::line(points.to_vec(), stroke));
     }
@@ -216,15 +223,9 @@ impl PineLayer<'_> {
         self.candles.len()
     }
 
-    fn alignment(&self) -> BarAlignment<'_> {
-        BarAlignment::new(self.pine, self.chart, self.count(), self.tail)
-    }
-
     /// The value of a per-bar series at visible candle `i`.
     fn visible<'s, T>(&self, series: &'s [T], i: usize) -> Option<&'s T> {
-        self.alignment()
-            .series_slot(series.len(), i)
-            .map(|k| &series[k])
+        series_index(series.len(), self.count() + self.tail, i).map(|k| &series[k])
     }
 
     fn visible_opt<T: Copy>(&self, series: &[Option<T>], i: usize) -> Option<T> {
@@ -232,7 +233,11 @@ impl PineLayer<'_> {
     }
 
     fn x_bar(&self, bar: i64) -> f32 {
-        (self.x_for_index)(self.alignment().drawing_slot(bar))
+        (self.x_for_index)(candle_index_for_bar(
+            bar,
+            self.pine.bar_count.saturating_sub(self.tail),
+            self.count(),
+        ))
     }
 
     fn x_at(&self, i: usize) -> f32 {
@@ -241,6 +246,20 @@ impl PineLayer<'_> {
 
     fn y(&self, price: f64) -> f32 {
         (self.y_for)(price)
+    }
+
+    /// The y of `price` on the chart's price axis, whatever scale the script's own values are on.
+    fn y_of_price(&self, price: f64) -> f32 {
+        (self.price_y)(price)
+    }
+
+    /// `gap` points under `candle`'s low, or over its high: where what hangs off a bar sits.
+    fn off_candle(&self, candle: &Kline, below: bool, gap: f32) -> f32 {
+        if below {
+            self.y_of_price(candle.low) + gap
+        } else {
+            self.y_of_price(candle.high) - gap
+        }
     }
 
     fn point_bar(&self, bar: i64, price: f64) -> Pos2 {
@@ -260,7 +279,7 @@ impl PineLayer<'_> {
     /// `barcolor()` for the candle at `index`, if the script set one.
     #[cfg(test)]
     pub fn bar_color(&self, index: usize) -> Option<Color32> {
-        bar_color_at(self.pine, self.chart, self.count(), self.tail, index)
+        bar_color_at(self.pine, self.count(), self.tail, index)
     }
 
     /// Everything the script draws on the chart, behind the candles: `behind_chart`, or the user
@@ -429,11 +448,7 @@ impl PineLayer<'_> {
             self.draw_area(painter, point, color, base);
             return;
         }
-        let width = if output.style == PlotStyle::Columns {
-            (self.slot_width * 0.8).max(1.0)
-        } else {
-            (self.slot_width * 0.35).max(1.0)
-        };
+        let ppp = painter.ctx().pixels_per_point();
         let size = output.line_width.max(1) as f32;
         let mut mesh = Mesh::default();
         for i in 0..self.count() {
@@ -444,9 +459,15 @@ impl PineLayer<'_> {
             let tint = rgba(color(i));
             match output.style {
                 PlotStyle::Histogram | PlotStyle::Columns => {
+                    let (left, right) = if output.style == PlotStyle::Columns {
+                        snap_column(p.x, self.slot_width, ppp)
+                    } else {
+                        let half = (self.slot_width * 0.35).max(1.0) / 2.0;
+                        (p.x - half, p.x + half)
+                    };
                     let rect = Rect::from_min_size(
-                        Pos2::new(p.x - width / 2.0, p.y.min(base)),
-                        Vec2::new(width, (base - p.y).abs().max(1.0)),
+                        Pos2::new(left, p.y.min(base)),
+                        Vec2::new(right - left, (base - p.y).abs().max(1.0)),
                     );
                     mesh.add_colored_rect(rect, tint);
                 }
@@ -976,13 +997,13 @@ impl PineLayer<'_> {
                 self.plot.min.y + MARKER_OFFSET
             });
         }
-        let slot = self.alignment().candle_slot(label.x)?;
-        let candle = self.candles.get(slot)?;
-        Some(if below {
-            self.y(candle.low) + MARKER_OFFSET
-        } else {
-            self.y(candle.high) - MARKER_OFFSET
-        })
+        let slot = geometry::candle_index_for_bar(
+            label.x,
+            self.pine.bar_count.saturating_sub(self.tail),
+            self.count(),
+        );
+        let candle = self.candles.get(usize::try_from(slot).ok()?)?;
+        Some(self.off_candle(candle, below, MARKER_OFFSET))
     }
 
     // MARK: Markers
@@ -1118,12 +1139,7 @@ impl PineLayer<'_> {
                 self.plot.min.y + gap
             };
         }
-        let candle = &self.candles[i];
-        if location.is_below() {
-            self.y(candle.low) + gap
-        } else {
-            self.y(candle.high) - gap
-        }
+        self.off_candle(&self.candles[i], location.is_below(), gap)
     }
 
     /// Where a marker's centre sits vertically. A marker that hangs off a bar keeps its near edge
@@ -1151,12 +1167,7 @@ impl PineLayer<'_> {
                 self.plot.min.y + offset
             };
         }
-        let candle = &self.candles[i];
-        if location.is_below() {
-            self.y(candle.low) + offset
-        } else {
-            self.y(candle.high) - offset
-        }
+        self.off_candle(&self.candles[i], location.is_below(), offset)
     }
 
     // MARK: Strategy trades
@@ -1171,13 +1182,11 @@ impl PineLayer<'_> {
     }
 
     fn draw_trades(&self, painter: &Painter, report: &StrategyReport) {
-        let alignment = self.alignment();
-        let visible = |bar: usize| {
-            alignment
-                .candle_slot(bar as i64)
-                .is_some_and(|slot| slot < self.count())
-        };
-        let point = |bar: usize, price: f64| self.point_bar(bar as i64, price);
+        let end = self.pine.bar_count.saturating_sub(self.tail);
+        let first = end.saturating_sub(self.count());
+        let visible = |bar: usize| bar >= first && bar < end;
+        let point =
+            |bar: usize, price: f64| Pos2::new(self.x_bar(bar as i64), self.y_of_price(price));
         let (win, loss) = (rgba(WIN_COLOR), rgba(LOSS_COLOR));
         for trade in report
             .trades
@@ -1609,62 +1618,6 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn a_break_marker_stays_on_its_candle_while_pine_waits_for_the_new_bar() {
-        let chart = candles(4);
-        let mut output = VisualOutput {
-            bar_count: 3,
-            source_bars: Some(std::sync::Arc::new(chart[..3].to_vec())),
-            ..empty()
-        };
-        output.markers.push(MarkerOutput {
-            id: 0,
-            kind: MarkerKind::Shape,
-            title: Some("Bullish break".into()),
-            values: vec![false, false, true],
-            character: None,
-            color: 0xFF00_00FF,
-            location: MarkerLocation::BelowBar,
-            style: MarkerShape::Xcross,
-            prices: Vec::new(),
-            colors: Vec::new(),
-            size: Size::Tiny,
-            texts: Vec::new(),
-            text_colors: Vec::new(),
-            offset: 0,
-            show_last: None,
-            display: DISPLAY_PANE,
-            force_overlay: false,
-        });
-        let before = layer(&output, &chart[..3], &x_of, &y_of);
-        let pending = layer(&output, &chart, &x_of, &y_of);
-        let drawn = shapes_of(|painter| before.draw_markers(painter));
-        assert!(!drawn.is_empty());
-        assert_eq!(drawn, shapes_of(|painter| pending.draw_markers(painter)));
-        assert_eq!(pending.visible(&output.markers[0].values, 2), Some(&true));
-        assert_eq!(pending.visible(&output.markers[0].values, 3), None);
-        assert_eq!(pending.x_bar(2), x_of(2));
-
-        let mut scrolled = layer(&output, &chart[1..3], &x_of, &y_of);
-        scrolled.chart = &chart;
-        scrolled.tail = 1;
-        assert_eq!(scrolled.visible(&output.markers[0].values, 1), Some(&true));
-        assert_eq!(scrolled.x_bar(2), x_of(1));
-
-        // A delayed candle may be inserted inside a history refresh.
-        let new_chart = candles(5);
-        let previous = vec![
-            new_chart[0].clone(),
-            new_chart[2].clone(),
-            new_chart[3].clone(),
-        ];
-        output.source_bars = Some(std::sync::Arc::new(previous));
-        let repaired = layer(&output, &new_chart, &x_of, &y_of);
-        assert_eq!(repaired.visible(&output.markers[0].values, 1), None);
-        assert_eq!(repaired.visible(&output.markers[0].values, 3), Some(&true));
-        assert_eq!(repaired.x_bar(2), x_of(3));
-    }
-
     fn plot_output(values: Vec<Option<f64>>, style: PlotStyle) -> PlotOutput {
         PlotOutput {
             id: 0,
@@ -1712,13 +1665,13 @@ mod tests {
         PineLayer {
             pine,
             candles,
-            chart: candles,
             tail: 0,
             in_pane: false,
             plot: Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(200.0, 100.0)),
             slot_width: 20.0,
             x_for_index: x,
             y_for: y,
+            price_y: y,
         }
     }
 
@@ -2528,10 +2481,11 @@ mod tests {
         let shapes = shapes_of(|painter| layer.draw_horizontal_lines(painter));
         assert!(!shapes.is_empty());
         for shape in shapes {
-            let Shape::LineSegment { stroke, .. } = shape else {
-                panic!("a dash is a line segment");
+            let Shape::Path(dash) = shape else {
+                panic!("a dash is a path");
             };
-            assert_eq!(stroke.color, rgba(given), "no extra fade");
+            let expected = egui::epaint::ColorMode::Solid(rgba(given));
+            assert_eq!(dash.stroke.color, expected, "no extra fade");
         }
     }
 
@@ -2779,6 +2733,109 @@ mod tests {
         );
     }
 
+    /// The script's own scale, far from the chart's prices (a 0-100 oscillator on a 60,000
+    /// chart).
+    fn own_y(value: f64) -> f32 {
+        (400.0 - value * 3.0) as f32
+    }
+
+    #[test]
+    fn what_hangs_off_a_candle_follows_the_price_axis_and_the_scripts_own_values_its_own_scale() {
+        use crate::pine::strategy::{StrategyReport, StrategySettings, Trade};
+        let candles = candles(3);
+        let (x, price) = (x_of as fn(i64) -> f32, y_of as fn(f64) -> f32);
+        let own = own_y as fn(f64) -> f32;
+        let mut output = VisualOutput {
+            bar_count: 3,
+            ..empty()
+        };
+        let label = |yloc, value| LabelOutput {
+            id: 1,
+            x: 1,
+            y: value,
+            text: "go".into(),
+            color: Some(0xFF00_00FF),
+            text_color: 0xFFFF_FFFF,
+            style: LabelStyle::LabelDown,
+            size: Size::Normal,
+            tooltip: None,
+            text_align: TextAlign::Center,
+            yloc,
+            font_family: FontFamily::Default,
+            time_anchored: false,
+            force_overlay: false,
+        };
+        output.labels.push(label(YLocation::AboveBar, f64::NAN));
+        output.labels.push(label(YLocation::BelowBar, f64::NAN));
+        output.labels.push(label(YLocation::Price, 40.0));
+        output.markers.push(MarkerOutput {
+            id: 0,
+            kind: MarkerKind::Shape,
+            title: None,
+            values: vec![true, true, true],
+            character: None,
+            color: 0xFF00_00FF,
+            location: MarkerLocation::BelowBar,
+            style: MarkerShape::Circle,
+            prices: Vec::new(),
+            colors: Vec::new(),
+            size: Size::Small,
+            texts: Vec::new(),
+            text_colors: Vec::new(),
+            offset: 0,
+            show_last: None,
+            display: DISPLAY_PANE,
+            force_overlay: false,
+        });
+        output.strategy = Some(StrategyReport {
+            settings: StrategySettings::default(),
+            trades: vec![Trade {
+                id: 1,
+                is_long: true,
+                quantity: 1.0,
+                entry_bar: 0,
+                entry_price: 100.0,
+                exit_bar: 2,
+                exit_price: 110.0,
+                profit: 10.0,
+                ..Trade::default()
+            }],
+            open_trades: Vec::new(),
+            equity: Vec::new(),
+            open_profit: 0.0,
+            chart: crate::model::ChartKind::Standard,
+        });
+        let mut layer = layer(&output, &candles, &x, &own);
+        layer.price_y = &price;
+        // Above and below a bar hang off the candle, which is on the price axis.
+        assert_eq!(
+            layer.label_y(&output.labels[0]),
+            Some(price(candles[1].high) - MARKER_OFFSET)
+        );
+        assert_eq!(
+            layer.label_y(&output.labels[1]),
+            Some(price(candles[1].low) + MARKER_OFFSET)
+        );
+        // A price the script wrote is a value of the script's own.
+        assert_eq!(layer.label_y(&output.labels[2]), Some(own(40.0)));
+        let below = layer.marker_y(MarkerLocation::BelowBar, &[], 1, 0.0);
+        assert_eq!(below, price(candles[1].low) + MARKER_OFFSET.max(MARKER_GAP));
+        let prices = [None, Some(55.0), None];
+        assert_eq!(
+            layer.marker_y(MarkerLocation::Absolute, &prices, 1, 0.0),
+            own(55.0)
+        );
+        // A trade filled at a price of the chart.
+        let dots: Vec<Pos2> = shapes_of(|painter| layer.draw_strategy_trades(painter))
+            .into_iter()
+            .filter_map(|shape| match shape {
+                Shape::Circle(circle) => Some(circle.center),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(dots, [Pos2::new(x_of(2), price(110.0))]);
+    }
+
     fn one_candle_output(bar_style: bool, color: Option<u32>, border: Option<u32>) -> VisualOutput {
         use crate::pine::outputs::{CandleBar, CandleOutput, DISPLAY_ALL};
         let mut output = VisualOutput {
@@ -2871,18 +2928,18 @@ mod tests {
         }
         let red = rgba(0xFF00_00FF);
         let green = rgba(0x00FF_00FF);
-        assert_eq!(bar_color_at(&output, &[], 5, 0, 0), Some(red));
+        assert_eq!(bar_color_at(&output, 5, 0, 0), Some(red));
         assert_eq!(
-            bar_color_at(&output, &[], 5, 0, 1),
+            bar_color_at(&output, 5, 0, 1),
             Some(green),
             "the later call wins"
         );
         assert_eq!(
-            bar_color_at(&output, &[], 5, 0, 2),
+            bar_color_at(&output, 5, 0, 2),
             None,
             "na on every call: the default"
         );
-        assert_eq!(bar_color_at(&output, &[], 5, 0, 4), Some(rgba(0x0000_FFFF)));
+        assert_eq!(bar_color_at(&output, 5, 0, 4), Some(rgba(0x0000_FFFF)));
     }
 
     #[test]
@@ -2896,9 +2953,9 @@ mod tests {
             show_last: None,
         });
         // Three bars in view, the two newest off screen to the right: bars 0..3.
-        assert_eq!(bar_color_at(&output, &[], 3, 2, 0), Some(rgba(0xFF00_00FF)));
+        assert_eq!(bar_color_at(&output, 3, 2, 0), Some(rgba(0xFF00_00FF)));
         // Showing the newest three: bars 2..5.
-        assert_eq!(bar_color_at(&output, &[], 3, 0, 2), Some(rgba(0x00FF_00FF)));
+        assert_eq!(bar_color_at(&output, 3, 0, 2), Some(rgba(0x00FF_00FF)));
         let candles = candles(3);
         let (x, y) = (x_of as fn(i64) -> f32, y_of as fn(f64) -> f32);
         let mut scrolled = layer(&output, &candles, &x, &y);

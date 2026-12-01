@@ -3,10 +3,12 @@
 //!
 //! Work started from a frame (a search, a test connection, a file dialog) goes through
 //! [`WorkQueue::start`], [`start`] or [`start_for`] and is polled each frame through the
-//! [`Pending`] it returns; the job asks for a repaint when it ends, so the answer is drawn at once.
+//! [`Pending`] it returns; the job calls its [`Notify`] when it ends, so the answer is drawn at once.
 
-use crate::lock::lock;
-use eframe::egui;
+use crate::service::notify::Notify;
+use degenview_market::ports::http::Pace;
+use degenview_market_core::DataSource;
+use degenview_market_core::lock::lock;
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
@@ -49,17 +51,17 @@ impl WorkQueue {
     }
 
     /// Runs `job` on these workers and returns the handle its answer arrives on. When the job ends
-    /// (answered, panicked, or dropped before it ran) `repaint` is asked for a frame, so a view
+    /// (answered, panicked, or dropped before it ran) `notify` is called to ask for a frame, so a view
     /// that polls the handle sees the end without a timer of its own.
     pub fn start<T: Send + 'static>(
         &self,
-        repaint: Option<&egui::Context>,
+        notify: Option<Notify>,
         job: impl FnOnce() -> T + Send + 'static,
     ) -> Pending<T> {
         let (sender, receiver) = mpsc::channel();
         let finish = Finish {
             sender: Some(sender),
-            repaint: repaint.cloned(),
+            notify,
         };
         self.submit(move || {
             // Caught so a panicking job never takes a shared worker down with it; the panic hook
@@ -74,11 +76,11 @@ impl WorkQueue {
 }
 
 /// The job's end of a [`Pending`]: sends the answer, then (also when it is dropped unanswered, by
-/// a queue that never ran it) closes the channel and asks for the repaint, in that order, so the
+/// a queue that never ran it) closes the channel and notifies, in that order, so the
 /// frame it wakes sees the end.
 struct Finish<T> {
     sender: Option<mpsc::Sender<T>>,
-    repaint: Option<egui::Context>,
+    notify: Option<Notify>,
 }
 
 impl<T> Finish<T> {
@@ -93,8 +95,8 @@ impl<T> Finish<T> {
 impl<T> Drop for Finish<T> {
     fn drop(&mut self) {
         self.sender.take();
-        if let Some(ctx) = &self.repaint {
-            ctx.request_repaint();
+        if let Some(notify) = &self.notify {
+            notify.notify();
         }
     }
 }
@@ -256,7 +258,6 @@ impl<T> Pending<T> {
     }
 }
 
-static QUEUE: WorkQueue = WorkQueue::new(4);
 /// Image downloads get their own workers, so a screenful of new logos never queues in front of a
 /// chart's candles.
 pub static IMAGES: WorkQueue = WorkQueue::new(4);
@@ -277,90 +278,114 @@ pub static UPDATES: WorkQueue = WorkQueue::new(1);
 /// borrow a general worker.
 pub static SNAPSHOTS: WorkQueue = WorkQueue::new(2);
 
-/// Rate-limited providers get a worker each: a request sleeping until its slot comes (seconds, for
-/// CoinGecko, GeckoTerminal and Kraken) must not hold one of the general workers that fetch other charts'
-/// candles. One worker matches the limiter, which lets one request through at a time anyway.
-static COINGECKO_LANE: WorkQueue = WorkQueue::new(1);
+/// The workers that requests to market providers run on, and everything else without a pool of its
+/// own. The app has one set, [`LANES`]; a test that has to hold workers busy builds its own, so it
+/// never delays the tests that run beside it.
+struct Lanes {
+    /// Candle fetches, and any job with no more particular home.
+    general: WorkQueue,
+    /// Searches the user is typing into run apart from candle fetches, so a picker never waits
+    /// behind a busy chart; a rate-limited provider's search still takes that provider's lane.
+    searches: WorkQueue,
+    /// Rate-limited providers get a worker each: a request sleeping until its slot comes (seconds,
+    /// for CoinGecko, GeckoTerminal and Kraken) must not hold one of the general workers that
+    /// fetch other charts' candles. One worker matches the limiter, which lets one request through
+    /// at a time anyway.
+    coingecko: WorkQueue,
+    geckoterminal: WorkQueue,
+    kraken: WorkQueue,
+    binance_usdm: WorkQueue,
+}
 
-/// Searches the user is typing into run apart from candle fetches, so a picker never waits behind
-/// a busy chart; a rate-limited provider's search still takes that provider's lane.
-static SEARCHES: WorkQueue = WorkQueue::new(4);
-static GECKOTERMINAL_LANE: WorkQueue = WorkQueue::new(1);
-static KRAKEN_LANE: WorkQueue = WorkQueue::new(1);
-// Futures history pages share an HTTP allowance and can wait behind a cold load.
-static BINANCE_USDM_LANE: WorkQueue = WorkQueue::new(2);
+impl Lanes {
+    const fn new() -> Self {
+        Self {
+            general: WorkQueue::new(4),
+            searches: WorkQueue::new(4),
+            coingecko: WorkQueue::new(1),
+            geckoterminal: WorkQueue::new(1),
+            kraken: WorkQueue::new(1),
+            binance_usdm: WorkQueue::new(2),
+        }
+    }
+
+    /// The workers that suit requests to `source`'s provider: a lane of their own where its host
+    /// keeps a schedule (the lane of that schedule), else the general workers.
+    fn of(&self, listing: impl Into<degenview_market_core::Listing>) -> &WorkQueue {
+        let listing = listing.into();
+        if listing == degenview_market_core::Listing::BINANCE_PERPETUAL
+            || listing.has_continuous_seconds()
+        {
+            return &self.binance_usdm;
+        }
+        let source = listing.source;
+        match crate::service::for_source(source).info().pace {
+            Some(Pace::CoinGecko) => &self.coingecko,
+            Some(Pace::GeckoTerminal) => &self.geckoterminal,
+            Some(Pace::Kraken) => &self.kraken,
+            None => &self.general,
+        }
+    }
+
+    /// The workers that suit a search of `source`'s provider: its lane when it has one, otherwise
+    /// the search workers.
+    fn of_search(&self, source: DataSource) -> &WorkQueue {
+        let queue = self.of(source);
+        if std::ptr::eq(queue, &self.general) {
+            &self.searches
+        } else {
+            queue
+        }
+    }
+}
+
+static LANES: Lanes = Lanes::new();
 
 pub fn submit(job: impl FnOnce() + Send + 'static) {
-    QUEUE.submit(job);
+    LANES.general.submit(job);
 }
 
 /// Runs `job` on the general workers; see [`WorkQueue::start`].
 pub fn start<T: Send + 'static>(
-    repaint: Option<&egui::Context>,
+    notify: Option<Notify>,
     job: impl FnOnce() -> T + Send + 'static,
 ) -> Pending<T> {
-    QUEUE.start(repaint, job)
-}
-
-/// The workers that suit requests to `source`'s provider.
-fn lane(listing: impl Into<crate::model::Listing>) -> &'static WorkQueue {
-    use crate::model::DataSource;
-    let listing = listing.into();
-    if listing.market == crate::model::exchange::Market::Perpetual {
-        return &BINANCE_USDM_LANE;
-    }
-    match listing.source {
-        DataSource::CoinGecko => &COINGECKO_LANE,
-        DataSource::DexScreener => &GECKOTERMINAL_LANE,
-        DataSource::Kraken => &KRAKEN_LANE,
-        _ => &QUEUE,
-    }
+    LANES.general.start(notify, job)
 }
 
 /// Runs a request to `source`'s provider on the workers that suit it.
-pub fn submit_for(source: impl Into<crate::model::Listing>, job: impl FnOnce() + Send + 'static) {
-    lane(source).submit(job);
+pub fn submit_for(
+    source: impl Into<degenview_market_core::Listing>,
+    job: impl FnOnce() + Send + 'static,
+) {
+    LANES.of(source).submit(job);
 }
 
 /// Runs a request to `source`'s provider on the workers that suit it, as [`WorkQueue::start`].
 pub fn start_for<T: Send + 'static>(
-    source: impl Into<crate::model::Listing>,
-    repaint: Option<&egui::Context>,
+    source: impl Into<degenview_market_core::Listing>,
+    notify: Option<Notify>,
     job: impl FnOnce() -> T + Send + 'static,
 ) -> Pending<T> {
-    lane(source).start(repaint, job)
+    LANES.of(source).start(notify, job)
 }
 
 /// Runs a search of `source`'s provider for a picker, as [`WorkQueue::start`]: on that provider's
 /// lane when it has one, otherwise on the search workers.
 pub fn start_search<T: Send + 'static>(
-    source: crate::model::DataSource,
-    repaint: Option<&egui::Context>,
+    source: DataSource,
+    notify: Option<Notify>,
     job: impl FnOnce() -> T + Send + 'static,
 ) -> Pending<T> {
-    let queue = match lane(source) {
-        queue if std::ptr::eq(queue, &QUEUE) => &SEARCHES,
-        queue => queue,
-    };
-    queue.start(repaint, job)
+    LANES.of_search(source).start(notify, job)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use crate::service::notify::counting::counter;
+    use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
-
-    /// A context that counts the repaints asked of it.
-    fn counting_context() -> (egui::Context, Arc<AtomicUsize>) {
-        let ctx = egui::Context::default();
-        let repaints = Arc::new(AtomicUsize::new(0));
-        let counter = Arc::clone(&repaints);
-        ctx.set_request_repaint_callback(move |_| {
-            counter.fetch_add(1, Ordering::SeqCst);
-        });
-        (ctx, repaints)
-    }
 
     fn poll_until<T>(pending: &mut Pending<T>) -> Option<T> {
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -379,8 +404,8 @@ mod tests {
     #[test]
     fn a_finished_job_answers_once_and_asks_for_a_repaint() {
         let queue = WorkQueue::new(1);
-        let (ctx, repaints) = counting_context();
-        let mut pending = queue.start(Some(&ctx), || 7);
+        let (notify, repaints) = counter();
+        let mut pending = queue.start(Some(notify), || 7);
         assert_eq!(poll_until(&mut pending), Some(7));
         assert!(!pending.is_pending());
         assert_eq!(pending.poll(), None, "the answer is taken once");
@@ -402,8 +427,8 @@ mod tests {
     #[test]
     fn a_panicking_job_ends_without_an_answer_and_the_worker_survives() {
         let queue = WorkQueue::new(1);
-        let (ctx, repaints) = counting_context();
-        let mut lost = queue.start(Some(&ctx), || -> u8 { panic!("the job failed") });
+        let (notify, repaints) = counter();
+        let mut lost = queue.start(Some(notify), || -> u8 { panic!("the job failed") });
         assert_eq!(poll_until(&mut lost), None);
         assert!(!lost.is_pending());
         assert_eq!(lost.poll_or(|| 9), Some(9), "the loss is answered once");
@@ -507,56 +532,72 @@ mod tests {
 
     #[test]
     fn every_rate_limited_provider_has_a_lane_of_its_own() {
-        use crate::model::DataSource;
-        let lanes: Vec<*const WorkQueue> = [
+        let lanes = Lanes::new();
+        let limited = [
             DataSource::CoinGecko,
             DataSource::DexScreener,
             DataSource::Kraken,
         ]
-        .map(|source| lane(source) as *const WorkQueue)
-        .to_vec();
-        for (index, queue) in lanes.iter().enumerate() {
+        .map(|source| (lanes.of(source), lanes.of_search(source)));
+        for (index, (queue, search)) in limited.iter().enumerate() {
             assert!(
-                !std::ptr::eq(*queue, &QUEUE),
+                !std::ptr::eq(*queue, &lanes.general),
                 "lane {index} is the general one"
             );
             assert!(
-                !std::ptr::eq(*queue, &SEARCHES),
+                !std::ptr::eq(*queue, &lanes.searches),
                 "lane {index} is the search one"
             );
             assert!(
-                lanes
+                std::ptr::eq(*queue, *search),
+                "lane {index} is left by searches"
+            );
+            assert_eq!(
+                limited
                     .iter()
-                    .filter(|other| std::ptr::eq(**other, *queue))
-                    .count()
-                    == 1,
+                    .filter(|(other, _)| std::ptr::eq(*other, *queue))
+                    .count(),
+                1,
                 "lane {index} is shared"
             );
         }
         // An unlimited provider keeps the general workers, and its searches the search ones.
-        assert!(std::ptr::eq(lane(DataSource::Binance), &QUEUE));
+        for source in DataSource::ALL {
+            let limited = [
+                DataSource::CoinGecko,
+                DataSource::DexScreener,
+                DataSource::Kraken,
+            ];
+            let unlimited = !limited.contains(&source);
+            assert_eq!(
+                std::ptr::eq(lanes.of(source), &lanes.general),
+                unlimited,
+                "{source:?}"
+            );
+            assert_eq!(
+                std::ptr::eq(lanes.of_search(source), &lanes.searches),
+                unlimited,
+                "searches of {source:?}"
+            );
+        }
     }
 
     #[test]
     fn a_throttled_kraken_does_not_hold_the_workers_that_fetch_other_charts() {
-        // Five requests asleep on Kraken's limiter, as many as the general workers and one more.
-        for _ in 0..5 {
-            submit_for(crate::model::DataSource::Kraken, || {
-                std::thread::sleep(Duration::from_millis(600));
+        let lanes = Lanes::new();
+        // More requests stuck on Kraken's limiter than there are general workers.
+        let (release, released) = mpsc::channel::<()>();
+        let released = Arc::new(Mutex::new(released));
+        for _ in 0..=lanes.general.workers {
+            let released = Arc::clone(&released);
+            lanes.of(DataSource::Kraken).submit(move || {
+                let _ = lock(&released).recv();
             });
         }
-        let (done, finished) = mpsc::channel::<()>();
-        let started = Instant::now();
-        submit(move || {
-            let _ = done.send(());
-        });
-        finished
-            .recv_timeout(Duration::from_secs(5))
-            .expect("the unrelated job ran");
-        assert!(
-            started.elapsed() < Duration::from_millis(300),
-            "an unrelated job waited {:?} behind Kraken's requests",
-            started.elapsed()
-        );
+        let candles = lanes.of(DataSource::Binance).start(None, || 1);
+        let search = lanes.of_search(DataSource::Binance).start(None, || 2);
+        assert_eq!(candles.wait(), Some(1));
+        assert_eq!(search.wait(), Some(2));
+        drop(release);
     }
 }
