@@ -14,7 +14,7 @@ use crate::i18n::tr;
 use crate::model::chart::kind::{LineDash, Rgba};
 use crate::model::drawings::style::DrawingStyle;
 use crate::model::forecast;
-use crate::model::forecast::fixed_profile::Window;
+use crate::model::forecast::fixed_profile::Selection;
 use crate::model::forecast::style::{ProfileOptions, ProfileVolume, RowsLayout};
 use crate::model::forecast::volume_profile::RowSize;
 use crate::model::{Anchor, Geometry};
@@ -36,7 +36,9 @@ pub(super) fn project(
 ) -> Option<Screen> {
     let screen = match geometry {
         Geometry::Vwap { at } => vwap(*at, style, proj, &anchors),
-        Geometry::FixedProfile { a, b } => profile(Range::Fixed(*a, *b), style, proj, &anchors),
+        Geometry::FixedProfile { a, b, basis } => {
+            profile(Range::Fixed(*a, *b, *basis), style, proj, &anchors)
+        }
         Geometry::AnchoredProfile { at } => profile(Range::Anchored(*at), style, proj, &anchors),
         _ => return None,
     }?;
@@ -170,9 +172,60 @@ fn vwap(
 /// Which bars a profile covers.
 enum Range {
     /// Between two times.
-    Fixed(Anchor, Anchor),
+    Fixed(Anchor, Anchor, Option<degenview_market_core::Timeframe>),
     /// From a time to the latest bar.
     Anchored(Anchor),
+}
+
+struct ProfileInput<'a> {
+    bars: &'a [degenview_market_core::Kline],
+    left: f32,
+    right: f32,
+    tick: Option<f64>,
+    partial: bool,
+}
+
+fn profile_input<'a>(range: &Range, proj: &'a Projection<'_>) -> Option<ProfileInput<'a>> {
+    let bars = proj.times.bars();
+    let last = bars.len().checked_sub(1)?;
+    let half_slot = proj.slot_width / 2.0;
+    if let Range::Fixed(a, b, Some(basis)) = *range
+        && let Some(history) = proj.fixed_profile_history
+        && let Some(selection) = Selection::new(a.time_ms, b.time_ms, basis)
+    {
+        let window = selection.window;
+        let loaded = window.loaded(bars);
+        let source = history.bars.get(&selection);
+        return Some(ProfileInput {
+            bars: source.map_or(loaded, |finer| finer.as_slice()),
+            left: proj.x(window.start) - half_slot,
+            right: proj.x(window.end) - half_slot,
+            tick: history.tick,
+            partial: source.is_none()
+                && (loaded
+                    .first()
+                    .is_none_or(|bar| bar.open_time != window.start)
+                    || loaded
+                        .last()
+                        .is_none_or(|bar| bar.close_time.saturating_add(1) != window.end)),
+        });
+    }
+    let (a, b) = match *range {
+        Range::Fixed(a, b, _) => (
+            a.time_ms.min(b.time_ms),
+            bar_at(proj, a.time_ms.max(b.time_ms)),
+        ),
+        Range::Anchored(at) => (at.time_ms, last),
+    };
+    let first = bar_at(proj, a);
+    let last = last.min(b);
+    Some(ProfileInput {
+        bars: bars.get(first..=last)?,
+        left: proj.x_at_index(first as f64) - half_slot,
+        right: proj.x_at_index(last as f64) + half_slot,
+        tick: None,
+        partial: before_the_loaded_bars(proj, a),
+    })
 }
 
 fn profile(
@@ -182,50 +235,35 @@ fn profile(
     points: &[Pos2],
 ) -> Option<Screen> {
     let options = &style.profile;
-    let bars = proj.times.bars();
     let mut screen = Screen::empty();
     screen.handles = vertex_handles(points);
-    if bars.is_empty() {
+    let Some(ProfileInput {
+        bars,
+        left,
+        right,
+        tick,
+        partial,
+    }) = profile_input(&range, proj)
+    else {
         return Some(screen);
-    }
-    let (first, last) = match range {
-        Range::Fixed(a, b) => {
-            let (a, b) = (bar_at(proj, a.time_ms), bar_at(proj, b.time_ms));
-            (a.min(b), a.max(b))
-        }
-        Range::Anchored(at) => (bar_at(proj, at.time_ms), bars.len() - 1),
     };
-    if first >= bars.len() {
+    let Some(first) = bars.first() else {
         return Some(screen);
-    }
-    let last = last.min(bars.len() - 1);
-    let history = if matches!(range, Range::Fixed(..)) {
-        proj.fixed_profile_history
-    } else {
-        None
     };
-    let tick = history.and_then(|history| history.tick);
 
     // The rows: a number of them, or rows of so many of the chart's price steps.
     let size = match options.layout {
         RowsLayout::Rows => RowSize::Count(options.rows),
         RowsLayout::Ticks => RowSize::Height(
-            f64::from(options.ticks)
-                * tick.unwrap_or_else(|| proj.format.tick_size(bars[first].close)),
+            f64::from(options.ticks) * tick.unwrap_or_else(|| proj.format.tick_size(first.close)),
         ),
     };
-    let left = proj.x_at_index(first as f64) - proj.slot_width / 2.0;
-    let right = proj.x_at_index(last as f64) + proj.slot_width / 2.0;
     let fraction = f64::from(options.value_area) / 100.0;
     let built = match range {
-        Range::Fixed(..) => {
-            let window = Window::from_bars(&bars[first], &bars[last]);
-            let source = history
-                .and_then(|history| history.bars.get(&window))
-                .map_or(&bars[first..=last], |finer| finer.as_slice());
-            forecast::volume_profile::fixed_profile(source, size, tick, fraction)
+        Range::Fixed(..) => forecast::volume_profile::fixed_profile(bars, size, tick, fraction),
+        Range::Anchored(..) => {
+            forecast::volume_profile::profile(bars, 0, bars.len() - 1, size, fraction)
         }
-        Range::Anchored(..) => forecast::volume_profile::profile(bars, first, last, size, fraction),
     };
     let Some(built) = built else {
         screen.labels.push(note(
@@ -236,25 +274,34 @@ fn profile(
     };
 
     histogram(&mut screen, &built, options, proj, left, right);
-    let starts = match range {
-        Range::Fixed(a, b) => a.time_ms.min(b.time_ms),
-        Range::Anchored(at) => at.time_ms,
-    };
-    if before_the_loaded_bars(proj, starts) {
+    if partial {
         screen.labels.push(note(
             pos2(left.max(proj.plot.left()), proj.plot.top() + 20.0),
             tr!("From the loaded bars only"),
         ));
     }
     // The point of control and the edges of the value area, across the range.
-    let line = |price: f64, to: f32, color: Rgba, width: f32, dash: LineDash| Styled {
-        path: vec![
-            pos2(left, proj.scale.y(price)),
-            pos2(to, proj.scale.y(price)),
-        ],
-        color,
-        width,
-        dash,
+    let saved_range = matches!(range, Range::Fixed(_, _, Some(_)));
+    let shown = |to: f32| {
+        if saved_range {
+            (left.max(proj.plot.left()), to.min(proj.plot.right()))
+        } else {
+            (left, to)
+        }
+    };
+    let line = |price: f64, to: f32, color: Rgba, width: f32, dash: LineDash| {
+        let (from, to) = shown(to);
+        // A 1m chart can put the left edge thousands of bars off-screen. Limit the length
+        // before the painter expands a dashed stroke into individual segments.
+        (from <= to).then(|| Styled {
+            path: vec![
+                pos2(from, proj.scale.y(price)),
+                pos2(to, proj.scale.y(price)),
+            ],
+            color,
+            width,
+            dash,
+        })
     };
     if options.poc {
         let to = if options.extend_poc {
@@ -262,7 +309,7 @@ fn profile(
         } else {
             right
         };
-        screen.styled.push(line(
+        screen.styled.extend(line(
             built.poc_price(),
             to,
             options.poc_color,
@@ -272,7 +319,7 @@ fn profile(
     }
     if options.value_area_lines {
         for price in [built.value_area_high(), built.value_area_low()] {
-            screen.styled.push(line(
+            screen.styled.extend(line(
                 price,
                 right,
                 options.value_area_color,
@@ -287,12 +334,18 @@ fn profile(
         proj.scale.y(built.rows[0].low),
     );
     let (top, bottom) = (top.min(bottom), top.max(bottom));
-    screen.guides.extend([
-        [pos2(left, top), pos2(right, top)],
-        [pos2(left, bottom), pos2(right, bottom)],
-        [pos2(left, top), pos2(left, bottom)],
-        [pos2(right, top), pos2(right, bottom)],
-    ]);
+    let (from, to) = shown(right);
+    if from <= to {
+        screen.guides.extend([
+            [pos2(from, top), pos2(to, top)],
+            [pos2(from, bottom), pos2(to, bottom)],
+        ]);
+        for edge in [left, right] {
+            if (from..=to).contains(&edge) {
+                screen.guides.push([pos2(edge, top), pos2(edge, bottom)]);
+            }
+        }
+    }
     Some(screen)
 }
 

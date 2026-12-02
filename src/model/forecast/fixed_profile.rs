@@ -1,11 +1,13 @@
 //! Which Binance candles a fixed range profile uses, independent of the plot's price scale.
 
+use degenview_market_core::market::bucket::Grid;
 use degenview_market_core::{Kline, Timeframe};
 use std::collections::HashMap;
 use std::sync::Arc;
 
 const MAX_SOURCE_BARS: i64 = 5_000;
 const MINUTE: i64 = 60_000;
+const DAY_MS: i64 = Timeframe::DAY_1.nominal_ms();
 const INTERVALS: [Timeframe; 7] = [
     Timeframe::MINUTE_1,
     Timeframe::MINUTE_5,
@@ -64,17 +66,27 @@ impl Window {
     /// without crossing an anchor.
     pub fn finer(self, chart: Timeframe) -> Option<Timeframe> {
         let chart_ms = chart.nominal_ms();
-        let fits = |interval: &Timeframe| {
-            let step = interval.nominal_ms();
-            step < chart_ms
-                && self.start.rem_euclid(step) == 0
-                && self.end.rem_euclid(step) == 0
-                && (1..MAX_SOURCE_BARS).contains(&self.count(*interval))
-        };
+        let fits =
+            |interval: &Timeframe| interval.nominal_ms() < chart_ms && self.can_sample(*interval);
         if chart.is_subminute() || self.end - self.start <= 5 * MINUTE {
             return Some(Timeframe::SECOND_1).filter(fits);
         }
         INTERVALS.into_iter().find(fits)
+    }
+
+    fn can_sample(self, interval: Timeframe) -> bool {
+        let step = interval.nominal_ms();
+        DAY_MS % step == 0
+            && self.start.rem_euclid(step) == 0
+            && self.end.rem_euclid(step) == 0
+            && (1..MAX_SOURCE_BARS).contains(&self.count(interval))
+    }
+
+    /// Chart candles wholly inside the saved bounds, even if only part of the window is loaded.
+    pub fn loaded(self, bars: &[Kline]) -> &[Kline] {
+        let start = bars.partition_point(|bar| bar.open_time < self.start);
+        let close = bars[start..].partition_point(|bar| bar.close_time < self.end);
+        &bars[start..start + close]
     }
 
     /// An incomplete or misaligned series cannot stand in for the selected chart candles.
@@ -91,13 +103,57 @@ impl Window {
     }
 }
 
+/// One fixed range and its original candle interval, independent of the current chart.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct Selection {
+    pub window: Window,
+    basis: Timeframe,
+}
+
+impl Selection {
+    pub fn new(a: i64, b: i64, basis: Timeframe) -> Option<Self> {
+        // The candle calendar works within ten thousand years of the epoch.
+        const REACH: u64 = 10_000 * 366 * DAY_MS as u64;
+        if a.unsigned_abs() > REACH || b.unsigned_abs() > REACH {
+            return None;
+        }
+        let nearest = |time| {
+            let left = Grid::Utc.bucket_start_ms(basis, time);
+            let right = Grid::Utc.next_bucket_start_ms(basis, time);
+            if time - left < right - time {
+                left
+            } else {
+                right
+            }
+        };
+        Some(Self {
+            window: Window {
+                start: nearest(a.min(b)),
+                end: Grid::Utc.next_bucket_start_ms(basis, nearest(a.max(b))),
+            },
+            basis,
+        })
+    }
+
+    pub fn interval(self) -> Option<Timeframe> {
+        self.window
+            .finer(self.basis)
+            .or_else(|| self.window.can_sample(self.basis).then_some(self.basis))
+            .or_else(|| {
+                INTERVALS
+                    .into_iter()
+                    .find(|interval| self.window.can_sample(*interval))
+            })
+    }
+}
+
 /// A read-only view of the profile inputs for a chart. The revision invalidates projected shapes
 /// when a request finishes even if the chart candles themselves are the same.
 #[derive(Clone, Default)]
 pub(crate) struct History {
     pub revision: u64,
     pub tick: Option<f64>,
-    pub bars: HashMap<Window, Arc<Vec<Kline>>>,
+    pub bars: HashMap<Selection, Arc<Vec<Kline>>>,
 }
 
 #[cfg(test)]

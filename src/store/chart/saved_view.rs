@@ -71,7 +71,7 @@ mod tests {
 
     const MARKET: &str = "BINANCE:BTCUSDT";
 
-    /// `drawings` as a chart stores them: each names its market and the format that wrote it.
+    /// Legacy drawing fixtures as stored by a chart, with a market and their original format.
     fn filed(drawings: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
         drawings
             .into_iter()
@@ -83,10 +83,7 @@ mod tests {
                     .filter(|body| body.get("since").is_none())
                 {
                     body.insert("market".into(), MARKET.into());
-                    body.insert(
-                        "since".into(),
-                        crate::model::drawings::DRAWING_FORMAT.into(),
-                    );
+                    body.insert("since".into(), 2.into());
                 }
                 drawing
             })

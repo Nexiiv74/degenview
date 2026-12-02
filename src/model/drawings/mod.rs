@@ -371,6 +371,9 @@ pub enum Geometry {
     FixedProfile {
         a: Anchor,
         b: Anchor,
+        /// The candle interval that defines both endpoints on Binance's UTC grid.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        basis: Option<Timeframe>,
     },
     /// The volume profile from `at`'s bar to the latest. Only the time is read.
     AnchoredProfile {
@@ -568,7 +571,7 @@ impl Geometry {
             | Self::Arrow { a, b }
             | Self::Rectangle { a, b }
             | Self::Cycle { a, b, .. }
-            | Self::FixedProfile { a, b }
+            | Self::FixedProfile { a, b, .. }
             | Self::Measure { a, b, .. }
             | Self::Forecast {
                 source: a,
@@ -643,7 +646,7 @@ impl Geometry {
             | Self::Arrow { a, b }
             | Self::Rectangle { a, b }
             | Self::Cycle { a, b, .. }
-            | Self::FixedProfile { a, b }
+            | Self::FixedProfile { a, b, .. }
             | Self::Measure { a, b, .. }
             | Self::Forecast {
                 source: a,
@@ -1005,7 +1008,11 @@ impl Geometry {
                 tip: last,
             },
             Tool::AnchoredVwap => Self::Vwap { at: last },
-            Tool::FixedRangeVolumeProfile => Self::FixedProfile { a: first, b: last },
+            Tool::FixedRangeVolumeProfile => Self::FixedProfile {
+                a: first,
+                b: last,
+                basis: None,
+            },
             Tool::AnchoredVolumeProfile => Self::AnchoredProfile { at: last },
             Tool::PriceRange | Tool::DateRange | Tool::DateAndPriceRange => Self::Measure {
                 kind: MeasureKind::of_tool(tool)?,
@@ -1205,7 +1212,11 @@ impl Geometry {
             (Tool::AnchoredVolumeProfile, [at]) => Self::AnchoredProfile { at: *at },
             // A profile of a range needs a range: two different times.
             (Tool::FixedRangeVolumeProfile, [a, b]) if a.time_ms != b.time_ms => {
-                Self::FixedProfile { a: *a, b: *b }
+                Self::FixedProfile {
+                    a: *a,
+                    b: *b,
+                    basis: None,
+                }
             }
             (Tool::PriceRange | Tool::DateRange | Tool::DateAndPriceRange, [a, b]) if a != b => {
                 Self::Measure {
@@ -1695,7 +1706,15 @@ pub fn apply_commands(drawings: &mut Vec<Drawing>, commands: Vec<DrawingCommand>
 /// older build then treats the drawing as unreadable. See `docs/agent-guides/charts.md`.
 ///
 /// 2: every drawing carries the market it was drawn on ([`market::MarketDrawings`]).
-pub const DRAWING_FORMAT: u32 = 2;
+/// 3: a fixed range profile can carry its original candle interval.
+pub const DRAWING_FORMAT: u32 = 3;
+
+fn stored_format(drawing: &Drawing) -> u32 {
+    match drawing.geometry() {
+        Some(Geometry::FixedProfile { basis: Some(_), .. }) => 3,
+        _ => 2,
+    }
+}
 
 /// Whether a stored drawing says it was written for a newer format than this build reads: a
 /// `since` number in its body (`{"Shape": {"id": 1, "since": 2, ...}}`) above [`DRAWING_FORMAT`].
@@ -1723,7 +1742,7 @@ pub mod lenient {
             .iter()
             .map(|drawing| match drawing {
                 Drawing::Unreadable(raw) => Ok(raw.clone()),
-                other => serde_json::to_value(other),
+                other => super::stored_value(other),
             })
             .collect();
         values
@@ -1761,6 +1780,19 @@ pub mod lenient {
             other => other.anchors().iter().all(super::Anchor::is_finite),
         }
     }
+}
+
+fn stored_value(drawing: &Drawing) -> Result<serde_json::Value, serde_json::Error> {
+    let mut value = serde_json::to_value(drawing)?;
+    if stored_format(drawing) > 2
+        && let Some(body) = value
+            .as_object_mut()
+            .and_then(|v| v.values_mut().next())
+            .and_then(serde_json::Value::as_object_mut)
+    {
+        body.insert("since".into(), stored_format(drawing).into());
+    }
+    Ok(value)
 }
 
 #[cfg(test)]

@@ -174,11 +174,15 @@ anchors for a fixed range, or an anchor to the latest bar for an anchored profil
   line style. The point of control has its own stroke and can extend to the right edge of the chart.
 
 On Binance time-based market charts, fixed profiles use finer candles for the selected window
-when the venue can cover it. For both spot and USD-M perpetuals the first finer interval below
-5,000 candles wins, checked in this order: 1, 5, 15, 30, 60, 240 minutes and one day.
+when the venue can cover it. A drawing saves its original candle interval so the end of the last
+selected candle stays fixed when the chart interval changes. The workspace fetches and caches
+that complete window even if the chart has loaded only the recent end. Older drawings recover
+their interval when both anchors are loaded on the chart where the range was drawn.
+For both spot and USD-M perpetuals the source interval is chosen from the saved range, with
+fewer than 5,000 candles. The preferred intervals are 1, 5, 15, 30, 60, 240 minutes and one day.
 Second charts and ranges of at most five minutes try one-second candles. The workspace loads
 through the provider's existing history service and refreshes the forming end of a range on a
-timer. It uses chart bars while loading or when fine data cannot cover the range. Anchored
+timer. The profile uses available chart candles while its own history is loading or unavailable. Anchored
 profiles, other providers, synthetic charts and replay use chart bars.
 
 **What the data can and cannot say.** A bar carries one volume and a range, so any source interval
@@ -186,9 +190,8 @@ still gives an estimate of volume at each price. TradingView's historical candle
 differ.
 Volume is not comparable across sources (CoinGecko,
 Polymarket, Kalshi and CoinMarketCap send none; Binance and Coinbase send base volume, GeckoTerminal quote volume;
-Alpaca's volume is IEX's, a few percent of the market, below 1D and consolidated from 1D), so a profile's absolute volume is not labelled, only its shape. A range that starts before the
-oldest bar the chart has loaded covers the loaded bars only, and says so (`From the loaded bars only`): scrolling
-back pages older bars in and the drawing follows.
+Alpaca's volume is IEX's, a few percent of the market, below 1D and consolidated from 1D), so a profile's absolute volume is not labelled, only its shape. When a profile has only part of its
+range available and uses chart candles, it says `From the loaded bars only`.
 
 Profiles and the VWAP are computed when the shape is built, over the bars in range
 (each bar touches only the rows its range overlaps), so they are cheap enough to rebuild without a background job; the

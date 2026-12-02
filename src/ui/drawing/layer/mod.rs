@@ -84,6 +84,8 @@ pub struct DrawingFrame<'a> {
     pub next_id: u64,
     /// The chart's timeframe: a drawing shows only on the ones it is visible on.
     pub timeframe: Timeframe,
+    /// The candle interval to preserve when placing a fixed range profile on this market.
+    fixed_profile_basis: Option<Timeframe>,
     pub magnet: MagnetMode,
     /// Every drawing is out of sight (and out of reach) while this is on.
     pub hide_all: bool,
@@ -165,6 +167,7 @@ impl<'a> DrawingFrame<'a> {
             selected: selected.into_iter().collect(),
             next_id,
             timeframe: Timeframe::DAY_1,
+            fixed_profile_basis: None,
             magnet: MagnetMode::Off,
             hide_all: false,
             keep_drawing: true,
@@ -202,6 +205,11 @@ impl<'a> DrawingFrame<'a> {
     pub fn with_view(mut self, timeframe: Timeframe, hide_all: bool) -> Self {
         self.timeframe = timeframe;
         self.hide_all = hide_all;
+        self
+    }
+
+    pub(crate) fn with_fixed_profile_basis(mut self, basis: Option<Timeframe>) -> Self {
+        self.fixed_profile_basis = basis;
         self
     }
 
@@ -1366,6 +1374,9 @@ impl DrawingLayer {
         };
         if closed && let Some(Geometry::Polyline { closed, .. }) = drawing.geometry_mut() {
             *closed = true;
+        }
+        if let Some(Geometry::FixedProfile { basis, .. }) = drawing.geometry_mut() {
+            *basis = frame.fixed_profile_basis;
         }
         frame.next_id += 1;
         if tool.caps().has(Caps::TEXT_FIRST) {

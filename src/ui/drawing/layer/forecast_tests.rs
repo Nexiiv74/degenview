@@ -918,29 +918,44 @@ fn all_volume_at_one_price_is_still_visible() {
 }
 
 #[test]
-fn finer_candles_change_price_levels_without_moving_the_drawings_anchors() {
-    use crate::model::forecast::fixed_profile::{History, Window};
+fn saved_profile_levels_survive_a_switch_to_minutes_without_loading_the_left_anchor() {
+    use crate::model::forecast::fixed_profile::{History, Selection};
     use std::sync::Arc;
 
-    let coarse = bars(&[100.0, 107.0]);
-    let mut finer = bars(&[100.0, 107.0]);
+    let four_hours = Timeframe::HOUR_4.nominal_ms();
+    let mut coarse = bars(&[100.0, 107.0]);
+    for (index, bar) in coarse.iter_mut().enumerate() {
+        bar.open_time = index as i64 * four_hours;
+        bar.close_time = bar.open_time + four_hours - 1;
+    }
+    let mut finer = coarse.clone();
     finer[1].volume = 10.0;
     let mut history = History {
         tick: Some(0.01),
         ..History::default()
     };
-    history
-        .bars
-        .insert(Window::from_bars(&coarse[0], &coarse[1]), Arc::new(finer));
+    history.bars.insert(
+        Selection::new(0, four_hours, Timeframe::HOUR_4).unwrap(),
+        Arc::new(finer),
+    );
     let scale = scale(false);
     let mut proj = projection(&coarse, &scale);
-    let drawing = Drawing::build(
+    let mut drawing = Drawing::build(
         Tool::FixedRangeVolumeProfile,
         1,
-        &[at(0, 100.0), at(1, 107.0)],
+        &[
+            at(0, 100.0),
+            Anchor {
+                time_ms: four_hours,
+                price: 107.0,
+            },
+        ],
         profile_style(3),
     )
     .unwrap();
+    if let Some(Geometry::FixedProfile { basis, .. }) = drawing.geometry_mut() {
+        *basis = Some(Timeframe::HOUR_4);
+    }
     let without = shape::build(&drawing, &proj).unwrap();
     let coarse_key = proj.key();
     proj.fixed_profile_history = Some(&history);
@@ -952,6 +967,23 @@ fn finer_candles_change_price_levels_without_moving_the_drawings_anchors() {
             (fine.path[0].x, fine.path[1].x),
             (coarse.path[0].x, coarse.path[1].x)
         );
+    }
+
+    // The 1m chart only holds the most recent bars, with even the right 4h anchor off-screen.
+    let mut minute = bars(&[102.0, 103.0, 104.0]);
+    for bar in &mut minute {
+        bar.open_time += 2 * four_hours - 180_000;
+        bar.close_time += 2 * four_hours - 180_000;
+    }
+    let mut zoomed = projection(&minute, &scale);
+    zoomed.fixed_profile_history = Some(&history);
+    let visible = shape::build(&drawing, &zoomed).unwrap();
+    assert!(visible.labels.is_empty());
+    assert_eq!(visible.styled.len(), 3);
+    for (line, before) in visible.styled.iter().zip(&with.styled) {
+        assert_eq!(line.path[0].y, before.path[0].y);
+        assert_eq!(line.path[1].y, before.path[1].y);
+        assert_eq!(line.path[1].x, 300.0);
     }
 }
 

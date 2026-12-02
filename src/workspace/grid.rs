@@ -310,6 +310,7 @@ impl ChartWorkspace {
         let mut drawing_commands: Vec<(u64, Vec<DrawingCommand>)> = Vec::new();
         let mut drawing_select: Option<(u64, Vec<u64>)> = None;
         let mut drawing_put_down = false;
+        let mut fixed_profile_ranges_saved = false;
         let picture_work = self.content.work_snapshot(self.focused);
         let mut picture_used = false;
         let mut picture_replace: Option<(u64, u64)> = None;
@@ -500,7 +501,7 @@ impl ChartWorkspace {
                                         }
                                         chart.chart.set_series_cutoff(replay_ms);
                                         chart.chart.set_timeframe(timeframe);
-                                        chart.prepare_fixed_profiles(
+                                        fixed_profile_ranges_saved |= chart.prepare_fixed_profiles(
                                             ui.ctx(),
                                             timeframe,
                                             now_ms,
@@ -527,6 +528,11 @@ impl ChartWorkspace {
                                             ui.ctx()
                                                 .request_repaint_after(countdown.next_repaint());
                                         }
+                                        let fixed_profile_basis = if replay_active {
+                                            None
+                                        } else {
+                                            chart.fixed_profile_basis(timeframe)
+                                        };
                                         let candles = displayed_candles(&chart.candles, replay_ms);
                                         if linked {
                                             chart.chart.follow_sync(
@@ -608,6 +614,7 @@ impl ChartWorkspace {
                                             .with_picture_work(place_now, replace_with)
                                             .with_selection(selected)
                                             .with_view(timeframe, hide_all_drawings)
+                                            .with_fixed_profile_basis(fixed_profile_basis)
                                             .with_behavior(magnet, keep_drawing)
                                             .with_style_clipboard(style_clipboard)
                                             .with_keys_blocked(dialog_open)
@@ -912,6 +919,9 @@ impl ChartWorkspace {
             self.replay.start(picked_ms, &symbol, timeline);
         }
 
+        if fixed_profile_ranges_saved {
+            self.layout.drawings_edited();
+        }
         for (chart_id, drawing) in drawing_commands {
             self.apply_drawing_commands(chart_id, drawing);
         }

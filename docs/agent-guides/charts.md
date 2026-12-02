@@ -137,7 +137,8 @@ Read [chart overlays](../chart-overlays.md) first.
   the plot (`ui::drawing::geometry::pattern`). [Chart patterns, Elliott waves and cycles](../pattern-tools.md).
 - Forecast/volume/measure (`forecast_shapes`, `volume_shapes`; maths
   `model::{position, volume_profile, ghost, bars_pattern, measure}`) add `Screen.boxes`, `candles`,
-  `shade_meshes`. Read only the chart's drawn bars; never fetch or reach an order, alert or script.
+  `shade_meshes`. Fixed Binance profiles can also read the saved range's candle history supplied
+  by the workspace. The drawing layer never fetches or reaches an order, alert or script.
   Positions are hypothetical (a test pins that trading and alert engines don't mention drawings).
   `ProjectionKey` includes newest bar's volume.
   [Forecasting, volume and measurement tools](../forecast-tools.md).

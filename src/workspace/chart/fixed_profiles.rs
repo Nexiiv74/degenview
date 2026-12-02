@@ -2,7 +2,7 @@
 
 use super::Chart;
 use crate::model::Geometry;
-use crate::model::forecast::fixed_profile::{History, Window};
+use crate::model::forecast::fixed_profile::{History, Selection, Window};
 use crate::service::notify::Notify;
 use crate::service::work_queue::{self, Pending};
 use degenview_market::error::{ErrorKind, ProviderError};
@@ -18,10 +18,9 @@ const RETRY_AFTER: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 pub(super) struct Profiles {
-    timeframe: Option<Timeframe>,
     history: Arc<History>,
-    windows: HashMap<Window, Refresh>,
-    inbox: Option<(Window, Pending<Answer>)>,
+    windows: HashMap<Selection, Refresh>,
+    inbox: Option<(Selection, Pending<Answer>)>,
     tick_retry: Option<Instant>,
 }
 
@@ -48,40 +47,81 @@ enum Candles {
 }
 
 impl Chart {
+    fn supports_fixed_history(&self) -> bool {
+        self.source == DataSource::Binance
+            && !self.chart.effective_chart_type(self.source).is_synthetic()
+    }
+
+    pub(in crate::workspace) fn fixed_profile_basis(
+        &self,
+        timeframe: Timeframe,
+    ) -> Option<Timeframe> {
+        (self.data_timeframe == Some(timeframe) && self.supports_fixed_history())
+            .then_some(timeframe)
+    }
+
     pub(in crate::workspace) fn prepare_fixed_profiles(
         &mut self,
         ctx: &egui::Context,
         timeframe: Timeframe,
         now_ms: i64,
         hidden: bool,
-    ) {
-        if hidden
-            || self.source != DataSource::Binance
-            || self.data_timeframe != Some(timeframe)
-            || self.chart.effective_chart_type(self.source).is_synthetic()
-        {
+    ) -> bool {
+        if hidden || !self.supports_fixed_history() {
             self.chart.set_fixed_profile_history(None);
-            return;
+            return false;
         }
+        let adopted = self
+            .fixed_profile_basis(timeframe)
+            .is_some_and(|basis| adopt_legacy_profiles(&mut self.drawings, &self.candles, basis));
         let windows = self
             .drawings
             .iter()
             .filter(|drawing| drawing.is_visible(timeframe))
             .filter_map(|drawing| match drawing.geometry()? {
-                Geometry::FixedProfile { a, b } => {
-                    Window::for_anchors(&self.candles, a.time_ms, b.time_ms)
-                }
+                Geometry::FixedProfile {
+                    a,
+                    b,
+                    basis: Some(basis),
+                } => Selection::new(a.time_ms, b.time_ms, *basis),
                 _ => None,
             })
             .collect();
         let history = self
             .fixed_profiles
-            .update(windows, timeframe, &self.symbol, now_ms, ctx);
+            .update(windows, &self.symbol, now_ms, ctx);
         self.chart.set_fixed_profile_history(history);
         if let Some(wait) = self.fixed_profiles.next_refresh() {
             ctx.request_repaint_after(wait);
         }
+        adopted
     }
+}
+
+/// Older drawings saved the two anchor times without their interval. Recover the interval
+/// when the chart holds both anchors and resolves them to exactly the same range.
+fn adopt_legacy_profiles(
+    drawings: &mut [crate::model::Drawing],
+    candles: &[Kline],
+    basis: Timeframe,
+) -> bool {
+    let (Some(first), Some(last)) = (candles.first(), candles.last()) else {
+        return false;
+    };
+    let mut adopted = false;
+    for drawing in drawings {
+        if let Some(Geometry::FixedProfile { a, b, basis: saved }) = drawing.geometry_mut()
+            && saved.is_none()
+            && a.time_ms.min(b.time_ms) >= first.open_time
+            && a.time_ms.max(b.time_ms) <= last.close_time
+            && let Some(selection) = Selection::new(a.time_ms, b.time_ms, basis)
+            && Window::for_anchors(candles, a.time_ms, b.time_ms) == Some(selection.window)
+        {
+            *saved = Some(basis);
+            adopted = true;
+        }
+    }
+    adopted
 }
 
 impl Profiles {
@@ -104,19 +144,11 @@ impl Profiles {
 
     fn update(
         &mut self,
-        wanted: HashSet<Window>,
-        timeframe: Timeframe,
+        wanted: HashSet<Selection>,
         symbol: &str,
         now_ms: i64,
         ctx: &egui::Context,
     ) -> Option<Arc<History>> {
-        if self.timeframe != Some(timeframe) {
-            // Same symbol, so its price increment remains valid.
-            let tick = self.history.tick;
-            self.clear();
-            Arc::make_mut(&mut self.history).tick = tick;
-            self.timeframe = Some(timeframe);
-        }
         self.windows.retain(|window, _| wanted.contains(window));
         if self
             .history
@@ -174,14 +206,14 @@ impl Profiles {
             let range = wanted
                 .iter()
                 .filter_map(|window| {
-                    let finer = window.finer(timeframe)?;
+                    let interval = window.interval()?;
                     match self.windows.get(window) {
-                        None => Some((*window, finer, false)),
-                        Some(Refresh::After(at)) if *at <= now => Some((*window, finer, true)),
+                        None => Some((*window, interval, false)),
+                        Some(Refresh::After(at)) if *at <= now => Some((*window, interval, true)),
                         _ => None,
                     }
                 })
-                .min_by_key(|(window, _, refresh)| (*refresh, window.start));
+                .min_by_key(|(window, _, refresh)| (*refresh, window.window.start));
             let job = match range {
                 Some((window, finer, _)) => Some((window, Some(finer))),
                 None if fetch_tick => wanted.iter().next().map(|window| (*window, None)),
@@ -202,7 +234,7 @@ impl Profiles {
                     let candles = finer.map_or(Candles::NotRequested, |interval| {
                         load(
                             &symbol,
-                            window,
+                            window.window,
                             interval,
                             now_ms,
                             held.as_deref().map(Vec::as_slice),
@@ -212,7 +244,7 @@ impl Profiles {
                     Answer {
                         tick,
                         candles,
-                        closed: now_ms >= window.end,
+                        closed: now_ms >= window.window.end,
                     }
                 });
                 self.inbox = Some((window, job));
@@ -296,6 +328,55 @@ fn load(
 mod tests {
     use super::*;
     use degenview_market::venue::candles::Span;
+
+    #[test]
+    fn a_legacy_drawing_recovers_its_interval_only_from_a_complete_view() {
+        use crate::model::{Anchor, Drawing, Tool};
+        let four_hours = Timeframe::HOUR_4.nominal_ms();
+        let mut bars = [candle(0, 1.0), candle(four_hours, 5.0)];
+        for bar in &mut bars {
+            bar.close_time = bar.open_time + four_hours - 1;
+        }
+        let tool = Tool::FixedRangeVolumeProfile;
+        let mut drawings = [Drawing::build(
+            tool,
+            1,
+            &[
+                Anchor {
+                    time_ms: 0,
+                    price: 100.0,
+                },
+                Anchor {
+                    time_ms: four_hours,
+                    price: 100.0,
+                },
+            ],
+            tool.default_style(),
+        )
+        .unwrap()];
+        assert!(!adopt_legacy_profiles(
+            &mut drawings,
+            &bars[1..],
+            Timeframe::MINUTE_1
+        ));
+        assert!(adopt_legacy_profiles(
+            &mut drawings,
+            &bars,
+            Timeframe::HOUR_4
+        ));
+        assert!(!adopt_legacy_profiles(
+            &mut drawings,
+            &bars,
+            Timeframe::MINUTE_1
+        ));
+        let Some(Geometry::FixedProfile {
+            basis: Some(Timeframe::HOUR_4),
+            ..
+        }) = drawings[0].geometry()
+        else {
+            panic!("retains the recovered 4h interval");
+        };
+    }
 
     fn candle(at: i64, volume: f64) -> Kline {
         Kline {
