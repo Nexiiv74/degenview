@@ -60,9 +60,9 @@ impl Window {
         (self.end - self.start).div_euclid(timeframe.nominal_ms())
     }
 
-    /// Use the first documented interval with fewer than 5,000 candles on spot, and the next
-    /// finer interval on perpetuals. Both must split the range without crossing an anchor.
-    pub fn finer(self, chart: Timeframe, perpetual: bool) -> Option<Timeframe> {
+    /// The finest supported profile interval below 5,000 candles. It must split the range
+    /// without crossing an anchor.
+    pub fn finer(self, chart: Timeframe) -> Option<Timeframe> {
         let chart_ms = chart.nominal_ms();
         let fits = |interval: &Timeframe| {
             let step = interval.nominal_ms();
@@ -73,13 +73,6 @@ impl Window {
         };
         if chart.is_subminute() || self.end - self.start <= 5 * MINUTE {
             return Some(Timeframe::SECOND_1).filter(fits);
-        }
-        if perpetual {
-            return INTERVALS
-                .into_iter()
-                .rev()
-                .find(|tf| tf.nominal_ms() < chart_ms)
-                .filter(fits);
         }
         INTERVALS.into_iter().find(fits)
     }
@@ -129,40 +122,34 @@ mod tests {
             start: 0,
             end: MINUTE * minutes,
         };
-        for (window, chart, futures, expected) in [
-            (
-                span(60),
-                Timeframe::HOUR_1,
-                false,
-                Some(Timeframe::MINUTE_1),
-            ),
-            (
-                span(60 * 83),
-                Timeframe::HOUR_1,
-                false,
-                Some(Timeframe::MINUTE_1),
-            ),
-            (
-                span(60 * 84),
-                Timeframe::HOUR_1,
-                false,
-                Some(Timeframe::MINUTE_5),
-            ),
-            (
-                span(60 * 300),
-                Timeframe::HOUR_1,
-                true,
-                Some(Timeframe::MINUTE_30),
-            ),
-            (
-                span(5),
-                Timeframe::MINUTE_5,
-                false,
-                Some(Timeframe::SECOND_1),
-            ),
-            (span(5), Timeframe::SECOND_1, false, None),
+        for (window, chart, expected) in [
+            (span(60), Timeframe::HOUR_1, Some(Timeframe::MINUTE_1)),
+            (span(60 * 83), Timeframe::HOUR_1, Some(Timeframe::MINUTE_1)),
+            (span(60 * 84), Timeframe::HOUR_1, Some(Timeframe::MINUTE_5)),
+            (span(60 * 300), Timeframe::HOUR_1, Some(Timeframe::MINUTE_5)),
+            (span(5), Timeframe::MINUTE_5, Some(Timeframe::SECOND_1)),
+            (span(5), Timeframe::SECOND_1, None),
         ] {
-            assert_eq!(window.finer(chart, futures), expected);
+            assert_eq!(window.finer(chart), expected);
+        }
+    }
+
+    #[test]
+    fn a_four_hour_crypto_profile_uses_five_minute_bars_until_the_range_needs_fifteen() {
+        // The ETHUSDT perpetual comparison spans 70 four-hour candles.
+        let four_hours = Timeframe::HOUR_4.nominal_ms();
+        let start = 1_795_176_000_000;
+        for (candles, interval, source_count) in [
+            (70, Timeframe::MINUTE_5, 3_360),
+            (104, Timeframe::MINUTE_5, 4_992),
+            (105, Timeframe::MINUTE_15, 1_680),
+        ] {
+            let window = Window {
+                start,
+                end: start + candles * four_hours,
+            };
+            assert_eq!(window.finer(Timeframe::HOUR_4), Some(interval));
+            assert_eq!(window.count(interval), source_count);
         }
     }
 

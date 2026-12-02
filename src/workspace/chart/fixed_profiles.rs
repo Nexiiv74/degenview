@@ -7,8 +7,6 @@ use crate::service::notify::Notify;
 use crate::service::work_queue::{self, Pending};
 use degenview_market::error::{ErrorKind, ProviderError};
 use degenview_market::venue::candles::CandleRequest;
-use degenview_market_core::exchange::Market;
-use degenview_market_core::market::grammar::binance::split_market;
 use degenview_market_core::{DataSource, Kline, Timeframe, VenueSymbol};
 use eframe::egui;
 use std::collections::{HashMap, HashSet};
@@ -171,13 +169,12 @@ impl Profiles {
             }
         }
         if self.inbox.is_none() && !wanted.is_empty() {
-            let perpetual = split_market(symbol).1 == Market::Perpetual;
             let fetch_tick =
                 self.history.tick.is_none() && self.tick_retry.is_none_or(|time| time <= now);
             let range = wanted
                 .iter()
                 .filter_map(|window| {
-                    let finer = window.finer(timeframe, perpetual)?;
+                    let finer = window.finer(timeframe)?;
                     match self.windows.get(window) {
                         None => Some((*window, finer, false)),
                         Some(Refresh::After(at)) if *at <= now => Some((*window, finer, true)),

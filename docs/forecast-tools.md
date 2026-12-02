@@ -174,8 +174,8 @@ anchors for a fixed range, or an anchor to the latest bar for an anchored profil
   line style. The point of control has its own stroke and can extend to the right edge of the chart.
 
 On Binance time-based market charts, fixed profiles use finer candles for the selected window
-when the venue can cover it. Spot walks 1, 5, 15, 30, 60, 240 minutes and one day, using the
-first finer interval below 5,000 candles. Perpetuals use the next step below the chart interval.
+when the venue can cover it. For both spot and USD-M perpetuals the first finer interval below
+5,000 candles wins, checked in this order: 1, 5, 15, 30, 60, 240 minutes and one day.
 Second charts and ranges of at most five minutes try one-second candles. The workspace loads
 through the provider's existing history service and refreshes the forming end of a range on a
 timer. It uses chart bars while loading or when fine data cannot cover the range. Anchored
