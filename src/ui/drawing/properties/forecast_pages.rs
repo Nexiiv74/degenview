@@ -486,7 +486,7 @@ impl DrawingProperties {
                     ui,
                     Icon::Hash,
                     tr!("Row size"),
-                    Some(tr!("How many rows the range is cut into.")),
+                    Some(tr!("Target number of rows.")),
                     "profile-rows",
                     f64::from(options.rows),
                     1.0,
@@ -501,9 +501,7 @@ impl DrawingProperties {
                     ui,
                     Icon::Hash,
                     tr!("Row size"),
-                    Some(tr!(
-                        "Each row's height, in steps of the chart's last printed price place."
-                    )),
+                    Some(tr!("Each row's height in price ticks.")),
                     "profile-ticks",
                     f64::from(options.ticks),
                     1.0,

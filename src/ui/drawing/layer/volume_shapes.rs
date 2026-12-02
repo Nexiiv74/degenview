@@ -14,6 +14,7 @@ use crate::i18n::tr;
 use crate::model::chart::kind::{LineDash, Rgba};
 use crate::model::drawings::style::DrawingStyle;
 use crate::model::forecast;
+use crate::model::forecast::fixed_profile::Window;
 use crate::model::forecast::style::{ProfileOptions, ProfileVolume, RowsLayout};
 use crate::model::forecast::volume_profile::RowSize;
 use crate::model::{Anchor, Geometry};
@@ -198,23 +199,35 @@ fn profile(
         return Some(screen);
     }
     let last = last.min(bars.len() - 1);
+    let history = if matches!(range, Range::Fixed(..)) {
+        proj.fixed_profile_history
+    } else {
+        None
+    };
+    let tick = history.and_then(|history| history.tick);
 
     // The rows: a number of them, or rows of so many of the chart's price steps.
     let size = match options.layout {
         RowsLayout::Rows => RowSize::Count(options.rows),
-        RowsLayout::Ticks => {
-            RowSize::Height(f64::from(options.ticks) * proj.format.tick_size(bars[first].close))
-        }
+        RowsLayout::Ticks => RowSize::Height(
+            f64::from(options.ticks)
+                * tick.unwrap_or_else(|| proj.format.tick_size(bars[first].close)),
+        ),
     };
     let left = proj.x_at_index(first as f64) - proj.slot_width / 2.0;
     let right = proj.x_at_index(last as f64) + proj.slot_width / 2.0;
-    let Some(built) = forecast::volume_profile::profile(
-        bars,
-        first,
-        last,
-        size,
-        f64::from(options.value_area) / 100.0,
-    ) else {
+    let fraction = f64::from(options.value_area) / 100.0;
+    let built = match range {
+        Range::Fixed(..) => {
+            let window = Window::from_bars(&bars[first], &bars[last]);
+            let source = history
+                .and_then(|history| history.bars.get(&window))
+                .map_or(&bars[first..=last], |finer| finer.as_slice());
+            forecast::volume_profile::fixed_profile(source, size, tick, fraction)
+        }
+        Range::Anchored(..) => forecast::volume_profile::profile(bars, first, last, size, fraction),
+    };
+    let Some(built) = built else {
         screen.labels.push(note(
             pos2(left.max(proj.plot.left()), proj.plot.top() + 20.0),
             tr!("No volume data"),

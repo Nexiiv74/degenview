@@ -7,13 +7,22 @@ use crate::error::ProviderError;
 use crate::ports::http::Request;
 use crate::venue::search::{Cut, Found, SearchResult};
 use degenview_market_core::exchange::Market;
-use degenview_market_core::market::grammar::binance::join_market;
+use degenview_market_core::market::grammar::binance::{join_market, split_market};
 use degenview_market_core::market::search_text::normalize;
-use degenview_market_core::{DataSource, InstrumentId, Listing};
+use degenview_market_core::{DataSource, InstrumentId, Listing, VenueSymbol};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 impl Binance {
+    /// The minimum price increment on the symbol's own market.
+    pub fn price_tick(&self, symbol: &VenueSymbol) -> Result<Option<f64>, ProviderError> {
+        let (pair, market) = split_market(symbol.as_str());
+        Ok(self
+            .tick_size(market, pair)?
+            .and_then(|tick| tick.parse::<f64>().ok())
+            .filter(|tick| tick.is_finite() && *tick > 0.0))
+    }
+
     /// The hits of both markets. The spot list is what a pair's name means, so a search without
     /// it has failed whatever the perpetuals' list says; without the perpetuals' list the spot
     /// hits stand. Each market keeps its best `HITS`.

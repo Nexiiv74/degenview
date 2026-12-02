@@ -152,36 +152,45 @@ of drawing a line it made up. A bar that is not a number is skipped.
 
 ## Volume profiles
 
-`model/forecast/volume_profile.rs`, and one engine for both tools: they differ only in which bars they cover (two
-anchors, or an anchor to the latest bar).
+`model/forecast/volume_profile.rs` allocates volume for both tools over the bars they cover (two
+anchors for a fixed range, or an anchor to the latest bar for an anchored profile).
 
-- The rows span the lowest low to the highest high of the bars, as a number of rows (default 24, at
-  most 500) or rows of so many steps of the chart's last printed price place (TradingView's "Ticks Per Row").
+- The rows span the lowest low to the highest high of the bars. For fixed ranges with a venue tick
+  size, the row height is a whole number of ticks. Number of Rows chooses the tick count whose
+  resulting row count is closest to the requested count. Ticks Per Row specifies that height
+  directly. The last row may be shorter, and the engine caps the result at 500 rows.
 - **Each bar's volume is spread evenly over its low to its high**, each row taking the share its prices
   overlap; a bar with no range puts all of it in one row. A bar is **up volume when it closed above its open**
   and down volume otherwise (**doc**: "the close > open condition is used"). Volume mode is Total, Up/Down
   or Delta (up less down, in the colour of the side with more).
-- The **point of control** is the row of most volume; two equal rows are told apart by nearness to the middle
-  of the range, then the lower (**inferred**). The **value area** starts at the point of control and grows by the heavier
-  pair of rows beside it (two above against two below; one if only one is left; a tie grows upward) until it
-  holds the value area percentage (70 by default, **doc**) of the volume. This is the classical market-profile
-  method: TradingView does not document its own (**inferred**), and the area is not simply the middle 70 % of the price range.
+- The **point of control** is the row of most volume. Equal rows favor the one nearer the middle of
+  the range, then the lower one (inferred). For fixed ranges the **value area** starts there,
+  adds the heavier adjacent row, and stops before exceeding the target (70% by default).
+  Ties favor the nearer row, then the higher one. Anchored profiles use the two-row expansion.
 - The histogram grows from the range's left edge (or its right edge, leftwards) and uses up to 70 %
   of the range width by default. Rows are separated by a small gap when the zoom allows it.
 - The Style tab has separate up/down colors for volume inside and outside the value area. The outside
   colors default to two shades of gray. The value area's high and low share a color, thickness and
   line style. The point of control has its own stroke and can extend to the right edge of the chart.
 
-**What the data can and cannot say.** A bar carries one volume and a range, not the trades inside it. TradingView
-refines a profile with lower-timeframe bars (down to one second, stepping through 1, 5, 15, 30, 60, 240 minutes and a day until
-the range holds fewer than 5,000 bars). DegenView profiles use the chart's own bars.
+On Binance time-based market charts, fixed profiles use finer candles for the selected window
+when the venue can cover it. Spot walks 1, 5, 15, 30, 60, 240 minutes and one day, using the
+first finer interval below 5,000 candles. Perpetuals use the next step below the chart interval.
+Second charts and ranges of at most five minutes try one-second candles. The workspace loads
+through the provider's existing history service and refreshes the forming end of a range on a
+timer. It uses chart bars while loading or when fine data cannot cover the range. Anchored
+profiles, other providers, synthetic charts and replay use chart bars.
+
+**What the data can and cannot say.** A bar carries one volume and a range, so any source interval
+still gives an estimate of volume at each price. TradingView's historical candle coverage can
+differ.
 Volume is not comparable across sources (CoinGecko,
 Polymarket, Kalshi and CoinMarketCap send none; Binance and Coinbase send base volume, GeckoTerminal quote volume;
 Alpaca's volume is IEX's, a few percent of the market, below 1D and consolidated from 1D), so a profile's absolute volume is not labelled, only its shape. A range that starts before the
 oldest bar the chart has loaded covers the loaded bars only, and says so (`From the loaded bars only`): scrolling
 back pages older bars in and the drawing follows.
 
-Profiles and the VWAP are computed when the shape is built, from the bars the chart draws, over the bars in range
+Profiles and the VWAP are computed when the shape is built, over the bars in range
 (each bar touches only the rows its range overlaps), so they are cheap enough to rebuild without a background job; the
 shape is cached and rebuilt when the bars change. The cache key reads the newest bar's **volume** too: a live bar whose
 volume alone changes used to leave a cached shape stale.
@@ -217,7 +226,7 @@ move a position's stop and draw another ghost run (each uploads one record), and
   the Position forecast's success rule; how a new position is sized; a double-hit bar counting as the stop; the value area
   and point of control methods; the profile's width, placement and colours; the VWAP not resetting and its default bands;
   ticks as the chart's last printed place.
-- **Volume is an approximation of the chart's own bars** (above), with no lower-timeframe data; a profile or a VWAP of a market
+- **Volume at each price is an approximation from candles** (above). A profile or a VWAP of a market
   with no volume says so.
 - **No account integration**: the account size is typed, never the paper account's; no "trade this" action, since
   no order-from-drawing flow exists to reuse (the only drawing-to-action path is an alert at a horizontal line's price, which

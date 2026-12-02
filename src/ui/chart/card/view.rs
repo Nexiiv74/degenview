@@ -184,6 +184,7 @@ impl View {
             start: self.start,
             slot_width: self.slot_width,
             lead: self.lead,
+            fixed_profile_history: None,
         }
     }
 }

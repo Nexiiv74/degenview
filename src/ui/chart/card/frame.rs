@@ -606,7 +606,10 @@ impl ChartCard {
 
         let format = self.appearance.price_format();
         let calendar = self.bar_calendar(data.chart_type, data.source);
-        let projection = view.projection(plot, bars, format, calendar, painter.ctx());
+        let mut projection = view.projection(plot, bars, format, calendar, painter.ctx());
+        if !decor.replay_active && !data.chart_type.is_synthetic() {
+            projection.fixed_profile_history = self.fixed_profile_history.as_deref();
+        }
         // A plot with no room can be inside out, which the drawings' geometry is not made for.
         let event_markers = if main_visible {
             layer.paint(&clipped, &projection, drawing);

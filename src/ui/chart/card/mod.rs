@@ -296,6 +296,7 @@ impl SeriesLine {
 
 pub struct ChartCard {
     appearance: ChartAppearance,
+    fixed_profile_history: Option<Arc<crate::model::forecast::fixed_profile::History>>,
     /// Where the plot area was drawn at the last frame, in window points: what a snapshot is the
     /// size of, and what Select portion maps a selection from.
     body_rect: Rect,
@@ -472,6 +473,7 @@ impl Default for ChartCard {
     fn default() -> Self {
         Self {
             appearance: ChartAppearance::default(),
+            fixed_profile_history: None,
             body_rect: Rect::ZERO,
             axis_width: 0.0,
             top_inset: 0.0,
@@ -552,6 +554,13 @@ impl Default for ChartCard {
 impl ChartCard {
     pub fn appearance(&self) -> ChartAppearance {
         self.appearance
+    }
+
+    pub(crate) fn set_fixed_profile_history(
+        &mut self,
+        history: Option<Arc<crate::model::forecast::fixed_profile::History>>,
+    ) {
+        self.fixed_profile_history = history;
     }
 
     pub fn appearance_mut(&mut self) -> &mut ChartAppearance {

@@ -303,6 +303,7 @@ pub(in crate::ui) struct Projection<'a> {
     pub start: usize,
     pub slot_width: f32,
     pub lead: f32,
+    pub fixed_profile_history: Option<&'a crate::model::forecast::fixed_profile::History>,
     /// Sizes text with the painting context, for the shapes sized to their text.
     pub measure: TextMeasure,
 }
@@ -313,6 +314,7 @@ pub(in crate::ui) struct Projection<'a> {
 struct ProjectionKey {
     plot: Rect,
     pixels_per_point: f32,
+    fixed_profile_revision: Option<u64>,
     slot_width: f32,
     start: usize,
     lead: f32,
@@ -380,6 +382,7 @@ impl Projection<'_> {
         ProjectionKey {
             plot: self.plot,
             pixels_per_point: self.pixels_per_point,
+            fixed_profile_revision: self.fixed_profile_history.map(|history| history.revision),
             slot_width: self.slot_width,
             start: self.start,
             lead: self.lead,

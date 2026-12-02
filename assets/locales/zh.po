@@ -5195,8 +5195,8 @@ msgid "Each position is closed at market."
 msgstr "每个仓位都按市价平仓。"
 
 #: src/ui/drawing/properties/forecast_pages.rs
-msgid "Each row's height, in steps of the chart's last printed price place."
-msgstr "每行的高度，以图表最新显示价格的最小小数位为步长。"
+msgid "Each row's height in price ticks."
+msgstr "每行的高度，以最小价格变动单位计。"
 
 #: src/pine_studio/profiler/marks.rs
 msgid "Each run is shorter than the clock can tell apart ({resolution}), so its share is an estimate."
@@ -6957,8 +6957,8 @@ msgid "How many previous lines a close has to break to turn the trend."
 msgstr "收盘价需突破多少条前面的线才算趋势反转。"
 
 #: src/ui/drawing/properties/forecast_pages.rs
-msgid "How many rows the range is cut into."
-msgstr "区间划分的行数。"
+msgid "Target number of rows."
+msgstr "目标行数。"
 
 #: src/ui/snapshot_studio/window/footer.rs
 msgid "How much of the price axis the image shows. Drag the ruler left to zoom in, right to zoom out; double-click to reset."

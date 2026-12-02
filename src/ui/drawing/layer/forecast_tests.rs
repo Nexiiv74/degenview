@@ -823,14 +823,14 @@ fn the_point_of_control_and_the_value_area_are_drawn_across_the_range() {
     assert_eq!(poc.color, options.poc_color);
     assert_eq!((poc.width, poc.dash), (1.0, LineDash::Dotted));
     assert!(near(poc.path[0], pos2(0.0, 197.5)) && near(poc.path[1], pos2(300.0, 197.5)));
-    // The value area (70 % of 3 = 2.1: the lowest row has 2, so it grows by the pair above it,
-    // which holds the top row's 1) spans every row: its edges are 109 and 99.
+    // The lowest row has 2 out of the 2.1 target. The two empty rows fit, but the
+    // top row's 1 would exceed the target. The edges are 106.5 and 99.
     assert_eq!(screen.styled.len(), 3);
     let edges: Vec<f32> = screen.styled[1..]
         .iter()
         .map(|line| line.path[0].y)
         .collect();
-    assert!(near(pos2(0.0, edges[0]), pos2(0.0, 110.0)));
+    assert!(near(pos2(0.0, edges[0]), pos2(0.0, 135.0)));
     assert!(near(pos2(0.0, edges[1]), pos2(0.0, 210.0)));
     assert!(
         screen.styled[1..]
@@ -915,6 +915,44 @@ fn all_volume_at_one_price_is_still_visible() {
     assert_eq!(screen.boxes.len(), 1);
     let row = screen.boxes[0].rect;
     assert_eq!((row.center().y, row.height()), (200.0, 0.5));
+}
+
+#[test]
+fn finer_candles_change_price_levels_without_moving_the_drawings_anchors() {
+    use crate::model::forecast::fixed_profile::{History, Window};
+    use std::sync::Arc;
+
+    let coarse = bars(&[100.0, 107.0]);
+    let mut finer = bars(&[100.0, 107.0]);
+    finer[1].volume = 10.0;
+    let mut history = History {
+        tick: Some(0.01),
+        ..History::default()
+    };
+    history
+        .bars
+        .insert(Window::from_bars(&coarse[0], &coarse[1]), Arc::new(finer));
+    let scale = scale(false);
+    let mut proj = projection(&coarse, &scale);
+    let drawing = Drawing::build(
+        Tool::FixedRangeVolumeProfile,
+        1,
+        &[at(0, 100.0), at(1, 107.0)],
+        profile_style(3),
+    )
+    .unwrap();
+    let without = shape::build(&drawing, &proj).unwrap();
+    let coarse_key = proj.key();
+    proj.fixed_profile_history = Some(&history);
+    let with = shape::build(&drawing, &proj).unwrap();
+    assert!(coarse_key != proj.key());
+    assert!(with.styled[0].path[0].y < without.styled[0].path[0].y);
+    for (fine, coarse) in with.styled.iter().zip(without.styled) {
+        assert_eq!(
+            (fine.path[0].x, fine.path[1].x),
+            (coarse.path[0].x, coarse.path[1].x)
+        );
+    }
 }
 
 #[test]

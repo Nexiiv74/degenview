@@ -251,18 +251,17 @@ impl ChartCard {
             if replay.selecting || held || picking || moving {
                 self.layer.clear_hover();
             } else {
-                self.layer.update(
-                    ui,
-                    response,
-                    &view.projection(
-                        plot,
-                        bars,
-                        self.appearance.price_format(),
-                        self.bar_calendar(data.chart_type, data.source),
-                        ui.ctx(),
-                    ),
-                    drawing,
+                let mut projection = view.projection(
+                    plot,
+                    bars,
+                    self.appearance.price_format(),
+                    self.bar_calendar(data.chart_type, data.source),
+                    ui.ctx(),
                 );
+                if !replay.active && !data.chart_type.is_synthetic() {
+                    projection.fixed_profile_history = self.fixed_profile_history.as_deref();
+                }
+                self.layer.update(ui, response, &projection, drawing);
             }
         }
         drawing.escape_consumed |=
@@ -602,7 +601,13 @@ impl ChartCard {
         }
         let format = self.appearance.price_format();
         let calendar = self.bar_calendar(chart_type, source);
-        let projection = view.projection(plot, bars, format, calendar, ui.ctx());
+        let mut projection = view.projection(plot, bars, format, calendar, ui.ctx());
+        let history = if replay.active || chart_type.is_synthetic() {
+            None
+        } else {
+            self.fixed_profile_history.clone()
+        };
+        projection.fixed_profile_history = history.as_deref();
         pointer.context = self.context_request(
             &response,
             &regions,

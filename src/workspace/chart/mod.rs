@@ -4,6 +4,7 @@ pub(in crate::workspace) mod collection;
 pub(in crate::workspace) mod context;
 mod drawing_sets;
 pub(in crate::workspace) mod extended;
+mod fixed_profiles;
 pub(in crate::workspace) mod live;
 pub(in crate::workspace) mod settings;
 pub(in crate::workspace) mod snapshot;
@@ -57,6 +58,7 @@ pub(super) struct Chart {
     pub(super) older_inbox: Option<OlderRequest>,
     pub(super) fetch_generation: Arc<AtomicU64>,
     pub(super) chart: ChartCard,
+    fixed_profiles: fixed_profiles::Profiles,
     pub(super) scale_mode: PriceScaleMode,
     pub(super) indicators: IndicatorConfig,
     /// The drawings of the market the chart shows ([`drawing_sets`]).
@@ -158,6 +160,7 @@ impl Chart {
             older_inbox: None,
             fetch_generation: Arc::new(AtomicU64::new(0)),
             chart: ChartCard::default(),
+            fixed_profiles: fixed_profiles::Profiles::default(),
             scale_mode: PriceScaleMode::default(),
             indicators: IndicatorConfig::default(),
             drawings: Vec::new(),
@@ -289,6 +292,8 @@ impl Chart {
     }
 
     fn clear_market_data(&mut self) {
+        self.fixed_profiles.clear();
+        self.chart.set_fixed_profile_history(None);
         self.chart.set_series(Vec::new());
         self.pm_series.clear();
         self.last_paper_quote = None;

@@ -5228,8 +5228,8 @@ msgid "Each position is closed at market."
 msgstr "Jede Position wird zum Marktpreis geschlossen."
 
 #: src/ui/drawing/properties/forecast_pages.rs
-msgid "Each row's height, in steps of the chart's last printed price place."
-msgstr "Höhe jeder Zeile in Schritten der letzten angezeigten Preisstelle des Charts."
+msgid "Each row's height in price ticks."
+msgstr "Höhe jeder Zeile in Preis-Ticks."
 
 #: src/pine_studio/profiler/marks.rs
 msgid "Each run is shorter than the clock can tell apart ({resolution}), so its share is an estimate."
@@ -6991,8 +6991,8 @@ msgid "How many previous lines a close has to break to turn the trend."
 msgstr "Wie viele vorherige Linien ein Schluss durchbrechen muss, damit der Trend dreht."
 
 #: src/ui/drawing/properties/forecast_pages.rs
-msgid "How many rows the range is cut into."
-msgstr "In wie viele Zeilen die Spanne geteilt wird."
+msgid "Target number of rows."
+msgstr "Angestrebte Zeilenanzahl."
 
 #: src/ui/snapshot_studio/window/footer.rs
 msgid "How much of the price axis the image shows. Drag the ruler left to zoom in, right to zoom out; double-click to reset."

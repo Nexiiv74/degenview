@@ -43,6 +43,10 @@ pub fn for_source(source: DataSource) -> &'static dyn Venue {
     wiring::venues().venue(source)
 }
 
+pub(crate) fn binance_price_tick(symbol: &VenueSymbol) -> Result<Option<f64>, ProviderError> {
+    wiring::venues().binance.price_tick(symbol)
+}
+
 /// The venue of `exchange`, with its order book, liquidations and trades.
 pub fn for_exchange(exchange: Exchange) -> &'static dyn ExchangeVenue {
     wiring::venues().exchange(exchange)

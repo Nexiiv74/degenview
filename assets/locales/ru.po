@@ -5637,8 +5637,8 @@ msgid "Each position is closed at market."
 msgstr "Каждая позиция закрывается по рынку."
 
 #: src/ui/drawing/properties/forecast_pages.rs
-msgid "Each row's height, in steps of the chart's last printed price place."
-msgstr ""
+msgid "Each row's height in price ticks."
+msgstr "Высота каждой строки в ценовых тиках."
 "Высота каждой строки в шагах последнего отображаемого знака цены на графике."
 
 #: src/pine_studio/profiler/marks.rs
@@ -7504,8 +7504,8 @@ msgstr ""
 "Сколько предыдущих линий должна пробить цена закрытия для разворота тренда."
 
 #: src/ui/drawing/properties/forecast_pages.rs
-msgid "How many rows the range is cut into."
-msgstr "На сколько строк разбит диапазон."
+msgid "Target number of rows."
+msgstr "Желаемое число строк."
 
 #: src/ui/snapshot_studio/window/footer.rs
 msgid ""

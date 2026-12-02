@@ -500,6 +500,12 @@ impl ChartWorkspace {
                                         }
                                         chart.chart.set_series_cutoff(replay_ms);
                                         chart.chart.set_timeframe(timeframe);
+                                        chart.prepare_fixed_profiles(
+                                            ui.ctx(),
+                                            timeframe,
+                                            now_ms,
+                                            hide_all_drawings || replay_active,
+                                        );
                                         let loading_history = chart.loading_initial_history();
                                         let mut setup = self.script_setups.view(chart_id);
                                         setup.press_spent = self.over_charts.press_spent;
