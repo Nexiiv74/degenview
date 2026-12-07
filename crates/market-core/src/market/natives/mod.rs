@@ -8,7 +8,9 @@
 use super::bucket::{FoldPlan, Grid};
 use super::samples;
 use super::source::DataSource;
+use crate::market::index::IndexHours;
 use crate::{TimeUnit, Timeframe};
+use std::time::Duration;
 
 const fn seconds(count: u16) -> Timeframe {
     native(count, TimeUnit::Second)
@@ -20,6 +22,10 @@ const fn minutes(count: u16) -> Timeframe {
 
 const fn hours(count: u16) -> Timeframe {
     native(count, TimeUnit::Hour)
+}
+
+const fn days(count: u16) -> Timeframe {
+    native(count, TimeUnit::Day)
 }
 
 /// A native length, checked when the list is built.
@@ -119,6 +125,23 @@ const MEXC: [Timeframe; 10] = [
     Timeframe::MONTH_1,
 ];
 
+/// Bitget's candle lengths: `1min` to `30min`, `1h`, `4h`, and from six hours up the `utc` bars.
+/// Spot has no two-hour candle, so that folds from hours on both markets.
+const BITGET: [Timeframe; 12] = [
+    minutes(1),
+    minutes(3),
+    minutes(5),
+    minutes(15),
+    minutes(30),
+    hours(1),
+    hours(4),
+    hours(6),
+    hours(12),
+    Timeframe::DAY_1,
+    Timeframe::WEEK_1,
+    Timeframe::MONTH_1,
+];
+
 /// Bybit's kline intervals: 1, 3, 5, 15, 30, 60, 120, 240, 360 and 720 minutes, `D`, `W` and `M`.
 /// All of them are cut where this app cuts: days at UTC midnight, weeks on Monday and months on
 /// the calendar, so the quarter and the year fold from months.
@@ -154,6 +177,26 @@ const BITVAVO: [Timeframe; 13] = [
     Timeframe::DAY_1,
     Timeframe::WEEK_1,
     Timeframe::MONTH_1,
+];
+
+/// Hyperliquid's candle intervals: 1, 3, 5, 15 and 30 minutes, 1, 2, 4, 8 and 12 hours, `1d` and
+/// `3d`. All are cut where this app cuts, checked against the API: minutes and hours from UTC
+/// midnight, days at midnight and a `3d` on a multiple of three days since 1970-01-01. Left out:
+/// its `1w` opens on a Thursday (weeks counted from 1970-01-01) and its `1M` is thirty days counted
+/// from 1970-01-01, not the calendar month, so weeks, months and years fold from days.
+const HYPERLIQUID: [Timeframe; 12] = [
+    minutes(1),
+    minutes(3),
+    minutes(5),
+    minutes(15),
+    minutes(30),
+    hours(1),
+    hours(2),
+    hours(4),
+    hours(8),
+    hours(12),
+    Timeframe::DAY_1,
+    days(3),
 ];
 
 /// Kraken's OHLC intervals in minutes: 1, 5, 15, 30, 60, 240 and 1440. Left out: its week
@@ -199,6 +242,19 @@ const ALPACA: [Timeframe; 8] = [
     Timeframe::MONTH_1,
 ];
 
+/// Yahoo Finance's chart API (`interval=`) also serves 2m, 90m, 1h, 5d, 1wk, 1mo and 3mo. Only the
+/// lengths that nest in a stock's session are native here, and the rest fold: its hours and
+/// multi-minute bars fold from the 30 minute ones (so their cut is this app's, not Yahoo's), and
+/// weeks, months, quarters and years from days, whose stamps (09:30 New York) are put on the trading
+/// day's UTC midnight when read. The 1m bars reach back 30 days, 5m to 30m 60 days.
+const YAHOO: [Timeframe; 5] = [
+    minutes(1),
+    minutes(5),
+    minutes(15),
+    minutes(30),
+    Timeframe::DAY_1,
+];
+
 /// Oanda's granularities: S5, S10, S15, S30, M1, M2, M4, M5, M10, M15, M30, H1, H2, H4, H6, H8,
 /// H12, D and W. Every request asks Oanda for UTC alignment (`alignmentTimezone=UTC`,
 /// `dailyAlignment=0`, `weeklyAlignment=Monday`), so these bars open on the UTC grid like every
@@ -225,6 +281,12 @@ const OANDA: [Timeframe; 19] = [
     Timeframe::DAY_1,
     Timeframe::WEEK_1,
 ];
+
+/// Tiingo's forex bars are kept on disk as half hours, the one length every chart of a currency
+/// pair folds from: Tiingo cuts its own hours, days and weeks on the UTC clock, and a pair's 4h,
+/// days, weeks and months are cut on the forex trading day (`Grid::Forex`), which rolls over at
+/// 17:00 New York.
+const TIINGO: [Timeframe; 1] = [minutes(30)];
 
 /// GeckoTerminal's OHLCV aggregates (it indexes DEXScreener's pools): minute 1, 5 and 15, hour 1,
 /// 4 and 12, and the day.
@@ -253,35 +315,98 @@ impl DataSource {
             Self::Okx => &OKX,
             Self::Kraken => &KRAKEN,
             Self::Bybit => &BYBIT,
+            Self::Bitget => &BITGET,
             Self::Gate => &GATE,
             Self::Mexc => &MEXC,
             Self::Bitvavo => &BITVAVO,
+            Self::Hyperliquid => &HYPERLIQUID,
             Self::Alpaca => &ALPACA,
+            Self::Yahoo => &YAHOO,
             Self::Oanda => &OANDA,
+            Self::Tiingo => &TIINGO,
             Self::DexScreener => &GECKOTERMINAL,
             Self::CoinGecko | Self::Polymarket | Self::Kalshi | Self::CoinMarketCap => &[],
         }
     }
 
-    /// Where the source's markets cut their buckets: a stock's intraday candles follow the US
-    /// session, everything else the UTC day.
-    pub fn grid(self) -> Grid {
+    /// Where the market `symbol` names cuts its buckets. Hours belong to a market, not to its
+    /// provider, so this is what everything outside this crate asks. Only `^VIX` has hours other
+    /// than its source's.
+    pub fn market_grid(self, symbol: &str) -> Grid {
+        match self.index(symbol).map(|index| index.hours) {
+            Some(IndexHours::CboeFull) => Grid::CboeFull,
+            Some(IndexHours::Stocks) | None => self.grid(),
+        }
+    }
+
+    /// How late the prices of `symbol` are published; `None` where they are current. A provider
+    /// has a default and a market may say otherwise (a listed index's entry is authoritative, as
+    /// for its hours). Not what [`Self::bars_are_real_time`] answers: that is whether a chart's
+    /// last close can price an order, which Alpaca's daily bars cannot on a free plan. The app
+    /// marks no delay for those, not knowing the plan.
+    pub fn data_delay(self, symbol: &str) -> Option<Duration> {
+        match self.index(symbol) {
+            Some(index) => index.delay,
+            None => self.default_delay(),
+        }
+    }
+
+    /// The market time the data of `symbol` arriving at `now_ms` has reached: what "has this bar
+    /// closed?" is asked of, since the last bar of a late market is still filling after the clock
+    /// passes its close.
+    pub fn market_time_ms(self, symbol: &str, now_ms: i64) -> i64 {
+        self.data_delay(symbol)
+            .map_or(now_ms, |delay| now_ms - delay.as_millis() as i64)
+    }
+
+    /// The delay of a provider's markets unless one has its own. Every provider has to say, so a
+    /// new one decides.
+    const fn default_delay(self) -> Option<Duration> {
         match self {
-            Self::Alpaca => Grid::UsEquities,
+            Self::Binance
+            | Self::Coinbase
+            | Self::Okx
+            | Self::Kraken
+            | Self::Bybit
+            | Self::Bitget
+            | Self::Gate
+            | Self::Mexc
+            | Self::Bitvavo
+            | Self::Hyperliquid
+            | Self::CoinGecko
+            | Self::DexScreener
+            | Self::Alpaca
+            | Self::Yahoo
+            | Self::Oanda
+            | Self::Tiingo
+            | Self::Polymarket
+            | Self::Kalshi
+            | Self::CoinMarketCap => None,
+        }
+    }
+
+    /// Where the source's markets cut their buckets unless one has hours of its own: a stock's
+    /// intraday candles follow the US session, a currency pair's the forex trading day,
+    /// everything else the UTC day.
+    pub(crate) const fn grid(self) -> Grid {
+        match self {
+            Self::Alpaca | Self::Yahoo => Grid::UsEquities,
+            Self::Tiingo => Grid::Forex,
             _ => Grid::Utc,
         }
     }
 
-    /// Whether the source's markets have a pre and post market beside their regular session.
-    pub fn has_extended_hours(self) -> bool {
-        self.grid() == Grid::UsEquities
+    /// Whether `symbol` has a pre and post market beside its regular session. An index is only
+    /// calculated in the session.
+    pub fn has_extended_hours(self, symbol: &str) -> bool {
+        self.market_grid(symbol) == Grid::UsEquities && self.index(symbol).is_none()
     }
 
-    /// The grid the opening times of a source's bars can be counted on past the data held. None
-    /// where they follow no clock known here: a line's points are as far apart as the provider
-    /// spaces them, and a currency market shuts at weekends, which no grid says.
-    pub fn bar_clock(self) -> Option<Grid> {
-        (!self.is_line_chart() && self != Self::Oanda).then(|| self.grid())
+    /// The grid the opening times of the bars of `symbol` can be counted on past the data held.
+    /// None where they follow no clock known here: a line's points are as far apart as the
+    /// provider spaces them, and a currency market shuts at weekends, which no grid says.
+    pub fn bar_clock(self, symbol: &str) -> Option<Grid> {
+        (!self.is_line_chart() && self != Self::Oanda).then(|| self.market_grid(symbol))
     }
 
     /// Whether the source's bars close on the UTC clock, which a countdown to a bar's close needs.
@@ -307,11 +432,15 @@ impl DataSource {
             | Self::Okx
             | Self::Kraken
             | Self::Bybit
+            | Self::Bitget
             | Self::Gate
             | Self::Mexc
             | Self::Bitvavo
+            | Self::Hyperliquid
             | Self::Alpaca
+            | Self::Yahoo
             | Self::Oanda
+            | Self::Tiingo
             | Self::DexScreener => self.plan(timeframe).is_some(),
             Self::CoinGecko => samples::chart_days(timeframe, 1).is_some(),
             // Their lines are drawn from points a minute or more apart.

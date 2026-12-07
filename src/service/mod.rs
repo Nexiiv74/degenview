@@ -1,5 +1,6 @@
 pub mod alert;
 pub mod annotation;
+pub mod archive;
 pub mod cache;
 pub mod depth;
 pub mod discovery;
@@ -32,7 +33,7 @@ use degenview_market::error::ProviderError;
 use degenview_market::venue::Venue;
 use degenview_market::venue::candles::{CandleRequest, Span};
 use degenview_market::venue::exchange::ExchangeVenue;
-use degenview_market::venue::search::SearchResult;
+use degenview_market::venue::search::{SearchResult, StockListing};
 use degenview_market_core::exchange::Exchange;
 use degenview_market_core::market::cmc::LatestReading;
 use degenview_market_core::market::oanda::OandaCredentials;
@@ -45,6 +46,17 @@ pub fn for_source(source: DataSource) -> &'static dyn Venue {
 
 pub(crate) fn binance_price_tick(symbol: &VenueSymbol) -> Result<Option<f64>, ProviderError> {
     wiring::venues().binance.price_tick(symbol)
+}
+
+/// [`CandleSource::request_reach`] of `source`; None too for a venue that serves the newest
+/// candles only.
+///
+/// [`CandleSource::request_reach`]: degenview_market::venue::candles::CandleSource::request_reach
+pub fn request_reach(source: DataSource) -> Option<usize> {
+    match for_source(source).candles() {
+        degenview_market::venue::candles::Candles::Ranged(candles) => candles.request_reach(),
+        degenview_market::venue::candles::Candles::Newest(_) => None,
+    }
 }
 
 /// The venue of `exchange`, with its order book, liquidations and trades.
@@ -82,7 +94,10 @@ pub fn streams_candles(listing: Listing) -> bool {
 /// Whether the host of `source`'s provider keeps a schedule of its own for requests (one every few
 /// seconds), so its charts are asked for less often.
 pub fn is_paced(source: DataSource) -> bool {
-    for_source(source).info().pace.is_some()
+    for_source(source)
+        .info()
+        .pace
+        .is_some_and(degenview_market::ports::http::Pace::spaces_requests)
 }
 
 /// Settings ▸ Alpaca ▸ Test Connection, with the keys typed on the page.
@@ -98,6 +113,16 @@ pub fn oanda_test_connection(login: &OandaCredentials) -> Result<(), ProviderErr
 /// Settings ▸ CoinMarketCap ▸ Test Connection, with the key saved (or in the environment).
 pub fn cmc_test_connection() -> Result<(), ProviderError> {
     wiring::venues().cmc.test_connection()
+}
+
+/// Settings ▸ Tiingo ▸ Test Connection, with the saved token.
+pub fn tiingo_test_connection() -> Result<(), ProviderError> {
+    wiring::venues().tiingo.test_connection()
+}
+
+/// Where the candles kept for good are stored: `candle-archive.sqlite` in the data directory.
+pub fn candle_archive_path() -> Option<std::path::PathBuf> {
+    Some(crate::paths::data_dir()?.join(wiring::archive::FILE_NAME))
 }
 
 /// The last reading fetched for a CoinMarketCap "Latest" chart, if any. Cheap enough to ask at
@@ -121,7 +146,7 @@ pub fn listed_asset_names() -> std::sync::Arc<discovery::names::Listed> {
 pub fn month_trends() -> &'static discovery::trend::TrendLoader {
     static MONTH: std::sync::LazyLock<discovery::trend::TrendLoader> =
         std::sync::LazyLock::new(|| {
-            discovery::trend::TrendLoader::new(discovery::trend::MONTH_DAYS, fetch_klines)
+            discovery::trend::TrendLoader::new(discovery::trend::MONTH_DAYS, glance_klines)
         });
     &MONTH
 }
@@ -166,6 +191,27 @@ pub fn fetch_klines(
         timeframe,
         limit as usize,
     ))
+}
+
+/// The newest candles of a market for a glance (a watchlist row's sparkline, the symbol picker's
+/// preview, the new tab's trends): what a venue that keeps its downloads has kept, without asking
+/// it, so resting on a market never spends a rationed plan (Tiingo's); any other venue's as
+/// [`fetch_klines`] answers.
+pub fn glance_klines(
+    source: DataSource,
+    symbol: &str,
+    timeframe: Timeframe,
+    limit: u32,
+) -> Result<Vec<Kline>, ProviderError> {
+    let Some(kept) = for_source(source).kept() else {
+        return fetch_klines(source, symbol, timeframe, limit);
+    };
+    kept.kept_candles(&CandleRequest::latest(
+        &VenueSymbol::new(source, symbol),
+        timeframe,
+        limit as usize,
+    ))
+    .map(normalize)
 }
 
 /// A chart's candles and, for a streamed source that folds its candles, the base candles the
@@ -216,7 +262,6 @@ pub fn fetch_klines_live(
     }
     let candles = fetch_candles(&CandleRequest::latest(&symbol, timeframe, limit as usize))?;
     let bars = symbol
-        .listing()
         .plan(timeframe)
         .filter(|plan| !plan.is_native() && streams_candles(symbol.listing()))
         .and_then(|plan| {
@@ -265,9 +310,28 @@ pub fn fetch_choices(
 /// Search one provider: its hits best first, as many as it keeps. The venue lists its markets and
 /// says what it looked for; which comes first is the app's to say (`discovery::rank`).
 pub fn search(source: DataSource, query: &str) -> Result<Vec<SearchResult>, ProviderError> {
-    Ok(discovery::rank::settle(
-        for_source(source).search().search_tickers(query)?,
-    ))
+    let hits = discovery::rank::settle(for_source(source).search().search_tickers(query)?);
+    discovery::names::remember_stock_companies(&hits);
+    Ok(hits)
+}
+
+/// The markets `source` knows to match `query` without asking it, best first: what to list beside
+/// the failure of a [`search`].
+pub fn known_matches(source: DataSource, query: &str) -> Vec<SearchResult> {
+    discovery::rank::settle(for_source(source).search().known_tickers(query))
+}
+
+/// What a stock source lists a US stock as, company and exchange, for a chart's header. Alpaca's
+/// reads the asset list searches use, so it may download it; Yahoo's is a search. Never from a
+/// frame.
+pub fn stock_listing(
+    source: DataSource,
+    ticker: &str,
+) -> Result<Option<StockListing>, ProviderError> {
+    match source {
+        DataSource::Yahoo => wiring::venues().yahoo.stock_listing(ticker),
+        _ => wiring::venues().alpaca.stock_listing(ticker),
+    }
 }
 
 /// Whether a provider can say which markets are busiest right now (Kalshi cannot).

@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, atomic::AtomicBool};
 use std::time::{Duration, Instant};
 
+use super::arrays::Array;
 use super::fast_hash::FastMap;
 use super::state::{AlertEvent, RuntimeState};
 use super::support::{LibraryLinkage, SecurityDataProvider};
@@ -24,6 +25,7 @@ mod expressions;
 mod hooks;
 mod running;
 mod scalar;
+pub(crate) mod slice_claims;
 mod statements;
 
 /// The `strategy.*` readings a strategy keeps a history of, so `strategy.position_size[1]` works.
@@ -97,8 +99,16 @@ pub struct Session {
     /// unconfirmed tick and put back at the start of the next, because the objects live in the
     /// rolled-back state. Cleared with `intrabar`.
     intrabar_objects: Vec<IntrabarObject>,
+    /// The same for the requests: what the last live tick of a candle left
+    /// (`detached_copies_written`), by the call sites that lead to the request and then by the
+    /// candle's open time. Not part of a site's own state, which a rewind may drop with the site.
+    pub(crate) request_carried: FastMap<Vec<usize>, FastMap<i64, CarriedCandle>>,
+    /// The call sites of the requests now running, outermost first.
+    pub(crate) request_path: Vec<usize>,
     /// Scratch for the key a `varip` name is kept under, so reading it does not allocate.
     intrabar_key: String,
+    /// The arrays a `var` has claimed on the running bar (`slice_claims`).
+    pub(crate) slice_claims: slice_claims::SliceClaims,
     /// Set when the script fails at run time: it stays stopped, as in TradingView, until `reset`.
     halted: Option<Diagnostic>,
     /// True while `load_history` replays bars: a failed bar is then settled once, afterwards, instead
@@ -113,9 +123,6 @@ pub struct Session {
     pub(crate) security_slices: super::security_slice::Slices,
     /// The chart's foreground and background (`chart.fg_color`, `chart.bg_color`).
     pub theme: crate::pine::compiler::program::ChartTheme,
-    /// Builtin variable names (`low`) the script declares itself: removed at the start of each bar so
-    /// a read before the declaration still means the builtin.
-    shadowing_builtins: Vec<String>,
     /// Builtin variables the program reads a history of (`hlcc4[1]`, `ta.tr[1]`,
     /// `strategy.closedtrades[1]`) that `commit_histories` does not record on its own. Each is read at
     /// the end of every confirmed bar and kept like a variable. Empty for most scripts.
@@ -134,8 +141,11 @@ pub struct Session {
     ///
     /// With a live bar after the history it is the moment of the load when `now_ms` is known, which
     /// lies inside that bar: the series a request reads split into history and realtime there, not
-    /// where the chart's bars do.
+    /// where the chart's bars do. That moment is the chart market's own time; a requested market
+    /// published later or sooner splits at its own ([`Session::history_end_for`]).
     pub history_end: Option<i64>,
+    /// Where the history's last bar closes, and the clock at the load if a live bar followed it.
+    history_close: Option<(i64, Option<i64>)>,
     /// The wall-clock time of the run (the app's update), when known. Not reset with the history.
     pub now_ms: Option<i64>,
     pub visible_range: Option<(i64, i64)>,
@@ -196,7 +206,18 @@ pub struct Session {
     pub(crate) drawing_limits: drawings::DrawingLimits,
     supplied_mintick: Option<f64>,
     pub(crate) deadline_at: Option<Instant>,
+    /// What the deadline is set and checked by: `Instant::now`, except in a test that must not
+    /// depend on how fast the machine is.
+    clock: fn() -> Instant,
     cancellation: Option<Arc<AtomicBool>>,
+    /// The `break` or `continue` on its way out of a structure used for its value
+    /// ([`Session::leave_value`]), until the statement holding that structure takes it.
+    leaving: Option<Flow>,
+    /// The `var` and `varip` names a loop initializes, each with where those loops start: a
+    /// reassignment of one fills it ([`Session::run_loop_initializer`]).
+    loop_initialized: FastMap<String, Vec<usize>>,
+    /// The loop now initializing a `var`, if one is ([`Session::run_loop_initializer`]).
+    first_pass: Option<FirstPass>,
     /// Present only in a debugging or profiling session; every hook below tests it and does nothing
     /// otherwise.
     hooks: Option<Box<Hooks>>,
@@ -205,6 +226,15 @@ pub struct Session {
 /// Each of a function's locals with what the variable of that name held when its call began (None:
 /// no such variable), in `RuntimeFunction::saved_order`.
 pub(crate) type SavedNames = Vec<(String, Option<RuntimeValue>)>;
+
+/// A loop that initializes a `var` runs only until one of its passes reaches the end of the body.
+struct FirstPass {
+    /// Where that loop starts in the source, and how many calls deep it is: a loop a library has at
+    /// the same offset runs in a call.
+    loop_at: usize,
+    depth: usize,
+    ended: bool,
+}
 
 struct Step {
     flow: Flow,
@@ -235,6 +265,18 @@ impl From<Diagnostic> for RunError {
 }
 
 impl Session {
+    /// Where the loaded history ends for a market published `delay_ms` late
+    /// ([`Session::history_end`]): with a live bar, as far as its data had got at the load. A
+    /// market no later than the chart's had got at least to the chart's last closed bar; a later
+    /// one may not have.
+    pub(crate) fn history_end_for(&self, delay_ms: i64) -> Option<i64> {
+        self.history_close.map(|(end, at)| match at {
+            None => end,
+            Some(at) if delay_ms > self.symbol.data_delay_ms => at.saturating_sub(delay_ms),
+            Some(at) => end.max(at.saturating_sub(delay_ms)),
+        })
+    }
+
     /// Where `bar` ends, exclusive. A time-based bar ends where its own close says: a month of 31
     /// days, the bucket a day cuts short (the last of a `59s` day lasts 24 s) and a bar a provider
     /// stamps at its own offset all differ from `bar_seconds`. A price-based chart's bars have no
@@ -260,6 +302,9 @@ impl Session {
         }
         self.restart_state();
         self.security_series.clear();
+        if let Some(provider) = &self.security_data {
+            provider.replay_started();
+        }
         self.logs.restart();
         self.bar_seconds = self.known_bar_seconds().unwrap_or(0.0);
         self.last_bar_index = -1;
@@ -268,6 +313,7 @@ impl Session {
         self.known_bars = None;
         self.bar_opens.clear();
         self.history_end = None;
+        self.history_close = None;
         self.mintick = self.supplied_mintick.unwrap_or(DEFAULT_MINTICK);
         self.deadline_at = None;
     }
@@ -279,6 +325,8 @@ impl Session {
         self.uncommitted = false;
         self.intrabar.clear();
         self.intrabar_objects.clear();
+        self.request_carried.clear();
+        self.request_path.clear();
         self.halted = None;
         self.last_open_time = None;
         self.last_committed_open_time = None;
@@ -305,6 +353,11 @@ impl Session {
 /// at once after a rebuild. Candles of none (`Some` of an empty list) is an answer, not a failure.
 pub struct SeriesAnswer {
     pub candles: Option<Arc<Vec<Kline>>>,
+    /// The open of the chart's last bar when `candles` were given: they hold nothing newer than
+    /// that chart reached.
+    pub reaches: Option<i64>,
+    /// Whether the last ask got no answer; `candles` are then the ones kept from before, if any.
+    pub failed: bool,
     pub asked: Instant,
 }
 
@@ -317,10 +370,14 @@ pub(super) const SECURITY_LIVE_REFRESH: Duration = Duration::from_secs(30);
 /// failing provider costs a live chart (each ask spends the host's retries).
 pub(super) const SECURITY_RETRY_AFTER: Duration = Duration::from_secs(15);
 
+/// What the last live tick of a request's candle left: where the candle closes, and what goes back.
+pub(crate) type CarriedCandle = (i64, Vec<IntrabarObject>);
+
 /// What a tick leaves for the next one on a bar that has not closed (see
 /// `Session::capture_intrabar_objects`).
-enum IntrabarObject {
-    Array(usize, Vec<RuntimeValue>),
+#[derive(Clone, Debug)]
+pub(crate) enum IntrabarObject {
+    Array(usize, Array),
     Map(usize, super::containers::Map),
     Matrix(usize, super::containers::Matrix),
     Object(usize, super::containers::Object),

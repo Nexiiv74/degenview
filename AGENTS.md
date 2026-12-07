@@ -29,6 +29,7 @@ Always read [Core guidance](docs/agent-guides/core.md), then every guide whose s
 | Pine language/runtime, Pine Studio, editor behavior, or example scripts | [Pine and scripts](docs/agent-guides/pine.md) |
 | Recording a tutorial or demo video: screen capture, voice-over, subtitles | [Tutorial videos](tools/tutorial-video/README.md) |
 | Adding an indicator to a chart: the toolbar's Indicators button, the indicator catalog, or the Pine indicators bundled with the app | [Indicator catalog](docs/indicator-picker.md) |
+| The indicator legend on a chart and its panes: rows, values, the row buttons and menu, folding, the chart values line | [Indicator legend](docs/indicator-legend.md) |
 | Inputs set by clicking the chart (`confirm = true`, "Reset points…", Confirm Inputs, script points) | [Interactive inputs](docs/interactive-inputs.md) |
 | User-defined functions or methods, overloads, call resolution, or the Pine type checker | [User-defined methods](docs/pine-user-methods.md) |
 | Editor colours, syntax roles, editor themes or fonts | [Editor themes](docs/editor-themes.md) |
@@ -91,15 +92,17 @@ cause, or if resolving it requires a user decision.
 ## Changelog
 
 A pull request with a change a person using the app would notice and care about adds
-`changes/<short-slug>.md`: one line per change, `new: ...`, `fixed: ...` or `fixed-rc: ...` (a bug
-only release candidates had; hidden from stable updates), in plain words, what the user sees. Small
-tweaks (spacing, colours, moved or renamed buttons, copy), refactors, tests, CI and docs get none.
-One change, one fragment: look in `changes/` first and edit an existing line for the same change;
-follow-ups to an unreleased change add nothing. `tools/release.sh <v> --dry-run` shows the section
-to review before a release. `tools/release.sh` assembles `CHANGELOG.md` from the fragments; never
-edit its sections by hand except to fix wording before a release. The update sheet and the release
-notes read that shape. Details: [Releases and updates](docs/agent-guides/releases-updates.md#release-notes-and-the-changelog)
-and `changes/README.md`.
+`changes/<short-slug>.json`: a list of changes, each with a `kind` (`new`, `fixed` or `fixed-rc`, a
+bug only release candidates had), a `rank` from 0 to 10 (how important it is; the most important is
+listed first, the number is never shown) and its `text` in English and every language of
+`assets/locales/*.po`, in plain words, what the user sees. Small tweaks (spacing, colours, moved or
+renamed buttons, copy), refactors, tests, CI and docs get none. One change, one entry: look in
+`changes/` first and edit an existing entry for the same change; follow-ups to an unreleased change
+add nothing. `tools/release.sh <v> --dry-run` shows what to review before a release.
+`tools/release.sh` writes `release-notes.json` and `CHANGELOG.md` from the fragments; never edit
+either by hand. The update sheet and the release page are built from them. Format and ranking:
+`changes/README.md`; details:
+[Releases and updates](docs/agent-guides/releases-updates.md#release-notes-and-the-changelog).
 
 ## User documentation
 
@@ -116,12 +119,12 @@ Nothing reaches a release that was not reviewed, pinned and built from a signed 
 When touching `.github/`, `tools/`, `packaging/`, `build.rs`, `Cargo.toml`/`Cargo.lock` or the
 updater (`src/service/update/`): pin every `uses:` to a commit,
 keep job permissions minimal, never run third-party code on a macOS release job after the signing
-certificate is imported, use `--locked`, add no git or non-crates.io dependency (the two workspace crates, `degenview-market-core` and
-`degenview-market`, are path dependencies with `publish = false`; the dependencies they share
+certificate is imported, use `--locked`, add no git or non-crates.io dependency (the three workspace crates, `degenview-market-core`,
+`degenview-market` and `degenview-chart-core`, are path dependencies with `publish = false`; the dependencies they share
 with the app go through `[workspace.dependencies]`, and `degenview-market-core` takes no network,
 async, drawing or i18n crate: `layout_tests.rs` lists what each may name), keep
 `cargo deny check` clean. No `[patch]` and no vendored copy: `eframe` is our own crate
-`degenview-eframe` on crates.io (eframe 0.36.2 plus a Wayland fix, repository `degenview/eframe`),
+`degenview-eframe` on crates.io (eframe 0.37.0 plus a Wayland fix, repository `degenview/eframe`),
 pinned like `degenview-brokers`; go back to upstream `eframe` once egui ships the fix. Never ask for,
 store or use a GitHub token with `admin:ssh_signing_key`,
 `admin:*` or `delete_repo` scope; never push a tag. Details:

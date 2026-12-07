@@ -4,6 +4,9 @@ mod coverage;
 #[cfg(test)]
 mod fonts_tests;
 #[cfg(test)]
+mod scroll_tests;
+mod text_fields;
+#[cfg(test)]
 pub(crate) use coverage::covers;
 
 use degenview_market_core::market::quote::ExtendedSession;
@@ -202,6 +205,11 @@ pub fn tab_strip() -> Color32 {
 pub fn surface() -> Color32 {
     palette().surface
 }
+/// A chart's background when its canvas sets none: `#1A1A1A` on dark and
+/// white on light. The rest of the app keeps [`surface`].
+pub fn chart_surface() -> Color32 {
+    pick(Color32::from_rgb(26, 26, 26), Color32::WHITE)
+}
 pub fn surface_selected() -> Color32 {
     palette().surface_selected
 }
@@ -398,6 +406,7 @@ pub fn install_offscreen(ctx: &egui::Context) {
 
 fn install_styles(ctx: &egui::Context) {
     install_fonts(ctx);
+    text_fields::install(ctx);
     for (egui_theme, palette) in [(egui::Theme::Dark, &DARK), (egui::Theme::Light, &LIGHT)] {
         ctx.set_visuals_of(egui_theme, visuals(egui_theme, palette));
         ctx.style_mut_of(egui_theme, |style| {
@@ -407,6 +416,12 @@ fn install_styles(ctx: &egui::Context) {
             style.visuals.widgets.inactive.corner_radius = 6.0.into();
             style.visuals.widgets.hovered.corner_radius = 6.0.into();
             style.visuals.widgets.active.corner_radius = 6.0.into();
+            // egui 0.37 raised these two defaults (from 2); frames and open menus keep their shape.
+            style.visuals.widgets.noninteractive.corner_radius = 2.0.into();
+            style.visuals.widgets.open.corner_radius = 2.0.into();
+            // New in egui 0.37 and on by default: with it a scroll position set from code past the
+            // end is shown there and springs back, so a jump to the last row bounces.
+            style.spacing.scroll.kinetic.rubber_band = false;
         });
     }
 }
@@ -469,9 +484,9 @@ fn visuals(theme: egui::Theme, palette: &Palette) -> egui::Visuals {
 
 pub const YELLOW: Color32 = Color32::from_rgb(255, 214, 10);
 pub const ORANGE: Color32 = Color32::from_rgb(255, 159, 10);
-/// The pre market (TradingView's orange) and the post market (violet: this app uses no blue).
+/// The pre market (TradingView's orange) and the post market (TradingView's blue: data colour, the one place blue is used).
 pub const PRE_MARKET: Color32 = ORANGE;
-pub const POST_MARKET: Color32 = Color32::from_rgb(171, 112, 255);
+pub const POST_MARKET: Color32 = Color32::from_rgb(41, 98, 255);
 
 /// The colour of a price traded outside the regular session.
 pub fn extended_session(session: ExtendedSession) -> Color32 {
@@ -813,8 +828,8 @@ mod tests {
         }
     }
 
-    /// A tiny price's zero count (`0.0₅278`) is drawn with these, in the monospace price font
-    /// (SF Mono has none, so a fallback must) and in the proportional one.
+    /// A tiny price's zero count (`0.0₅278`) is drawn with these, in the proportional font of
+    /// the price axis and in the monospace one (SF Mono has none, so a fallback must).
     #[test]
     fn the_zero_count_subscripts_have_a_glyph_in_both_families() {
         if !std::path::Path::new("/System/Library/Fonts/SFNSMono.ttf").exists() {

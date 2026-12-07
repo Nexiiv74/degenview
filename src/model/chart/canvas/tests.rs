@@ -165,7 +165,7 @@ fn button_visibility_decides_by_hover() {
 fn scale_text_sizes_ascend_and_the_time_axis_is_one_point_smaller() {
     let points = ScaleTextSize::ALL.map(ScaleTextSize::points);
     assert!(points.windows(2).all(|pair| pair[0] < pair[1]));
-    assert_eq!(ScaleTextSize::default().points(), 10.0);
+    assert_eq!(ScaleTextSize::default().points(), 12.0);
     assert_eq!(ScaleTextSize::Pt14.time_points(), 13.0);
     assert_eq!(ScaleTextSize::Pt12.label(), "12 pt");
 }
@@ -305,72 +305,7 @@ fn the_price_range_stays_finite_for_extreme_and_bad_input() {
     }
 }
 
-// MARK: Ticks
-
-#[test]
-fn linear_ticks_are_round_multiples_inside_the_range() {
-    let ticks = price_ticks(98.0, 207.0, false, 6);
-    assert!(!ticks.is_empty() && ticks.len() <= 6, "{ticks:?}");
-    assert!(ticks.iter().all(|tick| (98.0..=207.0).contains(tick)));
-    let step = ticks[1] - ticks[0];
-    assert!(
-        close(step, 20.0) || close(step, 25.0) || close(step, 50.0),
-        "{step}"
-    );
-    assert!(ticks.windows(2).all(|pair| close(pair[1] - pair[0], step)));
-    assert!(
-        ticks
-            .iter()
-            .all(|tick| close(tick / step, (tick / step).round()))
-    );
-}
-
-#[test]
-fn ticks_cope_with_tiny_and_huge_prices() {
-    let tiny = price_ticks(0.000_001_2, 0.000_001_9, false, 5);
-    assert!(!tiny.is_empty());
-    assert!(
-        tiny.iter()
-            .all(|tick| *tick >= 0.000_001_2 && *tick <= 0.000_001_9)
-    );
-    let huge = price_ticks(1.0e9, 3.5e9, false, 5);
-    assert!(!huge.is_empty());
-    assert!(huge.iter().all(|tick| tick.is_finite()));
-}
-
-#[test]
-fn ticks_cross_zero_for_negative_values() {
-    let ticks = price_ticks(-30.0, 40.0, false, 7);
-    assert!(ticks.contains(&0.0), "{ticks:?}");
-    assert!(ticks.iter().any(|tick| *tick < 0.0));
-}
-
-#[test]
-fn logarithmic_ticks_are_decades_and_thin_to_fit() {
-    let roomy = price_ticks(1.0, 1000.0, true, 12);
-    assert!(roomy.contains(&1.0) && roomy.contains(&10.0) && roomy.contains(&100.0));
-    assert!(roomy.contains(&1000.0));
-    assert!(roomy.len() > 4, "{roomy:?}");
-    let tight = price_ticks(1.0, 1000.0, true, 4);
-    assert_eq!(tight, vec![1.0, 10.0, 100.0, 1000.0]);
-    let tighter = price_ticks(1e-3, 1e9, true, 4);
-    assert!(!tighter.is_empty() && tighter.len() <= 4, "{tighter:?}");
-}
-
-#[test]
-fn a_narrow_logarithmic_range_falls_back_to_round_prices() {
-    let ticks = price_ticks(100.0, 140.0, true, 6);
-    assert!(ticks.len() >= 2);
-    assert!(ticks.iter().all(|tick| (100.0..=140.0).contains(tick)));
-}
-
-#[test]
-fn ticks_are_empty_for_a_degenerate_scale() {
-    assert!(price_ticks(5.0, 5.0, false, 6).is_empty());
-    assert!(price_ticks(f64::NAN, 5.0, false, 6).is_empty());
-    assert!(price_ticks(1.0, 5.0, false, 0).is_empty());
-    assert!(price_ticks(9.0, 1.0, false, 4).is_empty());
-}
+// MARK: Axis width
 
 #[test]
 fn the_axis_holds_its_widest_label_and_a_margin() {
@@ -398,47 +333,6 @@ fn a_longer_label_never_narrows_the_axis() {
         assert_eq!(width % 4.0, 0.0);
         last = width;
     }
-}
-
-#[test]
-fn the_tick_budget_follows_the_height() {
-    assert_eq!(tick_budget(560.0, 56.0), 10);
-    assert_eq!(tick_budget(10.0, 56.0), 1);
-    assert_eq!(tick_budget(0.0, 56.0), 0);
-    assert_eq!(tick_budget(f32::NAN, 56.0), 0);
-}
-
-#[test]
-fn time_ticks_stay_on_their_bars_while_the_chart_pans() {
-    // 20-point slots: a label every fifth bar of the series.
-    let at = |first| {
-        time_ticks(first, 30, 20.0, 60.0)
-            .into_iter()
-            .map(|index| first + index)
-            .collect::<Vec<_>>()
-    };
-    let before = at(100);
-    let panned = at(103);
-    for bar in &before {
-        assert!(bar % 5 == 0);
-        if (103..130).contains(bar) {
-            assert!(panned.contains(bar), "{bar} moved");
-        }
-    }
-    assert_eq!(time_tick_step(20.0, 60.0), 5);
-    assert_eq!(time_tick_step(500.0, 60.0), 1);
-    assert_eq!(time_tick_step(f32::NAN, 60.0), 100);
-}
-
-#[test]
-fn wide_time_labels_are_spaced_so_they_never_touch() {
-    // A 13-point axis font drawn 1.35 times larger: labels about 116 points wide.
-    let (slot, label) = (8.0, 116.0);
-    let step = time_tick_step(slot, label);
-    assert!(step as f32 * slot >= label + 16.0, "{step}");
-    // Narrow labels keep the usual spacing.
-    assert_eq!(time_tick_step(slot, 60.0), 13);
-    assert_eq!(time_tick_step(slot, f32::NAN), 13);
 }
 
 // MARK: Window
@@ -848,11 +742,33 @@ fn a_start_that_is_not_the_split_of_these_panes_has_no_line_to_drag() {
 }
 
 #[test]
-fn a_scale_with_room_for_two_labels_always_gets_at_least_two() {
-    // 14..86 at two labels: the step 50 alone would leave only 50.
-    let ticks = price_ticks(14.0, 86.0, false, 2);
-    assert!(ticks.len() >= 2, "{ticks:?}");
-    assert!(ticks.iter().all(|tick| (14.0..=86.0).contains(tick)));
-    // One label's worth of room stays one.
-    assert!(price_ticks(14.0, 86.0, false, 1).len() <= 1);
+fn status_line_switches_are_written_only_when_changed() {
+    let mut canvas = ChartCanvas::default();
+    let plain = serde_json::to_value(canvas).expect("serializes");
+    assert!(plain.get("status_line").is_none());
+    for item in [
+        StatusItem::ChartValues,
+        StatusItem::BarChange,
+        StatusItem::Titles,
+        StatusItem::Inputs,
+        StatusItem::Values,
+    ] {
+        assert!(canvas.shows(item), "{item:?} is on from the start");
+        canvas.toggle(item);
+        assert!(!canvas.shows(item));
+    }
+    let saved = serde_json::to_value(canvas).expect("serializes");
+    let read: ChartCanvas = serde_json::from_value(saved).expect("reads back");
+    assert_eq!(read, canvas);
+}
+
+#[test]
+fn inputs_are_written_only_with_titles() {
+    let mut canvas = ChartCanvas::default();
+    assert!(canvas.writes(StatusItem::Inputs));
+    canvas.toggle(StatusItem::Titles);
+    assert!(canvas.shows(StatusItem::Inputs));
+    assert!(!canvas.applies(StatusItem::Inputs));
+    assert!(!canvas.writes(StatusItem::Inputs));
+    assert!(canvas.writes(StatusItem::Values));
 }

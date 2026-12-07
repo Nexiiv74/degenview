@@ -5,7 +5,7 @@
 //! drawing records and their ids stay as they were) and each drawing's body names its market.
 //! A drawing that names none is dropped on reading.
 
-use super::{Drawing, lenient, stored_format};
+use super::{Drawing, groups, lenient, stored_format};
 use degenview_market_core::InstrumentId;
 use serde::ser::SerializeSeq;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -52,6 +52,13 @@ impl MarketDrawings {
             self.sets.remove(market);
         } else {
             self.sets.insert(market.to_owned(), drawings);
+        }
+    }
+
+    /// Brings every group's drawings together, as rows merged from elsewhere may not be.
+    pub fn normalize(&mut self) {
+        for set in self.sets.values_mut() {
+            groups::normalize(set);
         }
     }
 
@@ -196,7 +203,7 @@ mod tests {
         );
         for value in &values {
             let body = value.as_object().unwrap().values().next().unwrap();
-            assert_eq!(body["since"], 2);
+            assert_eq!(body["since"], super::super::MARKET_FORMAT);
         }
     }
 

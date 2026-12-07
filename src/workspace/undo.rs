@@ -4,6 +4,7 @@
 use super::ChartWorkspace;
 use super::chart::{Chart, MarketState};
 use super::drawing::is_ruler;
+use crate::model::drawings::groups;
 use crate::model::overlay::OverlayId;
 use crate::model::watchlist::WatchlistInstrument;
 use crate::model::{Drawing, DrawingCommand, IndicatorConfig};
@@ -88,7 +89,11 @@ impl Snapshot {
     fn swap_into(self, chart: &mut Chart) -> Option<Snapshot> {
         Some(match self {
             Self::Drawings(drawings) => {
+                // Going back is an edit like any other: what it makes of the groups is the newest,
+                // so a computer that has the undone claim does not redo it.
+                let was = groups::claims(&chart.drawings);
                 let current = std::mem::replace(&mut chart.drawings, drawings);
+                groups::supersede(&was, &mut chart.drawings);
                 Self::Drawings(current.into_iter().filter(|d| !is_ruler(d)).collect())
             }
             Self::BuiltIns(config) => {
@@ -311,6 +316,14 @@ impl ChartWorkspace {
         if commands.is_empty() {
             return;
         }
+        if !self.charts.iter().any(|chart| chart.id == chart_id) {
+            return;
+        }
+        // The toolbar's restyle (and Paste style) sets what the tool's next drawing looks like.
+        self.remember_restyle(commands.iter().filter_map(|command| match command {
+            DrawingCommand::Style { drawing, .. } => Some(drawing),
+            _ => None,
+        }));
         let Some(chart) = self.charts.iter_mut().find(|chart| chart.id == chart_id) else {
             return;
         };
@@ -433,8 +446,16 @@ impl ChartWorkspace {
 
     pub(super) fn drop_rulers(&mut self) {
         for chart in &mut self.charts {
-            chart.drawings.retain(|drawing| !is_ruler(drawing));
+            chart.drop_rulers();
         }
+    }
+}
+
+impl Chart {
+    /// Takes every measurement off the chart: the Ruler's and the one made with Shift.
+    pub(super) fn drop_rulers(&mut self) {
+        self.drawings.retain(|drawing| !is_ruler(drawing));
+        self.chart.end_measure();
     }
 }
 
@@ -665,6 +686,37 @@ mod tests {
         workspace.apply_drawing_commands(chart, vec![DrawingCommand::Add(rectangle(2, 300))]);
         workspace.apply_drawing_commands(chart, vec![restyle(10.0)]);
         assert_eq!(workspace.history.undo.len(), 3);
+    }
+
+    /// TradingView makes the last thickness a user picked on a tool the thickness of that tool's
+    /// next drawing, per tool and not for drawings that exist already.
+    #[test]
+    fn a_restyle_becomes_the_tools_default_for_the_next_drawing() {
+        let mut workspace = empty_workspace(11);
+        let chart = chart_with_drawings(&mut workspace, "BTCUSDT", &[1]);
+        let mut drawing = rectangle(1, 100);
+        let mut style = *drawing.style().expect("style");
+        style.stroke.width = 4.0;
+        drawing.set_style(style);
+        workspace.apply_drawing_commands(chart, vec![DrawingCommand::Style { id: 1, drawing }]);
+
+        let defaults = workspace.drawing_templates().defaults().clone();
+        assert_eq!(defaults[&Tool::Rectangle].stroke.width, 4.0);
+        assert!(
+            !defaults.contains_key(&Tool::Ellipse),
+            "another tool keeps its own look"
+        );
+        // A restyle that matches the built-in look stores nothing new.
+        let mut other = empty_workspace(12);
+        let chart = chart_with_drawings(&mut other, "BTCUSDT", &[1]);
+        other.apply_drawing_commands(
+            chart,
+            vec![DrawingCommand::Style {
+                id: 1,
+                drawing: rectangle(1, 100),
+            }],
+        );
+        assert!(other.drawing_templates().defaults().is_empty());
     }
 
     // MARK: Zoom steps

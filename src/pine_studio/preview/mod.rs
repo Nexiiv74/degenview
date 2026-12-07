@@ -67,12 +67,15 @@ impl PreviewMarket {
                 | DataSource::Okx
                 | DataSource::Kraken
                 | DataSource::Bybit
+                | DataSource::Bitget
                 | DataSource::Gate
                 | DataSource::Mexc
                 | DataSource::Bitvavo
+                | DataSource::Hyperliquid
                 | DataSource::CoinGecko
                 | DataSource::DexScreener
                 | DataSource::Alpaca
+                | DataSource::Yahoo
         )
     }
 
@@ -175,8 +178,6 @@ pub struct PreviewState {
     picking_range: bool,
     /// The bars that were dragged over (open times, ms), until the Logs tab takes them.
     picked_range: Option<(i64, i64)>,
-    /// The picker asked to open Settings (Stocks need Alpaca keys).
-    pending_settings: bool,
 }
 
 fn inputs_path() -> Option<std::path::PathBuf> {

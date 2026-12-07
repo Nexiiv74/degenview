@@ -416,6 +416,7 @@ impl Parser {
             when_false,
             else_if,
             range: start,
+            blank: Default::default(),
         })
     }
 
@@ -427,6 +428,7 @@ impl Parser {
             condition,
             body,
             range: start,
+            blank: Default::default(),
         })
     }
 
@@ -477,6 +479,7 @@ impl Parser {
             subject,
             arms,
             range: start,
+            blank: Default::default(),
         })
     }
 
@@ -513,6 +516,7 @@ impl Parser {
             collection,
             body,
             range: start,
+            blank: Default::default(),
         })
     }
 
@@ -564,6 +568,7 @@ impl Parser {
             step,
             body,
             range: start,
+            blank: Default::default(),
         })
     }
 
@@ -664,6 +669,7 @@ impl Parser {
             parameters,
             body,
             range,
+            blank: Default::default(),
         })
     }
 
@@ -714,12 +720,16 @@ impl Parser {
         }
         let token = self.current().clone();
         self.advance();
-        if token.kind == TokenKind::If || token.kind == TokenKind::Switch {
-            let block = if token.kind == TokenKind::If {
-                self.if_statement()
-            } else {
-                self.switch_statement()
-            }?;
+        // A structure used for its value: `x = if …`, `x = for …`.
+        let held = match token.kind {
+            TokenKind::If => Some(self.if_statement()),
+            TokenKind::Switch => Some(self.switch_statement()),
+            TokenKind::For => Some(self.for_statement()),
+            TokenKind::While => Some(self.while_statement()),
+            _ => None,
+        };
+        if let Some(held) = held {
+            let block = held?;
             self.record_end(&block);
             return Some(Expression::Statement(Box::new(block), token.range));
         }
@@ -911,23 +921,51 @@ impl Parser {
             return Extension::Finished(lhs);
         }
         let mut call = self.call_suffix(lhs);
-        if let (Extension::Extended(Expression::Call { map_types, .. }), Some(key), Some(value)) =
-            (&mut call, key, value)
+        if let (
+            Extension::Extended(Expression::Call { type_arguments, .. }),
+            Some(key),
+            Some(value),
+        ) = (&mut call, key, value)
         {
-            *map_types = Some(Box::new([key, value]));
+            *type_arguments = Some(Box::new([key, value]));
         }
         call
     }
 
     fn generic_matrix_constructor(&mut self, lhs: Expression) -> Extension {
         self.advance();
-        let _ = self.type_argument();
+        let element = self.template_argument();
         self.expect(TokenKind::Greater, "Expected '>'.");
         if !self.take(TokenKind::LeftParen) {
             self.error("PINE2008", "Expected '('.", self.current().range);
             return Extension::Finished(lhs);
         }
-        self.call_suffix(lhs)
+        let range = lhs.range();
+        let mut call = self.call_suffix(lhs);
+        let is_bool = element
+            .as_ref()
+            .is_some_and(|element| element.kind == ValueType::Bool);
+        if let (Extension::Extended(Expression::Call { type_arguments, .. }), Some(element)) =
+            (&mut call, element)
+        {
+            *type_arguments = Some(Box::new([element]));
+        }
+        // A bool matrix nothing was put in holds `false`, so it is built as if given that: v6 has
+        // no `na` bool.
+        if is_bool && let Extension::Extended(Expression::Call { arguments, .. }) = &mut call {
+            let positional = arguments.iter().filter(|a| a.name.is_none()).count();
+            let named = arguments
+                .iter()
+                .any(|a| a.name.as_deref() == Some("initial_value"));
+            if positional < 3 && !named {
+                arguments.push(Argument {
+                    name: Some("initial_value".to_owned()),
+                    value: Expression::Literal(Literal::Bool(false), range),
+                    name_range: None,
+                });
+            }
+        }
+        call
     }
 
     fn call_suffix(&mut self, lhs: Expression) -> Extension {
@@ -950,7 +988,7 @@ impl Parser {
                 Extension::Extended(Expression::Call {
                     name,
                     arguments,
-                    map_types: None,
+                    type_arguments: None,
                     site: self.call_site,
                     range,
                     route: None,
@@ -1542,15 +1580,13 @@ impl Parser {
         })
     }
 
+    /// Whether the line assigns to a field: what stands before the operator ends in `.name`, or the
+    /// line begins with a dotted name.
     fn is_field_assignment(&self) -> bool {
-        if !matches!(&self.current().kind, TokenKind::Identifier(_)) {
-            return false;
-        }
-        if self.peek(1).is_none_or(|t| t.kind != TokenKind::Dot) {
-            return false;
-        }
+        let starts_dotted = matches!(&self.current().kind, TokenKind::Identifier(_))
+            && self.peek(1).is_some_and(|t| t.kind == TokenKind::Dot);
         let mut depth = 0;
-        for token in &self.tokens[self.index..] {
+        for (past, token) in self.tokens[self.index..].iter().enumerate() {
             match &token.kind {
                 TokenKind::LeftParen | TokenKind::LeftBracket => depth += 1,
                 TokenKind::RightParen | TokenKind::RightBracket => depth -= 1,
@@ -1560,7 +1596,9 @@ impl Parser {
                 TokenKind::Comma if depth == 0 => return false,
                 _ => {
                     if depth == 0 && assignment_operator_from_token(&token.kind).is_some() {
-                        return true;
+                        return starts_dotted
+                            || past >= 2
+                                && self.tokens[self.index + past - 2].kind == TokenKind::Dot;
                     }
                 }
             }
@@ -1580,20 +1618,29 @@ impl Parser {
             return None;
         };
         self.advance();
-        let valid = match &target {
-            Expression::Identifier(name, _) => name.contains('.'),
-            Expression::Member { .. } => true,
-            _ => false,
-        };
-        if !valid {
-            self.error(
-                "PINE2016",
-                "Only a variable or a field can be assigned to.",
-                target.range(),
-            );
-            return None;
-        }
         let value = self.expression(0)?;
+        let target = match field_path(&target) {
+            // Parentheses around a part of the path say nothing: one name, as written without.
+            Some(path) if path.contains('.') => Expression::Identifier(path, target.range()),
+            // A field of what a call, a conditional or a history read gives.
+            None if matches!(target, Expression::Member { .. }) => {
+                self.error(
+                    "CE10137",
+                    "Unable to determine the object for the field assignment. Try putting the \
+                     object into a separate variable before assigning values to its fields.",
+                    target.range(),
+                );
+                return None;
+            }
+            _ => {
+                self.error(
+                    "PINE2016",
+                    "Only a variable or a field can be assigned to.",
+                    target.range(),
+                );
+                return None;
+            }
+        };
         Some(Statement::FieldAssignment {
             target,
             op,
@@ -1614,6 +1661,15 @@ impl Parser {
     fn method_definition(&mut self) -> Option<Statement> {
         self.advance();
         self.function_definition(FunctionKind::Method)
+    }
+}
+
+/// The dotted name a chain of names and fields spells, `None` where anything else is in it.
+fn field_path(expression: &Expression) -> Option<String> {
+    match expression {
+        Expression::Identifier(name, _) => Some(name.clone()),
+        Expression::Member { base, name, .. } => Some(format!("{}.{name}", field_path(base)?)),
+        _ => None,
     }
 }
 
@@ -1744,6 +1800,61 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// What TradingView's compiler takes as the object of a field assignment (v6, 2026-12-04).
+    #[test]
+    fn a_field_assignment_target_is_one_path_of_names() {
+        for (line, path) in [
+            ("h.inner.v := 2", "h.inner.v"),
+            ("(h).inner.v := 2", "h.inner.v"),
+            ("(h.inner).v := 2", "h.inner.v"),
+            ("((h).inner).v += 2", "h.inner.v"),
+        ] {
+            let (statements, diagnostics) = parse(&format!("{line}\n"));
+            assert!(diagnostics.is_empty(), "{line}: {diagnostics:?}");
+            assert!(
+                matches!(
+                    statements.as_slice(),
+                    [Statement::FieldAssignment {
+                        target: Expression::Identifier(name, _),
+                        ..
+                    }] if name == path
+                ),
+                "{line}: {statements:?}"
+            );
+        }
+    }
+
+    /// TradingView, CE10137: a call, a conditional or a history read anywhere in the object.
+    #[test]
+    fn a_field_of_anything_else_cannot_be_assigned() {
+        for line in [
+            "a.get(0).v := 2",
+            "array.get(a, 0).v := 2",
+            "a.first().v += 2",
+            "P.new(1).v := 2",
+            "hs.get(0).inner.v := 2",
+            "h.inner.copy().v := 2",
+            "f().v := 2",
+            "(a.get(0)).v := 2",
+            "(hs.get(0)).inner.v := 2",
+            "(close > open ? h : h).inner.v := 2",
+            "(h[1]).inner.v := 2",
+            "(h.inner[1]).v := 2",
+        ] {
+            let (_, diagnostics) = parse(&format!("{line}\nx = 1\n"));
+            let codes: Vec<&str> = diagnostics.iter().map(|d| d.code.as_str()).collect();
+            assert_eq!(codes, ["CE10137"], "{line}: {diagnostics:?}");
+        }
+    }
+
+    #[test]
+    fn a_parenthesized_target_as_a_whole_is_not_a_field_assignment() {
+        for line in ["(h.inner.v) := 2", "(x) := 2", "array.get(a, 0) := 2"] {
+            let (statements, diagnostics) = parse(&format!("{line}\n"));
+            assert!(!diagnostics.is_empty(), "{line}: {statements:?}");
+        }
     }
 
     #[test]

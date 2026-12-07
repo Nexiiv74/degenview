@@ -138,7 +138,7 @@ pub struct ThemeColors {
 impl ThemeColors {
     pub fn current() -> Self {
         Self {
-            surface: theme::surface(),
+            surface: theme::chart_surface(),
             grid: theme::grid(),
             text: theme::text_secondary(),
             border: theme::border(),
@@ -210,8 +210,9 @@ impl CanvasStyle {
         self
     }
 
+    /// The price axis, the tags on it and the countdown: the app's own font.
     pub fn price_font(&self) -> FontId {
-        FontId::monospace(self.price_size)
+        FontId::proportional(self.price_size)
     }
 
     /// How far the countdown's row is from the price's: the distance between their centres, 12
@@ -220,8 +221,9 @@ impl CanvasStyle {
         (self.price_size * 1.2).round()
     }
 
+    /// The time axis and the tags on it: the app's own font.
     pub fn time_font(&self) -> FontId {
-        FontId::monospace(self.time_size)
+        FontId::proportional(self.time_size)
     }
 
     /// Half the height of a price tag on the axis: the label with a margin, 9 points at the
@@ -240,14 +242,10 @@ impl CanvasStyle {
         base * (self.price_size / 10.0).max(1.0)
     }
 
-    /// The label spacing in a script pane, which is short: closer than the price chart's.
-    pub fn pane_tick_spacing(&self) -> f32 {
-        (self.price_size * 2.8).max(28.0)
-    }
-
-    /// The label spacing the horizontal grid and the price axis share.
-    pub fn price_tick_spacing(&self) -> f32 {
-        (self.price_size * 5.6).max(52.0)
+    /// The least distance between two price labels, which the horizontal grid and the price axis
+    /// share: two and a half font sizes, as TradingView keeps them.
+    pub fn price_label_gap(&self) -> f32 {
+        degenview_chart_core::axis::price::min_gap(self.price_size)
     }
 }
 
@@ -482,8 +480,8 @@ mod tests {
             assert_eq!(style.text_color, colors.text);
             assert_eq!(style.scale_line, colors.border);
             assert_eq!(style.watermark, colors.ink);
-            assert_eq!(style.price_size, 10.0);
-            assert_eq!(style.time_size, 9.0);
+            assert_eq!(style.price_size, 12.0);
+            assert_eq!(style.time_size, 11.0);
             assert_eq!(style.crosshair.dash, LineDash::Dashed);
         }
     }
@@ -537,7 +535,7 @@ mod tests {
         let Fill::Gradient { top, bottom } = CanvasStyle::resolve(&canvas).fill else {
             panic!("a gradient");
         };
-        assert_eq!(top, theme::surface());
+        assert_eq!(top, theme::chart_surface());
         assert_ne!(bottom, top);
     }
 
@@ -559,15 +557,15 @@ mod tests {
     fn the_scale_size_grows_the_axis_geometry() {
         let mut canvas = ChartCanvas::default();
         let base = CanvasStyle::resolve(&canvas);
-        assert_eq!(base.tag_half_height(), 9.0);
-        assert_eq!(base.time_axis_height(), 24.0);
-        assert_eq!(base.min_axis_width(82.0), 82.0);
+        assert_eq!(base.tag_half_height(), 10.0);
+        assert_eq!(base.time_axis_height(), 28.0);
+        assert!((base.min_axis_width(82.0) - 98.4).abs() < 1e-3);
         canvas.scales.text_size = crate::model::chart::canvas::ScaleTextSize::Pt18;
         let large = CanvasStyle::resolve(&canvas);
         assert!(large.tag_half_height() > base.tag_half_height());
         assert!(large.time_axis_height() > base.time_axis_height());
-        assert!(large.min_axis_width(82.0) > 82.0);
-        assert!(large.price_tick_spacing() > base.price_tick_spacing());
+        assert!(large.min_axis_width(82.0) > base.min_axis_width(82.0));
+        assert!(large.price_label_gap() > base.price_label_gap());
     }
 
     #[test]

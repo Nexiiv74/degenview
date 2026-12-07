@@ -26,6 +26,13 @@ pub fn price_is_known(price: f64) -> bool {
     price.is_finite()
 }
 
+/// Per-bar series are right-aligned with the candles: the last value belongs to the last candle.
+/// The index into a series of `series_len` for the visible candle `candle_index`.
+pub fn series_index(series_len: usize, candle_count: usize, candle_index: usize) -> Option<usize> {
+    let index = series_len as isize - candle_count as isize + candle_index as isize;
+    (index >= 0 && (index as usize) < series_len).then_some(index as usize)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PlotStyle {
     Line,
@@ -542,6 +549,8 @@ pub struct HorizontalLine {
     pub title: Option<String>,
     /// `hline.style_*`: solid, dotted or dashed (TradingView's default).
     pub style: LineStyle,
+    /// `linewidth`, in pixels: at least 1, 1 when the script gives none (TradingView's default).
+    pub width: usize,
     /// A hidden level stays in the output, as a hidden plot does: a `fill()` may span it.
     pub display: u32,
 }

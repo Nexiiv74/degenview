@@ -9,7 +9,7 @@ use crate::ui::chart::settings::ChartSettingsState;
 use crate::ui::kit::timeframe_picker::TimeframePick;
 use crate::ui::workspace::layout_prompts::NamePrompt;
 use crate::ui::workspace::toolbar::{self, ToolbarAction};
-use degenview_market_core::{DataSource, InstrumentId, Listing, Timeframe};
+use degenview_market_core::{DataSource, InstrumentId, Listing};
 use eframe::egui;
 
 impl ChartWorkspace {
@@ -49,13 +49,12 @@ impl ChartWorkspace {
         let timeframes =
             degenview_market_core::lock::lock(&self.store).timeframe_preferences_cached();
         let sources: Vec<Listing> = self
-            .charts
-            .iter()
-            .filter(|chart| chart.is_market())
+            .charts_a_pick_reaches()
             .map(|chart| InstrumentId::new(chart.source, chart.symbol.as_str()).listing())
             .collect();
         let input = toolbar::ToolbarInput {
-            timeframe: self.timeframe,
+            timeframe: self.timeframe(),
+            can_pick_timeframe: self.can_pick_timeframe(),
             favorites: &timeframes.favorites,
             custom_timeframes: &timeframes.custom,
             sources: &sources,
@@ -72,6 +71,8 @@ impl ChartWorkspace {
             active_layout: active_view_id,
             watchlist_visible: self.watchlist_pane.is_visible(),
             market_flow_visible: self.market_flow.is_visible(),
+            object_tree_visible: self.object_tree_open(),
+            can_list_objects: self.object_tree_open() || self.object_tree_target().is_some(),
             symbol: symbol.as_deref(),
             chart: self
                 .focused_market_chart()
@@ -79,6 +80,7 @@ impl ChartWorkspace {
                     id: chart.id,
                     chart_type: chart.chart.effective_chart_type(chart.source),
                     source: chart.source,
+                    has_volume: chart.chart.has_volume(chart.source),
                     chart_types: !chart.source.is_line_chart(),
                     settings: chart.source != DataSource::CoinMarketCap,
                     compare: self.can_compare(chart.id),
@@ -100,7 +102,7 @@ impl ChartWorkspace {
         };
         for action in toolbar::show(ui, &input) {
             match action {
-                ToolbarAction::Timeframe(pick) => self.pick_timeframe(pick, ctx),
+                ToolbarAction::Timeframe(pick) => self.handle_timeframe_pick(pick, ctx),
                 ToolbarAction::OpenSymbolSearch => self.open_symbol_picker(),
                 ToolbarAction::SaveLayout => save_clicked = true,
                 ToolbarAction::CopyLayout => copy_clicked = true,
@@ -115,6 +117,7 @@ impl ChartWorkspace {
                     self.watchlist_pane.toggle();
                 }
                 ToolbarAction::ToggleMarketFlow => self.market_flow.toggle(),
+                ToolbarAction::ToggleObjectTree => self.toggle_object_tree(),
                 ToolbarAction::OpenPortfolio => actions.push(WorkspaceAction::OpenPortfolio),
                 ToolbarAction::OpenPineStudio => {
                     actions.push(WorkspaceAction::OpenPineScripts);
@@ -161,23 +164,13 @@ impl ChartWorkspace {
         actions
     }
 
-    /// Puts the tab on `timeframe`, as the timeframe picker does, and tells the tabs linked to it.
-    /// Picking the timeframe it is on reloads the charts and announces nothing.
-    fn set_timeframe(&mut self, timeframe: Timeframe, ctx: &egui::Context) {
-        let changed = self.timeframe != timeframe;
-        self.reload_for_timeframe(timeframe, ctx);
-        if changed {
-            self.announce_timeframe();
-        }
-    }
-
-    fn pick_timeframe(&mut self, pick: TimeframePick, ctx: &egui::Context) {
+    fn handle_timeframe_pick(&mut self, pick: TimeframePick, ctx: &egui::Context) {
         match pick {
-            TimeframePick::Chart(timeframe) => self.set_timeframe(timeframe, ctx),
+            TimeframePick::Chart(timeframe) => self.pick_timeframe(timeframe, ctx),
             TimeframePick::ChartAndFavorite(timeframe) => {
                 let _ = degenview_market_core::lock::lock(&self.store)
                     .set_timeframe_favorite(timeframe, true);
-                self.set_timeframe(timeframe, ctx);
+                self.pick_timeframe(timeframe, ctx);
             }
             TimeframePick::AddCustom {
                 timeframe,
@@ -185,7 +178,7 @@ impl ChartWorkspace {
             } => {
                 let _ = degenview_market_core::lock::lock(&self.store)
                     .add_custom_timeframe(timeframe, favorite);
-                self.set_timeframe(timeframe, ctx);
+                self.pick_timeframe(timeframe, ctx);
             }
             TimeframePick::SetFavorite {
                 timeframe,
@@ -258,10 +251,10 @@ mod tests {
         use degenview_market_core::Timeframe;
         let mut workspace = empty_workspace(1);
         let timeframe = Timeframe::SECOND_5;
-        let original = workspace.timeframe;
+        let original = workspace.timeframe();
         let ctx = eframe::egui::Context::default();
         for favorite in [true, false] {
-            workspace.pick_timeframe(
+            workspace.handle_timeframe_pick(
                 TimeframePick::SetFavorite {
                     timeframe,
                     favorite,
@@ -271,7 +264,7 @@ mod tests {
             let intervals =
                 degenview_market_core::lock::lock(&workspace.store).timeframe_preferences_cached();
             assert_eq!(intervals.favorites.contains(&timeframe), favorite);
-            assert_eq!(workspace.timeframe, original);
+            assert_eq!(workspace.timeframe(), original);
         }
     }
 

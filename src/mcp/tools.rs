@@ -136,12 +136,15 @@ pub enum McpSource {
     Okx,
     Kraken,
     Bybit,
+    Bitget,
     Gateio,
     Mexc,
     Bitvavo,
+    Hyperliquid,
     Coingecko,
     Dexscreener,
     Alpaca,
+    Yahoo,
     Oanda,
 }
 
@@ -153,12 +156,15 @@ impl McpSource {
             Self::Okx => DataSource::Okx,
             Self::Kraken => DataSource::Kraken,
             Self::Bybit => DataSource::Bybit,
+            Self::Bitget => DataSource::Bitget,
             Self::Gateio => DataSource::Gate,
             Self::Mexc => DataSource::Mexc,
             Self::Bitvavo => DataSource::Bitvavo,
+            Self::Hyperliquid => DataSource::Hyperliquid,
             Self::Coingecko => DataSource::CoinGecko,
             Self::Dexscreener => DataSource::DexScreener,
             Self::Alpaca => DataSource::Alpaca,
+            Self::Yahoo => DataSource::Yahoo,
             Self::Oanda => DataSource::Oanda,
         }
     }

@@ -13,6 +13,12 @@
 //! 4. anything else that contains it;
 //! 5. the rest.
 //!
+//! A stock whose ticker is the query ("AAPL") leads its tier, before the crypto markets that happen
+//! to carry the name (a perpetual on a stock, a token): the person typing it means the company.
+//! A ticker that is also a coin keeps the coin first: a well-known one ("BTC"), or any with a spot
+//! pair on an exchange among the hits ("AR" is Arweave's `ARUSDT` before Antero Resources). A
+//! perpetual or a token that carries a stock's name (`AAPLUSDT.P`) is no pair of a coin.
+//!
 //! Inside a tier the order is the order the providers were asked in, then the quote
 //! (the exchange's main dollar quote, then USD, USDT, USDC), then a pair before its perpetual, then
 //! the provider's own order.
@@ -22,6 +28,7 @@ use degenview_market_core::DataSource;
 use degenview_market_core::exchange::Market;
 use degenview_market_core::market::currency::{DOLLAR_QUOTES, dollar_rank, is_dollar_quote};
 use degenview_market_core::market::search_text::normalize;
+use degenview_market_core::market::well_known::COINS;
 
 /// What a venue found, in the order and as many as it says: its own order stands, or the hits are
 /// ranked by what it looked for, and the first `n` kept (of each market, for a venue whose list
@@ -62,6 +69,12 @@ pub(crate) fn rank_results(results: Vec<SearchResult>, query: &str) -> Vec<Searc
 /// which breaks ties between exchanges that list the same market.
 pub fn merge_ranked(groups: Vec<Vec<SearchResult>>, query: &str) -> Vec<SearchResult> {
     let needle = normalize(query);
+    let coin_has_a_pair = groups.iter().flatten().any(|hit| {
+        !hit.source.trades_us_session()
+            && hit.quote.is_some()
+            && hit.market() == Market::Spot
+            && normalize(&hit.base_asset()) == needle
+    });
     let mut keyed: Vec<(Key, SearchResult)> = groups
         .into_iter()
         .enumerate()
@@ -72,7 +85,7 @@ pub fn merge_ranked(groups: Vec<Vec<SearchResult>>, query: &str) -> Vec<SearchRe
                 .map(move |(offset, result)| (group, offset, result))
         })
         .map(|(group, offset, result)| {
-            let key = Key::of(&result, &needle, group, offset);
+            let key = Key::of(&result, &needle, coin_has_a_pair, group, offset);
             (key, result)
         })
         .collect();
@@ -84,6 +97,8 @@ pub fn merge_ranked(groups: Vec<Vec<SearchResult>>, query: &str) -> Vec<SearchRe
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct Key {
     tier: u8,
+    /// False for a stock named exactly by the query, which leads its tier.
+    behind_a_stock: bool,
     group: usize,
     quote: usize,
     perpetual: bool,
@@ -91,7 +106,13 @@ struct Key {
 }
 
 impl Key {
-    fn of(result: &SearchResult, needle: &str, group: usize, offset: usize) -> Self {
+    fn of(
+        result: &SearchResult,
+        needle: &str,
+        coin_has_a_pair: bool,
+        group: usize,
+        offset: usize,
+    ) -> Self {
         let (tier, quote) = if needle.is_empty() {
             (0, 0)
         } else {
@@ -99,12 +120,23 @@ impl Key {
         };
         Self {
             tier,
+            behind_a_stock: !(!needle.is_empty()
+                && !coin_has_a_pair
+                && is_named_stock(result, needle)),
             group,
             quote,
             perpetual: result.market() == Market::Perpetual,
             offset,
         }
     }
+}
+
+/// Whether `result` is a stock or index whose ticker is `needle`, where the ticker is not also a
+/// well-known coin's.
+fn is_named_stock(result: &SearchResult, needle: &str) -> bool {
+    result.source.trades_us_session()
+        && (normalize(result.ticker()) == needle || is_index_ticker(result, needle))
+        && !COINS.iter().any(|coin| normalize(coin.ticker) == needle)
 }
 
 /// What most of an exchange's markets are priced in.
@@ -115,23 +147,35 @@ fn is_home_quote(source: DataSource, quote: &str) -> bool {
         DataSource::Okx => "USDT",
         DataSource::Kraken => "USD",
         DataSource::Bybit => "USDT",
+        DataSource::Bitget => "USDT",
         DataSource::Gate => "USDT",
         DataSource::Mexc => "USDT",
         DataSource::Bitvavo => "EUR",
+        DataSource::Hyperliquid => "USDC",
         _ => return false,
     };
     home.eq_ignore_ascii_case(quote)
 }
 
-/// An exchange's main quote first (EUR on Bitvavo, USDT on Binance, OKX, Bybit, Gate.io and MEXC, USD on Coinbase and Kraken), then the other dollar
+/// An exchange's main quote first (EUR on Bitvavo, USDT on Binance, OKX, Bybit, Bitget, Gate.io and MEXC, USD on Coinbase and Kraken), then the other dollar
 /// quotes in their own order; a hit with no quote (a coin, a share) after the exchange pairs;
-/// other quotes last.
+/// other quotes last. A perpetual that names no quote (Hyperliquid's `HYPE`) is its asset's
+/// main market there, not a coin.
 fn quote_order(result: &SearchResult) -> usize {
     match result.quote.as_deref() {
+        None if result.market() == Market::Perpetual => 0,
         Some(quote) if is_home_quote(result.source, quote) => 0,
         Some(quote) => dollar_rank(quote).map_or(DOLLAR_QUOTES.len() + 2, |rank| rank + 1),
         None => DOLLAR_QUOTES.len() + 1,
     }
+}
+
+/// Whether `needle` is one of the tickers people know the index `result` by.
+fn is_index_ticker(result: &SearchResult, needle: &str) -> bool {
+    result
+        .source
+        .index(&result.full_symbol)
+        .is_some_and(|index| index.is_ticker(needle))
 }
 
 fn tier(result: &SearchResult, needle: &str) -> u8 {
@@ -149,7 +193,11 @@ fn tier(result: &SearchResult, needle: &str) -> u8 {
         .as_deref()
         .is_none_or(|quote| is_dollar_quote(quote) || is_home_quote(result.source, quote));
 
-    if pair == needle || ticker == needle || (base == needle && main) {
+    if pair == needle
+        || ticker == needle
+        || (base == needle && main)
+        || is_index_ticker(result, needle)
+    {
         0
     } else if main && needle.starts_with(&base) && pair.starts_with(needle) {
         1
@@ -272,7 +320,7 @@ mod tests {
     }
 
     #[test]
-    fn a_coin_or_a_share_with_the_queried_ticker_ranks_with_the_dollar_markets() {
+    fn a_coin_ranks_with_the_dollar_markets_and_a_share_with_its_ticker_leads() {
         let gecko = SearchResult::new(CoinGecko, "BTC", "bitcoin");
         let share = SearchResult::new(Alpaca, "AAPL — Apple Inc.", "AAPL");
         let results = merge_ranked(
@@ -284,8 +332,11 @@ mod tests {
         );
         assert_eq!(symbols(&results), ["BTCUSDT", "BTC", "BTCTRY"]);
 
-        let results = merge_ranked(vec![vec![binance("AAPL", "USDT")], vec![share]], "aapl");
-        assert_eq!(symbols(&results)[0], "AAPLUSDT");
+        // Binance lists AAPL as a perpetual only, which is no pair of a coin.
+        let perpetual = SearchResult::new(Binance, "AAPLUSDT.P", "AAPLUSDT.P").pair("AAPL", "USDT");
+        let results = merge_ranked(vec![vec![perpetual], vec![share]], "aapl");
+        // The company, not the perpetual on a Binance market that carries its name.
+        assert_eq!(symbols(&results)[0], "AAPL — Apple Inc.");
         assert_eq!(results.len(), 2);
     }
 
@@ -405,5 +456,47 @@ mod tests {
         // One spot and one perpetual survive, not the two best of all six.
         let results = settle(Found::ranked(hits, "btc", Cut::OfEachMarket(1)));
         assert_eq!(symbols(&results), ["BTCUSDT", "BTCUSDT.P"]);
+    }
+
+    #[test]
+    fn a_stock_named_exactly_leads_the_crypto_that_carries_its_name_but_a_coin_keeps_its_place() {
+        let perpetual = SearchResult::new(Binance, "AAPLUSDT.P", "AAPLUSDT.P").pair("AAPL", "USDT");
+        let token = SearchResult::new(CoinGecko, "Apple Token", "apple-token");
+        let stock =
+            |source, ticker: &str| SearchResult::new(source, format!("{ticker} — Company"), ticker);
+        let results = merge_ranked(
+            vec![
+                vec![perpetual.clone()],
+                vec![token.clone()],
+                vec![stock(DataSource::Yahoo, "AAPL")],
+            ],
+            "aapl",
+        );
+        assert_eq!(results[0].source, DataSource::Yahoo);
+        // BTC is a coin before it is a trust's ticker.
+        let results = merge_ranked(
+            vec![
+                vec![binance("BTC", "USDT")],
+                vec![stock(DataSource::Yahoo, "BTC")],
+            ],
+            "btc",
+        );
+        assert_eq!(results[0].source, Binance);
+    }
+
+    #[test]
+    fn a_token_with_a_spot_pair_keeps_its_place_before_a_stock_of_the_same_ticker() {
+        let antero = SearchResult::new(DataSource::Yahoo, "AR — Antero Resources", "AR");
+        let results = merge_ranked(vec![vec![binance("AR", "USDT")], vec![antero]], "ar");
+        assert_eq!(results[0].source, Binance);
+    }
+
+    /// Yahoo's list answers `SPX` with `^GSPC`, whose own id says nothing of it.
+    #[test]
+    fn an_index_leads_for_the_ticker_people_know_it_by() {
+        let other = SearchResult::new(DataSource::Yahoo, "SPXU — ProShares", "SPXU");
+        let index = SearchResult::new(DataSource::Yahoo, "^GSPC — S&P 500", "^GSPC");
+        let ranked = rank_results(vec![other, index], "spx");
+        assert_eq!(ranked[0].full_symbol, "^GSPC");
     }
 }

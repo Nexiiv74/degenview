@@ -222,7 +222,7 @@ fn rows(
         })
         .inner;
     let beyond = scroll::Beyond::of(
-        output.state.offset.y,
+        output.state.offset().y,
         output.content_size.y,
         output.inner_rect.height(),
     );
@@ -258,7 +258,7 @@ fn interval_row(
             let star = kit::hover_button(
                 ui,
                 rect,
-                ui.id().with(("timeframe-favorite", timeframe)),
+                ui.scope_id().with(("timeframe-favorite", timeframe)),
                 if favorite { Icon::StarFill } else { Icon::Star },
                 &tip,
                 true,

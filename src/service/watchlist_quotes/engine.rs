@@ -13,7 +13,7 @@ use super::provider::{QuoteProvider, Supply};
 use crate::i18n::tr;
 use crate::model::alert::AlertProviderHealth;
 use crate::model::watchlist::quote::{
-    Freshness, WatchlistQuote, evaluate_freshness, refresh_interval_secs,
+    Freshness, WatchlistQuote, confirmed_ms, evaluate_freshness, refresh_interval_secs,
 };
 use crate::service::provider_message::quote_message;
 use degenview_market::error::{ErrorKind, ProviderError, Scope};
@@ -134,7 +134,7 @@ pub struct Engine {
     idle_since: HashMap<String, i64>,
     last_prune_ms: i64,
     /// How the provider the engine runs on gets each source's prices.
-    supplies: HashMap<DataSource, Supply>,
+    supplies: HashMap<Listing, Supply>,
 }
 
 impl Engine {
@@ -156,13 +156,16 @@ impl Engine {
             last_prune_ms: i64::MIN / 2,
             supplies: DataSource::ALL
                 .into_iter()
-                .map(|source| (source, provider.supply(source)))
+                .flat_map(|source| {
+                    [Market::Spot, Market::Perpetual].map(|market| Listing::new(source, market))
+                })
+                .map(|listing| (listing, provider.supply(listing)))
                 .collect(),
         }
     }
 
-    fn supply(&self, source: DataSource) -> Supply {
-        self.supplies[&source]
+    fn supply(&self, listing: Listing) -> Supply {
+        self.supplies[&listing]
     }
 
     pub fn poll_interval_ms(&self) -> i64 {
@@ -339,7 +342,7 @@ impl Engine {
             return;
         }
         for (key, instrument) in &wanted {
-            if self.supply(instrument.source) == Supply::None && !self.known.contains_key(key) {
+            if self.supply(instrument.listing()) == Supply::None && !self.known.contains_key(key) {
                 self.publish(
                     key,
                     WatchlistQuote::unsupported(Some(
@@ -420,7 +423,7 @@ impl Engine {
     fn sync_streams(&mut self, wanted: &BTreeMap<String, InstrumentId>, now: i64) {
         let mut streams: HashMap<DataSource, HashMap<VenueSymbol, String>> = HashMap::new();
         for (key, instrument) in wanted {
-            if self.supply(instrument.source) == Supply::Streamed {
+            if self.supply(instrument.listing()) == Supply::Streamed {
                 streams
                     .entry(instrument.source)
                     .or_default()
@@ -438,7 +441,7 @@ impl Engine {
         self.wanted()
             .into_iter()
             .filter(|(key, instrument)| {
-                self.supply(instrument.source) == Supply::Pools
+                self.supply(instrument.listing()) == Supply::Pools
                     && !self.chains.contains_key(key)
                     && !self.unresolved_chains.contains(key)
             })
@@ -473,8 +476,11 @@ impl Engine {
         if self.rejected.get(key).is_some_and(|until| *until > now) {
             return false;
         }
-        match self.supply(instrument.source) {
+        match self.supply(instrument.listing()) {
             Supply::None => false,
+            // Reading what is kept costs the provider nothing, and the read is what has the venue
+            // download what it lacks: ticks don't stand in for it.
+            Supply::Streamed if instrument.source.answers_from_kept_prices() => true,
             Supply::Streamed => {
                 // The socket supplies prices; REST fills a product it has not answered, and
                 // refreshes one it has gone quiet on, so a thin market's price never ages.
@@ -585,10 +591,10 @@ impl Engine {
 
         for (key, request) in &planned.requests {
             if let Some(quote) = outcome.quotes.get(request.symbol.as_str()) {
-                let quote = self.with_stream_reference(source, key, *quote, now);
+                let quote = self.with_stream_reference(planned.listing, key, *quote, now);
                 updates.insert(
                     key.clone(),
-                    WatchlistQuote::from_source(source, &quote, now),
+                    WatchlistQuote::from_source((request.symbol.as_str(), source), &quote, now),
                 );
                 self.received.insert(key.clone(), now);
                 self.rejected.remove(key);
@@ -631,12 +637,12 @@ impl Engine {
     /// none and that tick is recent enough to still say what a day ago was.
     fn with_stream_reference(
         &self,
-        source: DataSource,
+        listing: Listing,
         key: &str,
         quote: SourceQuote,
         now: i64,
     ) -> SourceQuote {
-        if quote.previous_day_price.is_some() || self.supply(source) != Supply::Streamed {
+        if quote.previous_day_price.is_some() || self.supply(listing) != Supply::Streamed {
             return quote;
         }
         let reference = self
@@ -678,7 +684,9 @@ impl Engine {
             else {
                 continue;
             };
-            if evaluate_freshness(source, *confirmed, now) == Freshness::Stale {
+            let confirmed = confirmed_ms(source, quote.timestamp_ms, *confirmed);
+            let symbol = key.split_once(':').map_or("", |(_, symbol)| symbol);
+            if evaluate_freshness((symbol, source), confirmed, now) == Freshness::Stale {
                 updates.insert(key.clone(), quote.with_freshness(Freshness::Stale));
             }
         }
@@ -717,7 +725,7 @@ impl Engine {
             }
             latest.insert(
                 key.clone(),
-                WatchlistQuote::from_source(tick.source, &tick.quote, now),
+                WatchlistQuote::from_source((&tick.product_id, tick.source), &tick.quote, now),
             );
             heard.insert(tick.source);
         }
@@ -972,8 +980,8 @@ mod tests {
     }
 
     impl QuoteProvider for FakeProvider {
-        fn supply(&self, source: DataSource) -> Supply {
-            Supply::of(self.venues.venue(source))
+        fn supply(&self, listing: Listing) -> Supply {
+            Supply::of(self.venues.venue(listing.source), listing.market)
         }
 
         fn quotes(
@@ -1929,6 +1937,21 @@ mod tests {
         // ...until it has been quiet for 30 s, when REST refreshes it.
         round(&engine, &provider, T0 + 37_000);
         assert_eq!(provider.calls().len(), 2);
+    }
+
+    #[test]
+    fn a_source_that_answers_from_kept_prices_is_asked_however_often_its_socket_ticks() {
+        let (engine, _book, _provider) = setup();
+        let eurusd = id(DataSource::Tiingo, "eurusd");
+        lock(&engine).update(1, vec![eurusd], true, T0);
+        for second in [5, 10, 15] {
+            let now = T0 + second * 1_000;
+            let mut ticked = tick("eurusd", 1.1, None);
+            ticked.source = DataSource::Tiingo;
+            lock(&engine).receive_ticks(vec![ticked], now);
+            let plan = lock(&engine).plan(now);
+            assert_eq!(plan.len(), 1, "at {second} s");
+        }
     }
 
     #[test]

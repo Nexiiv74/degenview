@@ -18,7 +18,7 @@ use super::catalog::Catalog;
 use super::ports::clock::Clock;
 use super::ports::context::MarketContext;
 use super::ports::credentials::Credentials;
-use super::ports::http::Http;
+use super::ports::http::{Http, Pace};
 use super::venue::Venue;
 use super::venue::candles::Candles;
 use super::venue::info::{Caching, VenueInfo};
@@ -48,7 +48,13 @@ impl Alpaca {
             http: context.http.clone(),
             clock: context.clock.clone(),
             credentials: context.credentials.clone(),
-            catalog: Catalog::new(Listing::spot(DataSource::Alpaca), "catalog_alpaca", context),
+            // `_v2`: the list keeps each asset's exchange now; one cached without it would show
+            // none for up to a day.
+            catalog: Catalog::new(
+                Listing::spot(DataSource::Alpaca),
+                "catalog_alpaca_v2",
+                context,
+            ),
             extended: Mutex::default(),
         }
     }
@@ -57,7 +63,8 @@ impl Alpaca {
 static INFO: VenueInfo = VenueInfo {
     id: DataSource::Alpaca,
     caching: Caching::Always(Duration::ZERO),
-    pace: None,
+    // The lane of its candle requests; each says itself whether it waits (`klines`).
+    pace: Some(Pace::Alpaca { waits: true }),
 };
 
 impl Venue for Alpaca {

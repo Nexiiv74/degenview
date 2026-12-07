@@ -19,6 +19,7 @@
 use crate::i18n::{tr, tr_c};
 use crate::model::chart::events::EventMarkers;
 use crate::model::chart::kind::{LineDash, Rgba};
+use crate::model::chart::viewport::BarWidths;
 use crate::model::pine::instance::PaneLayout;
 use serde::{Deserialize, Serialize};
 
@@ -147,9 +148,11 @@ pub struct WatermarkAppearance {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScaleTextSize {
-    #[default]
     Pt10,
     Pt11,
+    /// The default: the app's font is proportional, and set smaller than this it is crowded on a
+    /// display of one pixel per point.
+    #[default]
     Pt12,
     Pt13,
     Pt14,
@@ -326,6 +329,95 @@ pub struct ChartCanvas {
     /// same reason.
     #[serde(skip_serializing_if = "is_default_events")]
     pub events: EventMarkers,
+    /// What the status line and the indicator legend write. Written only when changed.
+    #[serde(skip_serializing_if = "StatusLine::is_default")]
+    pub status_line: StatusLine,
+}
+
+/// TradingView's status-line switches, beside "Chart values" (`ohlc_readout`).
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct StatusLine {
+    /// The bar's change beside the chart's title.
+    pub bar_change: bool,
+    /// The indicators' names in the legend, and with them their inputs ([`StatusItem::parent`]).
+    pub titles: bool,
+    pub inputs: bool,
+    pub values: bool,
+}
+
+impl Default for StatusLine {
+    fn default() -> Self {
+        Self {
+            bar_change: true,
+            titles: true,
+            inputs: true,
+            values: true,
+        }
+    }
+}
+
+impl StatusLine {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// One status-line switch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StatusItem {
+    ChartValues,
+    BarChange,
+    Titles,
+    Inputs,
+    Values,
+}
+
+impl StatusItem {
+    /// The switch this one is nested under: as on TradingView, inputs go with the names.
+    pub fn parent(self) -> Option<StatusItem> {
+        match self {
+            StatusItem::Inputs => Some(StatusItem::Titles),
+            StatusItem::ChartValues
+            | StatusItem::BarChange
+            | StatusItem::Titles
+            | StatusItem::Values => None,
+        }
+    }
+}
+
+impl ChartCanvas {
+    /// Whether `item` can have an effect: a nested switch needs the one above it on.
+    pub fn applies(&self, item: StatusItem) -> bool {
+        item.parent().is_none_or(|parent| self.writes(parent))
+    }
+
+    /// Whether the legend writes `item`: its switch is on and it applies.
+    pub fn writes(&self, item: StatusItem) -> bool {
+        self.shows(item) && self.applies(item)
+    }
+
+    /// Whether `item` is on.
+    pub fn shows(&self, item: StatusItem) -> bool {
+        match item {
+            StatusItem::ChartValues => self.ohlc_readout,
+            StatusItem::BarChange => self.status_line.bar_change,
+            StatusItem::Titles => self.status_line.titles,
+            StatusItem::Inputs => self.status_line.inputs,
+            StatusItem::Values => self.status_line.values,
+        }
+    }
+
+    pub fn toggle(&mut self, item: StatusItem) {
+        let switch = match item {
+            StatusItem::ChartValues => &mut self.ohlc_readout,
+            StatusItem::BarChange => &mut self.status_line.bar_change,
+            StatusItem::Titles => &mut self.status_line.titles,
+            StatusItem::Inputs => &mut self.status_line.inputs,
+            StatusItem::Values => &mut self.status_line.values,
+        };
+        *switch = !*switch;
+    }
 }
 
 fn is_default_events(events: &EventMarkers) -> bool {
@@ -352,6 +444,7 @@ impl Default for ChartCanvas {
             ohlc_readout: true,
             bar_countdown: true,
             events: EventMarkers::default(),
+            status_line: StatusLine::default(),
         }
     }
 }
@@ -368,107 +461,7 @@ impl ChartCanvas {
     }
 }
 
-// MARK: Price ticks
-
-/// The prices a scale labels, which the horizontal grid is drawn at too: one list, so a grid line
-/// can never sit away from its label.
-///
-/// `minimum..=maximum` is the scale's range; `max_count` is how many fit at the label spacing.
-/// A linear scale gets multiples of a "nice" step (1, 2, 2.5 or 5 × a power of ten). A
-/// logarithmic one gets 1/2/5 × a power of ten, thinned until they fit, or the same linear
-/// multiples while the range is too narrow for decades to mean anything.
-pub fn price_ticks(minimum: f64, maximum: f64, logarithmic: bool, max_count: usize) -> Vec<f64> {
-    if !(minimum.is_finite() && maximum.is_finite()) || minimum >= maximum || max_count == 0 {
-        return Vec::new();
-    }
-    let max_count = max_count.min(MAX_TICKS);
-    if logarithmic && minimum > 0.0 && maximum / minimum >= 3.0 {
-        return logarithmic_ticks(minimum, maximum, max_count);
-    }
-    let step = nice_step((maximum - minimum) / max_count as f64);
-    if !(step.is_finite() && step > 0.0) {
-        return Vec::new();
-    }
-    let ticks = multiples(minimum, maximum, step);
-    // A scale that has room for two labels never gets one: halve the step once.
-    if ticks.len() < 2 && max_count >= 2 {
-        let finer = multiples(minimum, maximum, step / 2.0);
-        if finer.len() > ticks.len() {
-            return finer;
-        }
-    }
-    ticks
-}
-
-/// The multiples of `step` inside `minimum..=maximum`.
-fn multiples(minimum: f64, maximum: f64, step: f64) -> Vec<f64> {
-    let first = (minimum / step).ceil();
-    let last = (maximum / step).floor();
-    if !(first.is_finite() && last.is_finite()) || last - first > MAX_TICKS as f64 {
-        return Vec::new();
-    }
-    (first as i64..=last as i64)
-        .map(|index| index as f64 * step)
-        .collect()
-}
-
-const MAX_TICKS: usize = 40;
-
-/// The smallest 1, 2, 2.5 or 5 × 10ⁿ that is at least `raw`.
-fn nice_step(raw: f64) -> f64 {
-    if !(raw.is_finite() && raw > 0.0) {
-        return f64::NAN;
-    }
-    let magnitude = 10f64.powf(raw.log10().floor());
-    [1.0, 2.0, 2.5, 5.0, 10.0]
-        .into_iter()
-        .map(|mantissa| mantissa * magnitude)
-        .find(|step| *step >= raw * (1.0 - 1e-9))
-        .unwrap_or(10.0 * magnitude)
-}
-
-fn logarithmic_ticks(minimum: f64, maximum: f64, max_count: usize) -> Vec<f64> {
-    let (low_decade, high_decade) = (
-        minimum.log10().floor() as i32,
-        maximum.log10().ceil() as i32,
-    );
-    // The decades alone first, then ever more of them in each decade, while they still fit.
-    let ladders: [&[f64]; 4] = [
-        &[1.0],
-        &[1.0, 3.0],
-        &[1.0, 2.0, 5.0],
-        &[1.0, 2.0, 3.0, 5.0, 7.0],
-    ];
-    let mut best = Vec::new();
-    for mantissas in ladders {
-        let ticks: Vec<f64> = (low_decade..=high_decade)
-            .flat_map(|decade| mantissas.iter().map(move |m| m * 10f64.powi(decade)))
-            .filter(|value| *value >= minimum && *value <= maximum)
-            .collect();
-        if ticks.len() > max_count {
-            break;
-        }
-        best = ticks;
-    }
-    if best.is_empty() {
-        // Fewer than one decade tick fits (a wide range, a tiny pane): thin the decades.
-        let decades: Vec<f64> = (low_decade..=high_decade)
-            .map(|decade| 10f64.powi(decade))
-            .filter(|value| *value >= minimum && *value <= maximum)
-            .collect();
-        let stride = decades.len().div_ceil(max_count.max(1)).max(1);
-        best = decades.into_iter().step_by(stride).collect();
-    }
-    best
-}
-
-/// How many labels a scale of `height` points holds at `spacing` between them.
-pub fn tick_budget(height: f32, spacing: f32) -> usize {
-    if !(height.is_finite() && spacing.is_finite()) || height <= 0.0 || spacing <= 0.0 {
-        return 0;
-    }
-    ((height / spacing).floor() as usize).max(1)
-}
+// MARK: Price axis width
 
 /// Room the price axis keeps around its widest label: the label's right inset plus the margin a
 /// price tag needs on both sides.
@@ -486,42 +479,6 @@ pub fn axis_width(widest_label: f32, floor: f32, ceiling: f32) -> f32 {
     };
     let stepped = (wanted / AXIS_STEP).ceil() * AXIS_STEP;
     stepped.clamp(floor, ceiling.max(floor))
-}
-
-// MARK: Time ticks
-
-/// Which of the `len` shown bars carry a time label and a vertical grid line: every `step`-th bar
-/// counted from the first bar of the whole series (`first_shown` is the index of the first shown
-/// bar), so a label stays on its bar while the chart pans instead of sliding to another one.
-/// `label_width` is how wide one label is drawn, in points.
-pub fn time_ticks(first_shown: usize, len: usize, slot_width: f32, label_width: f32) -> Vec<usize> {
-    let step = time_tick_step(slot_width, label_width);
-    (0..len)
-        .filter(|index| (first_shown + index).is_multiple_of(step))
-        .collect()
-}
-
-/// The least room between two time labels' centres, in points.
-const TIME_LABEL_SPACING: f32 = 100.0;
-/// The least gap between two time labels, in points.
-const TIME_LABEL_GAP: f32 = 16.0;
-
-/// A label about every 100 points, however many bars share them (a price-based chart may show a
-/// dozen bars across the plot), or further apart when labels `label_width` wide would not leave
-/// a gap between them: a large axis font, or a picture's larger text.
-pub fn time_tick_step(slot_width: f32, label_width: f32) -> usize {
-    let slot = if slot_width.is_finite() {
-        slot_width.max(1.0)
-    } else {
-        1.0
-    };
-    let label = if label_width.is_finite() {
-        label_width.max(0.0)
-    } else {
-        0.0
-    };
-    let spacing = TIME_LABEL_SPACING.max(label + TIME_LABEL_GAP);
-    ((spacing / slot).ceil() as usize).clamp(1, 1_000_000)
 }
 
 // MARK: Price range
@@ -618,6 +575,8 @@ pub struct Window {
     pub lead: f32,
     /// All the slots of the plot.
     pub slots: usize,
+    /// Empty slots past the newest bar that reach into the plot, a partly shown one included.
+    pub ahead: usize,
 }
 
 impl Window {
@@ -632,7 +591,22 @@ fn snapped(value: f64) -> f64 {
     (value * 1e6).round() / 1e6
 }
 
+/// [`visible_window_of`] over even slots.
+#[cfg(test)]
 pub fn visible_window(len: usize, visible: usize, right_offset: f64, reserved: usize) -> Window {
+    visible_window_of(len, visible, right_offset, reserved, None)
+}
+
+/// The bars a plot of `visible + reserved` slots shows, scrolled `right_offset` back. Over slots
+/// that may be uneven the plot holds that many units, however many bars that is. `lead` stays in
+/// slot coordinates, so `start - lead` is the coordinate on the plot's left edge either way.
+pub fn visible_window_of(
+    len: usize,
+    visible: usize,
+    right_offset: f64,
+    reserved: usize,
+    widths: Option<&BarWidths>,
+) -> Window {
     let slots = visible.saturating_add(reserved).max(1);
     let offset = if right_offset.is_finite() {
         right_offset
@@ -641,7 +615,10 @@ pub fn visible_window(len: usize, visible: usize, right_offset: f64, reserved: u
     };
     // The slot edge the plot's right side lies on, in bars from the first.
     let edge = snapped((len as f64) + reserved as f64 - offset).max(0.0);
-    let first = snapped(edge - slots as f64);
+    let first = match widths {
+        None => snapped(edge - slots as f64),
+        Some(widths) => snapped(widths.slot_at(widths.units_at(edge) - slots as f64)),
+    };
     let start = (first.floor().max(0.0) as usize).min(len);
     let end = (edge.ceil() as usize).min(len).max(start);
     Window {
@@ -649,6 +626,8 @@ pub fn visible_window(len: usize, visible: usize, right_offset: f64, reserved: u
         end,
         lead: (start as f64 - first) as f32,
         slots,
+        // A sliver of a slot (float noise from the offset) is not a slot.
+        ahead: (edge - len as f64 - 1e-3).ceil().max(0.0) as usize,
     }
 }
 

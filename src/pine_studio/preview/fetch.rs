@@ -67,21 +67,18 @@ impl PreviewState {
             return;
         }
         let instrument = self.instrument();
-        let Some(plan) = instrument.listing().plan(self.timeframe) else {
+        let symbol = instrument.venue_symbol();
+        let Some(plan) = symbol.plan(self.timeframe) else {
             return;
         };
         let base = plan.base();
+        let grid = symbol.grid();
         if self.live_feed.is_none() {
             let Some(stream) = service::for_source(instrument.source).candle_stream() else {
                 return;
             };
-            self.live_feed = LiveFeed::connect(
-                stream,
-                instrument.listing(),
-                vec![instrument.venue_symbol()],
-                base,
-                ctx.into(),
-            );
+            self.live_feed =
+                LiveFeed::connect(stream, instrument.listing(), vec![symbol], base, ctx.into());
         }
         let Some(feed) = &self.live_feed else { return };
         let updates = feed.inbox.drain();
@@ -92,7 +89,7 @@ impl PreviewState {
         for (_, candle) in updates {
             if let Some(open_time) =
                 self.live_fold
-                    .apply(self.timeframe, base, &mut candles, candle)
+                    .apply(grid, self.timeframe, base, &mut candles, candle)
             {
                 self.live_mark = Some(LiveMark::new(open_time, Instant::now()));
             }
@@ -119,7 +116,9 @@ impl PreviewState {
                         .last_fetch
                         .zip(self.live_mark)
                         .map(|(at, mark)| mark.for_refresh(at));
+                    let grid = source.market_grid(&self.market.ticker);
                     let candles = self.live_fold.merge_fetched(
+                        grid,
                         self.timeframe,
                         fresh.candles,
                         fresh.bars,

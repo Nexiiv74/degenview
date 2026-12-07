@@ -1,5 +1,5 @@
 //! A source and which of its markets: what decides the candle lengths, the stream and the request
-//! a market is served by. Only Binance lists perpetuals; every other source is spot.
+//! a market is served by. Binance, Bybit, Bitget and Hyperliquid list perpetuals; every other source is spot.
 
 use crate::exchange::Market;
 use crate::market::bucket::FoldPlan;
@@ -28,6 +28,10 @@ impl Listing {
         continuous_seconds: true,
         ..Self::BINANCE_PERPETUAL
     };
+
+    pub const BYBIT_PERPETUAL: Self = Self::new(DataSource::Bybit, Market::Perpetual);
+
+    pub const BITGET_PERPETUAL: Self = Self::new(DataSource::Bitget, Market::Perpetual);
 
     pub const fn new(source: DataSource, market: Market) -> Self {
         Self {
@@ -76,6 +80,17 @@ mod tests {
     use crate::InstrumentId;
 
     #[test]
+    fn other_perpetual_venues_keep_their_own_listings() {
+        for (source, expected) in [
+            (DataSource::Bybit, Listing::BYBIT_PERPETUAL),
+            (DataSource::Bitget, Listing::BITGET_PERPETUAL),
+        ] {
+            let listing = InstrumentId::new(source, "BTCUSDT.P").listing();
+            assert_eq!(listing, expected);
+        }
+    }
+
+    #[test]
     fn seconds_are_available_on_spot_and_the_supported_perpetuals() {
         let spot = InstrumentId::new(DataSource::Binance, "BTCUSDT").listing();
         let perp = InstrumentId::new(DataSource::Binance, "SOLUSDT.P").listing();
@@ -93,11 +108,13 @@ mod tests {
     }
 
     #[test]
-    fn only_binance_reads_the_perpetual_suffix() {
+    fn only_the_venues_with_perpetuals_read_a_symbol_as_one() {
         for source in DataSource::ALL {
             let listing = InstrumentId::new(source, "BTCUSDT.P").listing();
             let expected = match source {
-                DataSource::Binance => Market::Perpetual,
+                DataSource::Binance | DataSource::Bybit | DataSource::Bitget => Market::Perpetual,
+                // Hyperliquid reads no suffix: any name that is not a spot pair's is a perpetual.
+                DataSource::Hyperliquid => Market::Perpetual,
                 _ => Market::Spot,
             };
             assert_eq!(listing.market, expected, "{source:?}");

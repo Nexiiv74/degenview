@@ -19,6 +19,7 @@ use crate::host::tradingview::offer::ImportOffer;
 use crate::host::update::{Phase, UpdateHost, UpdateView};
 use crate::i18n::tr;
 use crate::model::alert::{AlertRuntimeCommand, AlertRuntimeCommandPayload};
+use crate::model::tab::saved_window::WindowState;
 use crate::model::tab::windows::WindowId;
 use crate::native_bridge;
 use crate::service::alert::background_service::BackgroundAlertService;
@@ -52,7 +53,7 @@ pub(super) fn raise_viewport(ctx: &egui::Context, viewport: egui::ViewportId) {
 /// another frame, so sending the same title each frame kept the app repainting at the display's
 /// rate for as long as a window was open.
 pub(super) fn set_window_title(ctx: &egui::Context, title: String) {
-    let remembered = egui::Id::new(("window_title", ctx.viewport_id()));
+    let remembered = egui::Id::unique(("window_title", ctx.viewport_id()));
     let unchanged = ctx.data(|data| data.get_temp::<String>(remembered).as_ref() == Some(&title));
     if !unchanged {
         ctx.data_mut(|data| data.insert_temp(remembered, title.clone()));
@@ -163,19 +164,32 @@ fn show_window(
             .show(ui)
         })
         .inner;
-    let (outer, inner, transient) = ui.input(|input| {
+    let (outer, inner, state) = ui.input(|input| {
         let viewport = input.viewport();
-        let transient =
-            [viewport.minimized, viewport.maximized, viewport.fullscreen].contains(&Some(true));
-        (viewport.outer_rect, viewport.inner_rect, transient)
+        let state = if viewport.minimized == Some(true) {
+            WindowState::Minimized
+        } else if viewport.fullscreen == Some(true) {
+            WindowState::Fullscreen
+        } else if viewport.maximized == Some(true) {
+            WindowState::Maximized
+        } else {
+            WindowState::Normal
+        };
+        (viewport.outer_rect, viewport.inner_rect, state)
     });
+    env.tabs.windows().publish_view(
+        window_id,
+        outer.map(|outer| outer.min),
+        inner.map_or_else(|| ui.ctx().content_rect().size(), |inner| inner.size()),
+        state,
+    );
     env.tabs.windows().publish_geometry(
         window_id,
         outer,
         inner,
         output.strip,
         output.scroll,
-        transient,
+        state,
     );
 
     let mut events = output.events;
@@ -273,7 +287,7 @@ fn show_session_save_error(ctx: &egui::Context, error: &SessionSaveError) {
             "DegenView couldn\u{2019}t save which tabs are open, so they may not reopen after a restart. It keeps trying in the background."
         ),
     };
-    let dismissed = kit::notice_with(ctx, egui::Id::new("session-save-error"), &spec, |ui| {
+    let dismissed = kit::notice_with(ctx, egui::Id::unique("session-save-error"), &spec, |ui| {
         ui.add_space(10.0);
         ui.add(
             egui::Label::new(kit::text(
@@ -306,7 +320,7 @@ fn show_restart_prompt(ctx: &egui::Context, env: &WindowEnv, update: &UpdateView
     );
     let outcome = kit::alert(
         ctx,
-        egui::Id::new("update-restart-prompt"),
+        egui::Id::unique("update-restart-prompt"),
         &kit::Alert {
             icon: Icon::Cycle,
             tint: kit::ORANGE,

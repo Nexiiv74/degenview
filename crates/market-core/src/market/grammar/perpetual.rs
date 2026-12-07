@@ -1,12 +1,17 @@
-//! Binance writes base and quote together, `BTCUSDT`, and shares one namespace between its two
-//! markets: `BTCUSDT` is the spot pair and `BTCUSDT.P` the USDⓈ-M perpetual of it. The suffix is
-//! read and written here and nowhere else. A bare asset is quoted in USDT.
+//! Binance, Bybit and Bitget write base and quote together, `BTCUSDT`, and share one namespace
+//! between their two markets: `BTCUSDT` is the spot pair and `BTCUSDT.P` the linear perpetual of it. The
+//! suffix is read and written here and nowhere else. A bare asset is quoted in USDT.
 
 use super::joined::{quoted_in_usdt, requoted_pair, split_binance_pair};
 use super::{SymbolGrammar, head_of};
 use crate::exchange::Market;
 
-pub struct Grammar;
+pub struct Grammar {
+    /// Whether releases that quoted ids in USDT again saved keys of this venue. Only those keys
+    /// are read back as the pair's: on a venue added since, a key that looks requoted is a
+    /// market of its own (Bitget's `BGSOLUSDT` is BGSOL/USDT).
+    pub(super) requoted: bool,
+}
 
 impl SymbolGrammar for Grammar {
     fn id(&self, symbol: &str) -> String {
@@ -46,13 +51,13 @@ impl SymbolGrammar for Grammar {
     }
 
     fn requoted_pair<'a>(&self, symbol: &'a str) -> Option<&'a str> {
-        requoted_pair(symbol)
+        requoted_pair(symbol).filter(|_| self.requoted)
     }
 }
 
 const PERPETUAL_SUFFIX: &str = ".P";
 
-/// The pair `symbol` names, as Binance's APIs spell it when `symbol` is an id, and which of
+/// The pair `symbol` names, as the venue's APIs spell it when `symbol` is an id, and which of
 /// its two markets.
 pub fn split_market(symbol: &str) -> (&str, Market) {
     let split = symbol.len().checked_sub(PERPETUAL_SUFFIX.len());

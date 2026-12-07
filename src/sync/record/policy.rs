@@ -342,6 +342,8 @@ mod tests {
             "session.next_id",
             // About the TradingView data on this computer.
             "tradingview.offered",
+            // What the animation costs depends on this computer's graphics.
+            "newTab.animationPaused",
             "pineStudio.layout",
             "pineLogs.prefs",
             "scriptDebug.state",
@@ -349,6 +351,8 @@ mod tests {
             "ai.prefs",
             // The proxy of this Mac's own network (its password is in the Keychain).
             "net.proxy",
+            // Whether this computer downloads Tiingo's history, which it keeps itself.
+            "tiingo.backgroundFill",
             // Their prompts about their own scripts, and the model's replies.
             "ai.history",
             "scriptPreview.market",
@@ -380,6 +384,8 @@ mod tests {
             "language",
             // Where the favorite drawing tools' bar sits suits this screen, not another Mac's.
             "drawing.favoritesBar",
+            // The last window's frame names this Mac's displays.
+            "window.frame",
         ] {
             assert_eq!(setting_policy(key), SettingPolicy::Local, "{key}");
         }

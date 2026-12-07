@@ -874,6 +874,7 @@ const VIEWS_MAY_NAME_OF_THE_MARKET: &[&[&str]] = &[
     &["degenview_market", "venue", "search", "EventStats"],
     &["degenview_market", "venue", "search", "NAME_SEPARATOR"],
     &["degenview_market", "venue", "search", "SearchResult"],
+    &["degenview_market", "venue", "search", "StockListing"],
 ];
 
 /// Whether `path` is `allowed` or something inside it (a glob counts only when it is inside).
@@ -967,6 +968,8 @@ const MARKET_CRATES_NEVER_NAME: &[(&[&str], &str)] = &[
 /// `Cargo.toml`: plain data formats and error derives, and for the venues the pure types. A network, async, drawing
 /// or i18n crate is added to the app, behind a port, never here.
 const MARKET_CRATE_DEPENDENCIES: &[(&str, &[&str])] = &[
+    // The chart's axes: pure arithmetic over a calendar, which the core already has.
+    ("chart-core", &["degenview-market-core"]),
     (
         "market",
         &["degenview-market-core", "serde", "serde_json", "thiserror"],

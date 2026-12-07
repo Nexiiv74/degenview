@@ -108,6 +108,8 @@ pub struct PineLayer<'a> {
     pub slot_width: f32,
     /// The x of the centre of visible candle slot `i` (negative or past the end allowed).
     pub x_for_index: &'a dyn Fn(i64) -> f32,
+    /// The width of the slot of visible bar `i`: wider or narrower on Volume Candles only.
+    pub width_for: &'a dyn Fn(i64) -> f32,
     /// The y of a value the script wrote (a plot, a drawing's price, `location.absolute`): a price
     /// on the chart's axis, a value of the pane's own scale in a script pane, or of the hidden
     /// scale of an overlay on `scale.none`.
@@ -357,9 +359,10 @@ impl PineLayer<'_> {
                     continue;
                 };
                 let x = self.x_at(i);
+                let half = (self.width_for)(i as i64) / 2.0;
                 let band = Rect::from_min_max(
-                    Pos2::new(x - self.slot_width / 2.0, self.plot.min.y),
-                    Pos2::new(x + self.slot_width / 2.0, self.plot.max.y),
+                    Pos2::new(x - half, self.plot.min.y),
+                    Pos2::new(x + half, self.plot.max.y),
                 );
                 mesh.add_colored_rect(band, rgba(color));
             }
@@ -484,7 +487,7 @@ impl PineLayer<'_> {
             match output.style {
                 PlotStyle::Histogram | PlotStyle::Columns => {
                     let (left, right) = if output.style == PlotStyle::Columns {
-                        snap_column(p.x, self.slot_width, ppp)
+                        snap_column(p.x, (self.width_for)(i as i64), ppp)
                     } else {
                         let half = (self.slot_width * 0.35).max(1.0) / 2.0;
                         (p.x - half, p.x + half)
@@ -581,9 +584,9 @@ impl PineLayer<'_> {
                 }
                 let columns = snap_candle(
                     x,
-                    candle_half_width(self.slot_width),
+                    candle_half_width((self.width_for)(i as i64)),
                     WICK_WIDTH,
-                    self.slot_width,
+                    (self.width_for)(i as i64),
                     ppp,
                 );
                 let rows = snap_rows(
@@ -829,7 +832,7 @@ impl PineLayer<'_> {
             stroke_path(
                 painter,
                 &[Pos2::new(self.plot.min.x, y), Pos2::new(self.plot.max.x, y)],
-                Stroke::new(1.0, rgba(line.color)),
+                Stroke::new(line.width as f32, rgba(line.color)),
                 dash_pattern(line.style),
             );
         }
@@ -1296,11 +1299,16 @@ impl PineLayer<'_> {
     // MARK: Tables
 
     /// `table.new` grids, sized to their cell text and pinned to a plot corner or edge. Tables are
-    /// never value-anchored, so callers draw them outside the series clip.
-    pub fn draw_tables(&self, painter: &Painter) {
-        for (table, layout, origin) in self.table_placements(painter) {
-            draw_table(painter, table, &layout, origin);
-        }
+    /// never value-anchored, so callers draw them outside the series clip. Returns the rect each
+    /// table took, for the chart's own controls to keep clear of.
+    pub fn draw_tables(&self, painter: &Painter) -> Vec<Rect> {
+        self.table_placements(painter)
+            .into_iter()
+            .map(|(table, layout, origin)| {
+                draw_table(painter, table, &layout, origin);
+                Rect::from_min_size(origin, layout.size())
+            })
+            .collect()
     }
 
     /// Each table that has cells, with its measured layout and the corner it is pinned at.
@@ -1835,6 +1843,7 @@ mod tests {
             margins: egui::Rangef::new(0.0, 100.0),
             slot_width: 20.0,
             x_for_index: x,
+            width_for: &|_| 20.0,
             y_for: y,
             price_y: y,
         }
@@ -1864,7 +1873,10 @@ mod tests {
         let layer = layer(&output, &candles, &x, &y);
         assert_eq!(shapes_drawn(|painter| layer.draw_foreground(painter)), 0);
         assert_eq!(shapes_drawn(|painter| layer.draw_background(painter)), 0);
-        assert_eq!(shapes_drawn(|painter| layer.draw_tables(painter)), 0);
+        assert_eq!(
+            shapes_drawn(|painter| assert!(layer.draw_tables(painter).is_empty())),
+            0
+        );
         assert!(layer.bar_color(0).is_none());
     }
 
@@ -2940,6 +2952,7 @@ mod tests {
             color: given,
             title: None,
             style: LineStyle::Dashed,
+            width: 1,
             display: DISPLAY_PANE,
         });
         let layer = layer(&output, &candles, &x, &y);
@@ -2987,6 +3000,7 @@ mod tests {
             color: 0x8080_80FF,
             title: None,
             style: LineStyle::Dashed,
+            width: 1,
             display: DISPLAY_PANE,
         });
         output.backgrounds.push(ColorOutput {
@@ -3096,6 +3110,7 @@ mod tests {
                 color: 0x8080_80FF,
                 title: None,
                 style: LineStyle::Dashed,
+                width: 1,
                 // A hidden level still bounds its band.
                 display: 0,
             });
@@ -3191,8 +3206,25 @@ mod tests {
             force_overlay: false,
         });
         let layer = layer(&output, &candles, &x, &y);
+        let mut taken = Vec::new();
+        let shapes = shapes_of(|painter| taken = layer.draw_tables(painter));
         // Background, a cell background, two texts, one separator, the frame.
-        assert!(shapes_drawn(|painter| layer.draw_tables(painter)) >= 5);
+        assert!(shapes.len() >= 5);
+        // The rect handed back is where the table stands: pinned at the corner, holding all of it.
+        let [table] = taken[..] else {
+            panic!("one rect per table, got {taken:?}");
+        };
+        let area = layer.plot.shrink(geometry::TABLE_MARGIN);
+        assert_eq!(table.right(), area.right());
+        assert_eq!(table.top(), area.top());
+        for shape in &shapes {
+            assert!(
+                table
+                    .expand(1.0)
+                    .contains_rect(shape.visual_bounding_rect()),
+                "{shape:?} drawn outside {table:?}"
+            );
+        }
     }
 
     #[test]

@@ -1,6 +1,7 @@
 use super::LiveRefresh::{Quiet, Unseen, Updated};
 use super::*;
 use crate::calendar::days_from_civil;
+use crate::market::bucket::Grid;
 use std::time::Duration;
 
 fn candle(open_time: i64, close: f64) -> Kline {
@@ -62,13 +63,27 @@ fn a_refresh_keeps_live_seconds_candles_omitted_by_the_snapshot() {
     let mut fold = LiveFold::default();
     let mut current = Vec::new();
     for time in [0, 3_000, 6_000, 9_000, 12_000] {
-        fold.apply(target, Timeframe::SECOND_1, &mut current, second(time, 1.0));
+        fold.apply(
+            Grid::Utc,
+            target,
+            Timeframe::SECOND_1,
+            &mut current,
+            second(time, 1.0),
+        );
     }
     let mut snapshot = vec![current[1].clone(), current[3].clone()];
     snapshot[1].close = 2.0;
     snapshot[1].high = 2.0;
     let bars = vec![second(9_000, 2.0)];
-    let merged = fold.merge_fetched(target, snapshot, bars, &current, Updated(12_000), 4);
+    let merged = fold.merge_fetched(
+        Grid::Utc,
+        target,
+        snapshot,
+        bars,
+        &current,
+        Updated(12_000),
+        4,
+    );
 
     assert_eq!(
         merged,
@@ -151,7 +166,13 @@ fn five_minutes() -> Timeframe {
 }
 
 fn fold_into(fold: &mut LiveFold, candles: &mut Vec<Kline>, kline: Kline) -> Option<i64> {
-    fold.apply(five_minutes(), Timeframe::MINUTE_1, candles, kline)
+    fold.apply(
+        Grid::Utc,
+        five_minutes(),
+        Timeframe::MINUTE_1,
+        candles,
+        kline,
+    )
 }
 
 #[test]
@@ -217,6 +238,7 @@ fn a_twenty_two_minute_day_ends_in_a_shorter_bucket_that_midnight_cuts() {
     let (mut fold, mut candles) = (LiveFold::default(), Vec::new());
     // 23:59 belongs to the 23:50 bucket, which closes at midnight.
     fold.apply(
+        Grid::Utc,
         target,
         Timeframe::MINUTE_1,
         &mut candles,
@@ -226,6 +248,7 @@ fn a_twenty_two_minute_day_ends_in_a_shorter_bucket_that_midnight_cuts() {
     assert_eq!(candles[0].close_time, midnight - 1);
     // 00:00 starts a bucket of its own, not a continuation of it.
     fold.apply(
+        Grid::Utc,
         target,
         Timeframe::MINUTE_1,
         &mut candles,
@@ -288,7 +311,13 @@ fn a_new_timeframe_starts_a_new_bucket() {
     fold_into(&mut fold, &mut candles, bar(0, 10.0, 2.0));
     let ten = Timeframe::parse("10m").unwrap();
     let mut other = Vec::new();
-    fold.apply(ten, Timeframe::MINUTE_1, &mut other, bar(MINUTE, 11.0, 5.0));
+    fold.apply(
+        Grid::Utc,
+        ten,
+        Timeframe::MINUTE_1,
+        &mut other,
+        bar(MINUTE, 11.0, 5.0),
+    );
     assert_eq!(
         other[0].volume, 5.0,
         "nothing of the five-minute bucket carries over"
@@ -300,12 +329,12 @@ fn a_kline_of_the_timeframe_itself_replaces_the_candle() {
     let hour = Timeframe::HOUR_1;
     let (mut fold, mut candles) = (LiveFold::default(), vec![candle(1, 10.0)]);
     assert_eq!(
-        fold.apply(hour, hour, &mut candles, candle(1, 12.0)),
+        fold.apply(Grid::Utc, hour, hour, &mut candles, candle(1, 12.0)),
         Some(1)
     );
     assert_eq!(candles, vec![candle(1, 12.0)]);
     assert_eq!(
-        fold.apply(hour, hour, &mut candles, candle(2, 13.0)),
+        fold.apply(Grid::Utc, hour, hour, &mut candles, candle(2, 13.0)),
         Some(2)
     );
     assert_eq!(candles.len(), 2);
@@ -328,7 +357,7 @@ fn merge_rest(
     candles: &[Kline],
     live: LiveRefresh,
 ) -> Vec<Kline> {
-    fold.merge_fetched(five_minutes(), fetched, bars, candles, live, 500)
+    fold.merge_fetched(Grid::Utc, five_minutes(), fetched, bars, candles, live, 500)
 }
 
 #[test]
@@ -484,6 +513,7 @@ fn live_daily_bars_cross_a_years_short_last_period() {
     let mut candles = Vec::new();
     for index in 0..9 {
         fold.apply(
+            Grid::Utc,
             three_weeks,
             Timeframe::DAY_1,
             &mut candles,
@@ -497,4 +527,27 @@ fn live_daily_bars_cross_a_years_short_last_period() {
     assert_eq!(candles[0].close, 7.0);
     assert_eq!(candles[1].close_time, day(2026, 1, 26) - 1);
     assert_eq!(candles[1].close, 9.0);
+}
+
+#[test]
+fn a_currency_pairs_live_half_hour_on_sunday_evening_is_mondays_daily_candle() {
+    const HOUR: i64 = 3_600_000;
+    // Sunday 29 Nov 2026, 22:30 UTC is 17:30 in New York (EST): Monday's trading day.
+    let sunday = days_from_civil(2026, 11, 29) * 86_400_000;
+    let rollover = sunday + 22 * HOUR;
+    let mut fold = LiveFold::default();
+    let mut candles = Vec::new();
+    let half_hour = Timeframe::parse("30m").unwrap();
+    let mut kline = candle(rollover + HOUR / 2, 1.05);
+    kline.close_time = kline.open_time + HOUR / 2 - 1;
+    let opened = fold.apply(
+        Grid::Forex,
+        Timeframe::DAY_1,
+        half_hour,
+        &mut candles,
+        kline,
+    );
+    assert_eq!(opened, Some(rollover));
+    assert_eq!(candles[0].open_time, rollover);
+    assert_eq!(candles[0].close_time, rollover + 24 * HOUR - 1);
 }

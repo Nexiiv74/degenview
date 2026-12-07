@@ -7,7 +7,7 @@ use crate::ports::clock::Clock;
 use crate::ports::context::MarketContext;
 use degenview_market_core::lock::lock;
 use degenview_market_core::market::bucket::{self, FoldPlan};
-use degenview_market_core::market::grammar::binance::continuous_seconds_pair;
+use degenview_market_core::market::grammar::perpetual::continuous_seconds_pair;
 use degenview_market_core::{Kline, Listing, Timeframe};
 use std::collections::BTreeMap;
 use std::ops::Range;
