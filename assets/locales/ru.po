@@ -3116,10 +3116,6 @@ msgstr[0] "Построить график для {count} варианта"
 msgstr[1] "Построить график для {count} вариантов"
 msgstr[2] "Построить график для {count} вариантов"
 
-#: src/ui/kit/timeframe_picker/mod.rs
-msgid "Chart {timeframe}"
-msgstr "График {timeframe}"
-
 #: src/ui/chart/card/overlay_card.rs src/ui/chart/settings/overlay.rs
 msgid "Chart's scale"
 msgstr "Шкала графика"
@@ -5729,11 +5725,6 @@ msgstr "Каждый уровень строится по обе стороны 
 msgid "Each position is closed at market."
 msgstr "Каждая позиция закрывается по рынку."
 
-#: src/ui/drawing/properties/forecast_pages.rs
-msgid "Each row's height, in steps of the chart's last printed price place."
-msgstr ""
-"Высота каждой строки в шагах последнего отображаемого знака цены на графике."
-
 #: src/pine_studio/profiler/marks.rs
 msgid ""
 "Each run is shorter than the clock can tell apart ({resolution}), so its "
@@ -7616,10 +7607,6 @@ msgstr "Сколько баров охватывает стрелка."
 msgid "How many previous lines a close has to break to turn the trend."
 msgstr ""
 "Сколько предыдущих линий должна пробить цена закрытия для разворота тренда."
-
-#: src/ui/drawing/properties/forecast_pages.rs
-msgid "How many rows the range is cut into."
-msgstr "На сколько строк разбит диапазон."
 
 #: src/ui/snapshot_studio/window/footer.rs
 msgid ""
@@ -17958,10 +17945,6 @@ msgstr "Введите сообщение; до тех пор точка ост�
 msgid "Type a ticker, a company or a pair: BTC, AAPL, ETHUSDT."
 msgstr "Введите тикер, компанию или пару: BTC, AAPL, ETHUSDT."
 
-#: src/ui/kit/timeframe_picker/mod.rs
-msgid "Type any timeframe: 22m, 3h, 2D"
-msgstr "Введите любой таймфрейм: 22m, 3h, 2D"
-
 #: src/ui/settings/sync.rs
 msgid "Type “{word}” to confirm"
 msgstr "Введите «{word}» для подтверждения"
@@ -18054,10 +18037,6 @@ msgstr "Безымянный клиент"
 #: src/service/update/install/mod.rs
 msgid "Unpacking and checking it…"
 msgstr "Распаковка и проверка…"
-
-#: src/ui/kit/timeframe_picker/unpin.rs
-msgid "Unpin"
-msgstr "Открепить"
 
 #: src/ui/paper/tables.rs src/ui/portfolio/statistics/hero.rs
 msgid "Unrealized"
@@ -19399,17 +19378,9 @@ msgstr[0] "вероятность {symbol} · {count} вариант"
 msgstr[1] "вероятность {symbol} · {count} варианта"
 msgstr[2] "вероятность {symbol} · {count} вариантов"
 
-#: src/ui/kit/timeframe_picker/mod.rs
-msgid "chart and pin"
-msgstr "закрепить"
-
 #: src/pine_studio/debug/panel/mod.rs
 msgid "chart bar {bar}"
 msgstr "бар графика {bar}"
-
-#: src/ui/kit/timeframe_picker/mod.rs
-msgid "chart it"
-msgstr "открыть"
 
 #: src/service/update/code_signature.rs
 msgid "checking the signature took too long"
@@ -19623,10 +19594,6 @@ msgstr "макс."
 #: src/ui/chart/session_stats_view/mod.rs
 msgid "min"
 msgstr "мин."
-
-#: src/ui/kit/timeframe_picker/mod.rs
-msgid "move"
-msgstr "сдвинуть"
 
 #: src/pine_studio/ai/panel.rs
 msgid "needs a key"

@@ -2843,10 +2843,6 @@ msgid "Chart {count} choice"
 msgid_plural "Chart {count} choices"
 msgstr[0] "绘制 {count} 个选项"
 
-#: src/ui/kit/timeframe_picker/mod.rs
-msgid "Chart {timeframe}"
-msgstr "应用 {timeframe}"
-
 #: src/ui/chart/card/overlay_card.rs src/ui/chart/settings/overlay.rs
 msgid "Chart's scale"
 msgstr "图表刻度"
@@ -5287,10 +5283,6 @@ msgstr "每个级别在中线两侧各画一条。"
 msgid "Each position is closed at market."
 msgstr "每个仓位都按市价平仓。"
 
-#: src/ui/drawing/properties/forecast_pages.rs
-msgid "Each row's height, in steps of the chart's last printed price place."
-msgstr "每行的高度，以图表最新显示价格的最小小数位为步长。"
-
 #: src/pine_studio/profiler/marks.rs
 msgid "Each run is shorter than the clock can tell apart ({resolution}), so its share is an estimate."
 msgstr "每次运行都短于时钟能分辨的时长（{resolution}），因此占比为估算值。"
@@ -7069,10 +7061,6 @@ msgstr "箭头跨越的K线数量。"
 #: src/ui/chart/settings/style.rs
 msgid "How many previous lines a close has to break to turn the trend."
 msgstr "收盘价需突破多少条前面的线才算趋势反转。"
-
-#: src/ui/drawing/properties/forecast_pages.rs
-msgid "How many rows the range is cut into."
-msgstr "区间划分的行数。"
 
 #: src/ui/snapshot_studio/window/footer.rs
 msgid "How much of the price axis the image shows. Drag the ruler left to zoom in, right to zoom out; double-click to reset."
@@ -16624,10 +16612,6 @@ msgstr "输入一条消息；在此之前，断点照常停止。"
 msgid "Type a ticker, a company or a pair: BTC, AAPL, ETHUSDT."
 msgstr "输入代码、公司名称或交易对：BTC、AAPL、ETHUSDT。"
 
-#: src/ui/kit/timeframe_picker/mod.rs
-msgid "Type any timeframe: 22m, 3h, 2D"
-msgstr "输入任意周期：22m、3h、2D"
-
 #: src/ui/settings/sync.rs
 msgid "Type “{word}” to confirm"
 msgstr "输入“{word}”以确认"
@@ -16720,10 +16704,6 @@ msgstr "未命名的客户端"
 #: src/service/update/install/mod.rs
 msgid "Unpacking and checking it…"
 msgstr "正在解压并检查…"
-
-#: src/ui/kit/timeframe_picker/unpin.rs
-msgid "Unpin"
-msgstr "取消固定"
 
 #: src/ui/paper/tables.rs src/ui/portfolio/statistics/hero.rs
 msgid "Unrealized"
@@ -17949,17 +17929,9 @@ msgid "chance of {symbol} · {count} choice"
 msgid_plural "chance of {symbol} · {count} choices"
 msgstr[0] "{symbol} 的概率 · {count} 个选项"
 
-#: src/ui/kit/timeframe_picker/mod.rs
-msgid "chart and pin"
-msgstr "应用并固定"
-
 #: src/pine_studio/debug/panel/mod.rs
 msgid "chart bar {bar}"
 msgstr "图表K线 {bar}"
-
-#: src/ui/kit/timeframe_picker/mod.rs
-msgid "chart it"
-msgstr "应用"
 
 #: src/service/update/code_signature.rs
 msgid "checking the signature took too long"
@@ -18162,10 +18134,6 @@ msgstr "最大"
 #: src/ui/chart/session_stats_view/mod.rs
 msgid "min"
 msgstr "最小"
-
-#: src/ui/kit/timeframe_picker/mod.rs
-msgid "move"
-msgstr "移动"
 
 #: src/pine_studio/ai/panel.rs
 msgid "needs a key"

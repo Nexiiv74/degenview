@@ -2868,10 +2868,6 @@ msgid_plural "Chart {count} choices"
 msgstr[0] "Mostrar {count} opción en gráfico"
 msgstr[1] "Mostrar {count} opciones en gráfico"
 
-#: src/ui/kit/timeframe_picker/mod.rs
-msgid "Chart {timeframe}"
-msgstr "Graficar {timeframe}"
-
 #: src/ui/chart/card/overlay_card.rs src/ui/chart/settings/overlay.rs
 msgid "Chart's scale"
 msgstr "Escala del gráfico"
@@ -5320,10 +5316,6 @@ msgstr "Cada nivel se dibuja a ambos lados de la mediana."
 msgid "Each position is closed at market."
 msgstr "Cada posición se cierra a mercado."
 
-#: src/ui/drawing/properties/forecast_pages.rs
-msgid "Each row's height, in steps of the chart's last printed price place."
-msgstr "Altura de cada fila, en pasos del último decimal de precio mostrado en el gráfico."
-
 #: src/pine_studio/profiler/marks.rs
 msgid "Each run is shorter than the clock can tell apart ({resolution}), so its share is an estimate."
 msgstr "Cada ejecución es más corta de lo que distingue el reloj ({resolution}), así que su proporción es una estimación."
@@ -7103,10 +7095,6 @@ msgstr "Cuántas barras abarca la flecha."
 #: src/ui/chart/settings/style.rs
 msgid "How many previous lines a close has to break to turn the trend."
 msgstr "Cuántas líneas anteriores debe romper un cierre para cambiar la tendencia."
-
-#: src/ui/drawing/properties/forecast_pages.rs
-msgid "How many rows the range is cut into."
-msgstr "En cuántas filas se divide el rango."
 
 #: src/ui/snapshot_studio/window/footer.rs
 msgid "How much of the price axis the image shows. Drag the ruler left to zoom in, right to zoom out; double-click to reset."
@@ -16677,10 +16665,6 @@ msgstr "Escribe un mensaje; hasta entonces el punto de interrupción se detiene 
 msgid "Type a ticker, a company or a pair: BTC, AAPL, ETHUSDT."
 msgstr "Escribe un ticker, una empresa o un par: BTC, AAPL, ETHUSDT."
 
-#: src/ui/kit/timeframe_picker/mod.rs
-msgid "Type any timeframe: 22m, 3h, 2D"
-msgstr "Escribe un marco temporal: 22m, 3h, 2D"
-
 #: src/ui/settings/sync.rs
 msgid "Type “{word}” to confirm"
 msgstr "Escribe “{word}” para confirmar"
@@ -16773,10 +16757,6 @@ msgstr "Cliente sin nombre"
 #: src/service/update/install/mod.rs
 msgid "Unpacking and checking it…"
 msgstr "Descomprimiendo y comprobando…"
-
-#: src/ui/kit/timeframe_picker/unpin.rs
-msgid "Unpin"
-msgstr "Desanclar"
 
 #: src/ui/paper/tables.rs src/ui/portfolio/statistics/hero.rs
 msgid "Unrealized"
@@ -18011,17 +17991,9 @@ msgid_plural "chance of {symbol} · {count} choices"
 msgstr[0] "probabilidad de {symbol} · {count} opción"
 msgstr[1] "probabilidad de {symbol} · {count} opciones"
 
-#: src/ui/kit/timeframe_picker/mod.rs
-msgid "chart and pin"
-msgstr "graficar y fijar"
-
 #: src/pine_studio/debug/panel/mod.rs
 msgid "chart bar {bar}"
 msgstr "barra de gráfico {bar}"
-
-#: src/ui/kit/timeframe_picker/mod.rs
-msgid "chart it"
-msgstr "graficar"
 
 #: src/service/update/code_signature.rs
 msgid "checking the signature took too long"
@@ -18226,10 +18198,6 @@ msgstr "máx"
 #: src/ui/chart/session_stats_view/mod.rs
 msgid "min"
 msgstr "mín"
-
-#: src/ui/kit/timeframe_picker/mod.rs
-msgid "move"
-msgstr "mover"
 
 #: src/pine_studio/ai/panel.rs
 msgid "needs a key"
