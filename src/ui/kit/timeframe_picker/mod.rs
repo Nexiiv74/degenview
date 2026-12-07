@@ -222,7 +222,7 @@ fn rows(
         })
         .inner;
     let beyond = scroll::Beyond::of(
-        output.state.offset().y,
+        output.state.clamped_offset().y,
         output.content_size.y,
         output.inner_rect.height(),
     );

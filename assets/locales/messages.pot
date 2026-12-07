@@ -3193,10 +3193,6 @@ msgid_plural "Chart {count} choices"
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/ui/kit/timeframe_picker/mod.rs
-msgid "Chart {timeframe}"
-msgstr ""
-
 #: src/ui/chart/card/overlay_card.rs
 #: src/ui/chart/settings/overlay.rs
 msgid "Chart's scale"
@@ -6013,10 +6009,6 @@ msgstr ""
 msgid "Each position is closed at market."
 msgstr ""
 
-#: src/ui/drawing/properties/forecast_pages.rs
-msgid "Each row's height, in steps of the chart's last printed price place."
-msgstr ""
-
 #: src/pine_studio/profiler/marks.rs
 msgid ""
 "Each run is shorter than the clock can tell apart ({resolution}), so its share"
@@ -8055,10 +8047,6 @@ msgstr ""
 
 #: src/ui/chart/settings/style.rs
 msgid "How many previous lines a close has to break to turn the trend."
-msgstr ""
-
-#: src/ui/drawing/properties/forecast_pages.rs
-msgid "How many rows the range is cut into."
 msgstr ""
 
 #: src/ui/snapshot_studio/window/footer.rs
@@ -19047,10 +19035,6 @@ msgstr ""
 msgid "Type an index name or ticker: US500, DE30, JP225."
 msgstr ""
 
-#: src/ui/kit/timeframe_picker/mod.rs
-msgid "Type any timeframe: 22m, 3h, 2D"
-msgstr ""
-
 #: src/ui/settings/sync.rs
 msgid "Type “{word}” to confirm"
 msgstr ""
@@ -19139,10 +19123,6 @@ msgstr ""
 
 #: src/service/update/install/mod.rs
 msgid "Unpacking and checking it…"
-msgstr ""
-
-#: src/ui/kit/timeframe_picker/unpin.rs
-msgid "Unpin"
 msgstr ""
 
 #: src/ui/paper/tables.rs
@@ -20482,16 +20462,8 @@ msgid_plural "chance of {symbol} · {count} choices"
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/ui/kit/timeframe_picker/mod.rs
-msgid "chart and pin"
-msgstr ""
-
 #: src/pine_studio/debug/panel/mod.rs
 msgid "chart bar {bar}"
-msgstr ""
-
-#: src/ui/kit/timeframe_picker/mod.rs
-msgid "chart it"
 msgstr ""
 
 #: src/service/update/code_signature.rs
@@ -20700,10 +20672,6 @@ msgstr ""
 
 #: src/ui/chart/session_stats_view/mod.rs
 msgid "min"
-msgstr ""
-
-#: src/ui/kit/timeframe_picker/mod.rs
-msgid "move"
 msgstr ""
 
 #: src/pine_studio/ai/panel.rs

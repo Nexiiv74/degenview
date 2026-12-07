@@ -603,8 +603,11 @@ impl ChartRuns {
             .parked
             .take()
             .filter(|parked| parked.series == chart.series);
-        let mut old = std::mem::take(&mut self.runs);
-        old.retain(|_, run| run.requested_bars.len() <= MAX_PARKED_BARS);
+        // Runs too large to park still hand their request series to their successors.
+        let old: HashMap<_, _> = self
+            .runs
+            .extract_if(|_, run| run.requested_bars.len() <= MAX_PARKED_BARS)
+            .collect();
         if !old.is_empty() {
             self.parked = Some(ParkedSeries {
                 series: previous,
@@ -612,9 +615,8 @@ impl ChartRuns {
                 at: Instant::now(),
             });
         }
-        if let Some(returning) = returning {
-            self.runs = returning.runs;
-            for run in self.runs.values_mut() {
+        if let Some(mut returning) = returning {
+            for run in returning.runs.values_mut() {
                 if !same_bars(&run.requested_bars, chart.bars) {
                     run.output = None;
                     run.last_valid = None;
@@ -624,6 +626,7 @@ impl ChartRuns {
                     run.generation = run.generation.wrapping_add(1);
                 }
             }
+            self.runs.extend(returning.runs);
         }
     }
 
