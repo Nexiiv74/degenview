@@ -294,10 +294,7 @@ impl Engine {
 
     pub fn provider_health(&self) -> Vec<AlertProviderHealth> {
         let wanted = self.wanted();
-        let mut listings: Vec<Listing> = wanted
-            .values()
-            .map(|id| Listing::new(id.source, id.market()))
-            .collect();
+        let mut listings: Vec<Listing> = wanted.values().map(quote_listing).collect();
         listings.sort_by_key(|listing| listing_order(*listing));
         listings.dedup();
         listings
@@ -305,7 +302,7 @@ impl Engine {
             .map(|listing| {
                 let state = self.sources.get(&listing).cloned().unwrap_or_default();
                 let has_data_gap = wanted.iter().any(|(key, instrument)| {
-                    Listing::new(instrument.source, instrument.market()) == listing
+                    quote_listing(instrument) == listing
                         && self
                             .known
                             .get(key)
@@ -342,7 +339,9 @@ impl Engine {
             return;
         }
         for (key, instrument) in &wanted {
-            if self.supply(instrument.listing()) == Supply::None && !self.known.contains_key(key) {
+            if self.supply(quote_listing(instrument)) == Supply::None
+                && !self.known.contains_key(key)
+            {
                 self.publish(
                     key,
                     WatchlistQuote::unsupported(Some(
@@ -423,7 +422,7 @@ impl Engine {
     fn sync_streams(&mut self, wanted: &BTreeMap<String, InstrumentId>, now: i64) {
         let mut streams: HashMap<DataSource, HashMap<VenueSymbol, String>> = HashMap::new();
         for (key, instrument) in wanted {
-            if self.supply(instrument.listing()) == Supply::Streamed {
+            if self.supply(quote_listing(instrument)) == Supply::Streamed {
                 streams
                     .entry(instrument.source)
                     .or_default()
@@ -441,7 +440,7 @@ impl Engine {
         self.wanted()
             .into_iter()
             .filter(|(key, instrument)| {
-                self.supply(instrument.listing()) == Supply::Pools
+                self.supply(quote_listing(instrument)) == Supply::Pools
                     && !self.chains.contains_key(key)
                     && !self.unresolved_chains.contains(key)
             })
@@ -476,7 +475,7 @@ impl Engine {
         if self.rejected.get(key).is_some_and(|until| *until > now) {
             return false;
         }
-        match self.supply(instrument.listing()) {
+        match self.supply(quote_listing(instrument)) {
             Supply::None => false,
             // Reading what is kept costs the provider nothing, and the read is what has the venue
             // download what it lacks: ticks don't stand in for it.
@@ -515,7 +514,7 @@ impl Engine {
             if !self.is_polled(key, instrument, now) {
                 continue;
             }
-            let listing = Listing::new(instrument.source, instrument.market());
+            let listing = quote_listing(instrument);
             let request = QuoteRequest {
                 symbol: instrument.venue_symbol(),
                 chain: self.chains.get(key).cloned(),
@@ -744,6 +743,11 @@ impl Engine {
         }
         self.book.apply(latest);
     }
+}
+
+/// Quote capabilities, requests and backoff are shared by all symbols of a venue's market.
+fn quote_listing(instrument: &InstrumentId) -> Listing {
+    Listing::new(instrument.source, instrument.market())
 }
 
 /// A stable order for listings: by source, a spot market before its perpetuals.
@@ -1139,6 +1143,37 @@ mod tests {
             Some(100.0),
             "price/previous-1 with previous = price/2"
         );
+    }
+
+    #[test]
+    fn perpetual_watchlist_quotes_share_one_batch_across_candle_capabilities() {
+        let (engine, book, provider) = setup();
+        let instruments = [
+            id(DataSource::Binance, "BTCUSDT.P"),
+            id(DataSource::Binance, "ETHUSDT.P"),
+            id(DataSource::Binance, "XRPUSDT.P"),
+        ];
+        for (index, instrument) in instruments.iter().enumerate() {
+            provider.price(&instrument.symbol, 100.0 + index as f64);
+        }
+
+        lock(&engine).update_leased(1, instruments.to_vec(), true, T0);
+        round(&engine, &provider, T0);
+
+        assert_eq!(
+            provider.calls(),
+            [(
+                DataSource::Binance,
+                instruments.iter().map(|id| id.symbol.clone()).collect()
+            )]
+        );
+        for (index, instrument) in instruments.iter().enumerate() {
+            assert_eq!(last(&book, instrument), Some(100.0 + index as f64));
+        }
+        let health = lock(&engine).provider_health();
+        assert_eq!(health.len(), 1);
+        assert_eq!(health[0].market, Market::Perpetual);
+        assert!(!health[0].has_data_gap);
     }
 
     /// The real venues on the fake ports, asked as the engine's provider.
