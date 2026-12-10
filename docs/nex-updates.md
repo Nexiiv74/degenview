@@ -53,8 +53,11 @@ Use a tag of the form `nex-v<version>` where `<version>` is the exact
 `[package]` version in the commit's `Cargo.toml`. Push only that tag to the
 fork. GitHub must report the tag's signature as verified for the address above.
 
-The **Nex Windows release** workflow checks the tag and fork settings, repeats
-the tests and isolated launch, and publishes the tested ZIP and notes together.
+The **Nex Windows release** workflow checks the tag, repeats the tests and
+isolated launch on a clean Windows runner, and publishes the tested ZIP and
+notes together. Enable release immutability in the fork before publishing.
+The workflow verifies that GitHub locked the published release and the app
+skips releases that GitHub reports as mutable.
 A tag push is the release approval. If the run failed after it created a draft
 release, inspect that draft before retrying. You can dispatch the workflow from
 `main` for an existing signed tag.
