@@ -24787,7 +24787,3 @@ msgstr ""
 #: src/ui/drawing/properties/forecast_pages.rs
 msgid "Target number of rows."
 msgstr ""
-
-#: src/ui/settings/about.rs
-msgid "Install Nex updates when I quit"
-msgstr ""
