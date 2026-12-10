@@ -149,7 +149,7 @@ def propose(tag, commit, tag_object, base, expected_tree):
             "--body",
             f"Upstream tag: {tag} ({commit})\n\n"
             f"Tested merge tree: {expected_tree}\n\n"
-            "Windows library tests, the Nex release build, and the isolated launch check passed. "
+            "Windows updater and profile tests, the Nex release build, and the isolated launch check passed. "
             "Review the merge before signing a Nex release tag.",
         ],
         check=True,

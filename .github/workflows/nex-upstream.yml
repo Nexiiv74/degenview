@@ -60,8 +60,14 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: nex-windows
+      # Main CI runs the full library suite on Linux. Check the updater and saved
+      # chart behavior here on Windows, where the Nex release runs.
       - name: Test Windows behavior and saved-profile compatibility
-        run: cargo test --locked --features nex -p degenview --lib
+        run: >-
+          cargo test --locked --features nex -p degenview --lib --
+          service::update host::update service::watchlist_quotes store::
+          model::forecast workspace::chart::fixed_profiles ui::drawing
+          ui::kit::timeframe_picker host::pine i18n
       - name: Build the Nex Windows release
         run: cargo build --locked --release --features nex -p degenview
       - name: Launch with an isolated profile

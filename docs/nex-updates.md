@@ -35,9 +35,10 @@ download is still in progress at exit, the app keeps the current executable.
 
 **Nex upstream check** runs twice a day and can also be started in **Actions**
 from `main`. It verifies the newest published upstream tag, merges that exact
-commit into the planned Nex base, runs the Windows library tests, builds the
-release, and launches it with an isolated profile. A separate job opens a draft
-PR only when the proposed merge tree matches the tested one.
+commit into the planned Nex base, tests the updater and saved-profile
+compatibility on Windows, builds the release, and launches it with an isolated
+profile. The usual PR CI also runs the full library suite on Linux. A separate
+job opens a draft PR only when the proposed merge tree matches the tested one.
 
 If the upstream code conflicts or a test fails, open the failed workflow run
 and review the log. Resolve the merge on a branch and run the same checks.
