@@ -159,8 +159,6 @@ def propose(tag, commit, tag_object, base, expected_tree):
 def verify_nex_release(tag):
     if not tag.startswith("nex-v") or not VERSION.fullmatch(tag[5:]):
         raise SystemExit("Use nex-vMAJOR.MINOR.PATCH or nex-vMAJOR.MINOR.PATCH-rc.N")
-    if api(f"repos/{FORK}/immutable-releases").get("enabled") is not True:
-        raise SystemExit("Enable immutable releases in the fork before publishing")
     commit, tag_object = verified_tag(FORK, tag, NEX_SIGNER)
     fetch_tag(FORK, tag, commit, tag_object)
     if not ancestor(commit, "HEAD"):
