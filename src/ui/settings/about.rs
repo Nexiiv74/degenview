@@ -2,7 +2,6 @@
 //! update channel and a copyable build summary, the project links, and the copyright line.
 
 use crate::build_info::{BUILD_ID, VERSION};
-use crate::format::civil_from_days;
 use crate::host::update::{Phase, UpdateHost, UpdateView};
 use crate::i18n::tr;
 use crate::service::update::check::Channel;
@@ -10,6 +9,7 @@ use crate::ui::icons::{self, Icon};
 use crate::ui::kit::loading::LoadingIndicator;
 use crate::ui::window::{update_indicator, update_sheet};
 use crate::ui::{kit, theme};
+use degenview_market_core::calendar::civil_from_days;
 use eframe::egui::{self, Color32, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -94,6 +94,9 @@ pub struct Outcome {
     pub quit: bool,
     /// The user picked another update channel.
     pub channel: Option<Channel>,
+    pub nex_on_quit: Option<bool>,
+    /// The user asked for the Setup Assistant.
+    pub open_setup: bool,
 }
 
 pub fn show(ui: &mut Ui, updates: &UpdateHost) -> Outcome {
@@ -116,6 +119,23 @@ pub fn show(ui: &mut Ui, updates: &UpdateHost) -> Outcome {
                         header(ui, build);
                         ui.add_space(20.0);
                         outcome.quit = update_status_card(ui, updates, &mut outcome.channel);
+                        if crate::service::update::NEX_UPDATES {
+                            let mut enabled = updates.nex_on_quit();
+                            let label = tr!("Install Nex updates when I quit");
+                            ui.add_space(12.0);
+                            ui.horizontal(|ui| {
+                                if kit::switch(ui, &mut enabled, label).clicked() {
+                                    outcome.nex_on_quit = Some(enabled);
+                                }
+                                ui.add_space(8.0);
+                                ui.label(kit::text(
+                                    label,
+                                    kit::size::SUBHEADLINE,
+                                    kit::REGULAR,
+                                    theme::text_primary(),
+                                ));
+                            });
+                        }
                         if updates.channel() == Channel::ReleaseCandidate {
                             ui.add_space(10.0);
                             channel_warning(ui);
@@ -154,6 +174,18 @@ pub fn show(ui: &mut Ui, updates: &UpdateHost) -> Outcome {
                                         )
                                         .monospace(),
                                     );
+                                },
+                            );
+                            divider(ui);
+                            row(
+                                ui,
+                                Icon::Sparkles,
+                                Color32::from_rgb(255, 159, 10),
+                                tr!("Setup Assistant"),
+                                |ui| {
+                                    if kit::push_button(ui, None, tr!("Open…"), true).clicked() {
+                                        outcome.open_setup = true;
+                                    }
                                 },
                             );
                         });
@@ -544,7 +576,7 @@ fn footer(
                                 let mut choice = host.channel();
                                 kit::segmented(
                                     ui,
-                                    egui::Id::new("about-update-channel"),
+                                    egui::Id::unique("about-update-channel"),
                                     &Channel::ALL.map(|channel| (channel, channel.label())),
                                     &mut choice,
                                 );
@@ -908,7 +940,7 @@ fn row(ui: &mut Ui, icon: Icon, tint: Color32, title: &str, trailing: impl FnOnc
 
 /// "Copy" the build summary for a bug report; it reads "Copied" for a moment after.
 fn copy_button(ui: &mut Ui, build: Option<i64>) {
-    let copied_at = egui::Id::new("about-copied-at");
+    let copied_at = egui::Id::unique("about-copied-at");
     let now = ui.input(|input| input.time);
     let copied = ui
         .data(|data| data.get_temp::<f64>(copied_at))
@@ -1103,8 +1135,7 @@ mod tests {
             url: "https://example.test/r".to_owned(),
             installable,
             note: (!installable).then(|| "Download it manually.".to_owned()),
-            notes: Arc::default(),
-            coverage: Default::default(),
+            notes: Some(Arc::default()),
         }
     }
 

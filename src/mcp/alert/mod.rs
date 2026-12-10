@@ -7,8 +7,8 @@ use crate::i18n::tr;
 use crate::mcp::bridge::McpError;
 use crate::mcp::confirm::{Confirm, Gate, Operation};
 use crate::mcp::tools::{CREATE_ALERT, DELETE_ALERT, PAUSE_ALERT, RESUME_ALERT, UPDATE_ALERT};
-use crate::model::InstrumentId;
 use crate::model::alert::{AlertCurrency, AlertFrequency, AlertId, AlertRejectReason};
+use degenview_market_core::InstrumentId;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AlertCommand {
@@ -88,7 +88,8 @@ pub struct NewAlert {
     pub instrument: InstrumentId,
     pub crosses_above: bool,
     pub target_text: String,
-    pub currency: AlertCurrency,
+    /// `None` is the market's own quote.
+    pub currency: Option<AlertCurrency>,
     pub frequency: AlertFrequency,
     pub note: String,
 }

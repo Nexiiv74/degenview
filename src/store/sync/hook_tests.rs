@@ -341,7 +341,7 @@ fn deleting_a_small_collection_entirely_is_not_held() {
 fn alert(state: &str, armed: bool, previous: f64, updated: i64) -> Raw {
     Raw(json!({
         "id": 5, "asset": {"symbol": "BTC"}, "condition": {"Above": 100.0},
-        "currency": "USD", "frequency": "Once", "state": state, "note": "",
+        "unit": "Quote", "frequency": "Once", "state": state, "note": "",
         "armed": armed, "previous_value": previous, "last_fingerprint": "f",
         "created_at_ms": 1, "updated_at_ms": updated,
         "webhook_endpoint_ids": [], "webhook_message": null
@@ -766,4 +766,73 @@ fn writes_inside_an_outer_transaction_are_tracked_and_roll_back_together() {
     assert!(result.is_err());
     assert!(outbox(&store).is_empty());
     assert!(store.documents::<Raw>("watchlist").is_empty());
+}
+
+#[test]
+fn a_deleted_shared_drawing_keeps_its_id_taken() {
+    use crate::model::drawings::synced::{FIRST_ID, Scope, SyncedDrawing};
+    use crate::model::{Anchor, Drawing, Tool};
+
+    let store = store(true);
+    let anchors = [(0, 1.0), (10, 2.0)].map(|(time_ms, price)| Anchor { time_ms, price });
+    let id = FIRST_ID + 7;
+    let drawing = Drawing::build(
+        Tool::Rectangle,
+        id,
+        &anchors,
+        Tool::Rectangle.default_style(),
+    )
+    .unwrap();
+    store
+        .put_synced_drawings(&[SyncedDrawing {
+            id,
+            scope: Scope::Global,
+            market: "BINANCE:BTCUSDT".into(),
+            z: 0,
+            drawing,
+        }])
+        .unwrap();
+    assert!(store.known_synced_ids().unwrap().contains(&id));
+    store.remove_synced_drawings(&[id]).unwrap();
+    assert!(store.synced_drawings().unwrap().is_empty());
+    assert!(store.known_synced_ids().unwrap().contains(&id));
+}
+
+/// Whether the account is empty is decided with the write lock held: an order that another
+/// connection commits meanwhile keeps it.
+#[test]
+fn a_default_paper_account_that_got_an_order_while_the_drop_waited_is_kept() {
+    use crate::store::other_writer::{database, while_another_writes};
+    let order = "INSERT INTO paper_order (account_id, payload) VALUES ('1', '{}')";
+    for (tag, meanwhile, dropped) in [("paper-empty", "", true), ("paper-order", order, false)] {
+        let path = database(tag);
+        let store = Store::open(&path).unwrap();
+        store.ensure_sync_state("Mac", "hw").unwrap();
+        // This Mac's untouched default, and an account iCloud already has.
+        store
+            .connection
+            .execute_batch(
+                "INSERT INTO paper_account (id, position, payload) VALUES
+                    ('1', 0, '{\"id\":1,\"name\":\"Paper Trading\"}'),
+                    ('2', 1, '{\"id\":2,\"name\":\"Main\"}');",
+            )
+            .unwrap();
+        store
+            .connection
+            .execute(
+                "INSERT INTO sync_entity (entity_type, sync_id, local_id, synced_hash)
+                 VALUES (?1, ?2, '2', 'h')",
+                params![
+                    EntityKind::PaperAccount.prefix(),
+                    store.id_space().to_global_string("2")
+                ],
+            )
+            .unwrap();
+
+        let result = while_another_writes(&path, meanwhile, || {
+            store.drop_untouched_default_paper_account(1)
+        });
+
+        assert_eq!(result.unwrap(), dropped, "{tag}");
+    }
 }

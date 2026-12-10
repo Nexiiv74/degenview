@@ -8,6 +8,30 @@
 use eframe::egui::{Align2, Color32, FontId, Galley, Painter, Pos2, Rect, Vec2};
 use std::sync::Arc;
 
+/// The least room left and right of the text of a tag on the price axis.
+const TAG_PADDING: f32 = 4.0;
+
+/// Where a tag on the price axis stands: across the axis, which runs from `axis.0` to `axis.1`,
+/// between the heights `ends`. The axis is sized by its labels and the prices that stay on it, so a
+/// longer line (a countdown of hours, the crosshair's price past a decade) takes the tag left over
+/// the plot instead. `lines` are measured by their shapes, so the edge holds still as digits change.
+pub fn axis_tag(
+    painter: &Painter,
+    axis: (f32, f32),
+    ends: (f32, f32),
+    lines: &[&str],
+    font: &FontId,
+) -> Rect {
+    let widest = lines.iter().fold(0.0f32, |widest, line| {
+        let shape = widest_digits(painter, line, font);
+        let text = PriceText::new(painter, &shape, font.clone(), Color32::PLACEHOLDER);
+        widest.max(text.size().x)
+    });
+    let right = axis.1 - 3.0;
+    let left = (axis.0 + 3.0).min(right - widest - 2.0 * TAG_PADDING);
+    Rect::from_min_max(Pos2::new(left, ends.0), Pos2::new(right, ends.1))
+}
+
 /// The count's digits are this fraction of the label's font size.
 const SUBSCRIPT_SCALE: f32 = 0.8;
 /// How far the count hangs below the line, as a fraction of the font size.
@@ -27,10 +51,35 @@ fn split_count(text: &str) -> Option<(&str, String, &str)> {
     Some((&text[..start], digits, &rest[len..]))
 }
 
+/// `text` with every digit written as the widest one of `font`. The app's font has digits of
+/// different widths, so room measured for this holds the label whatever its digits are, and
+/// does not change as they do.
+pub fn widest_digits(painter: &Painter, text: &str, font: &FontId) -> String {
+    let widest = painter.ctx().fonts_mut(|fonts| {
+        ('0'..='9')
+            .map(|digit| (digit, fonts.glyph_width(font, digit)))
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map_or('0', |(digit, _)| digit)
+    });
+    text.chars()
+        .map(|c| if c.is_ascii_digit() { widest } else { c })
+        .collect()
+}
+
+/// How far right a bold label's second pass is drawn: one device pixel. The app's font has no bold
+/// face (Inter ships regular only), so a bold label is the regular one drawn twice that far apart: the
+/// strokes thicken by a pixel, which at axis sizes reads as semibold. Less than a pixel would land on
+/// the same one for some positions, and the label would not look bold at all.
+pub fn faux_bold_offset(painter: &Painter) -> f32 {
+    1.0 / painter.ctx().pixels_per_point().max(1.0)
+}
+
 /// A laid-out label: measure it, then paint it anchored where a `Painter::text` call would.
 pub struct PriceText {
     parts: Vec<Part>,
     size: Vec2,
+    /// How far right a second pass is drawn (a bold label), 0 for a regular one.
+    bold: f32,
 }
 
 struct Part {
@@ -41,15 +90,28 @@ struct Part {
 
 impl PriceText {
     pub fn new(painter: &Painter, text: &str, font: FontId, color: Color32) -> Self {
+        Self::weighted(painter, text, font, color, false)
+    }
+
+    /// [`Self::new`], bold if `bold` (see [`faux_bold_offset`]).
+    pub fn weighted(
+        painter: &Painter,
+        text: &str,
+        font: FontId,
+        color: Color32,
+        bold: bool,
+    ) -> Self {
         let Some((before, count, after)) = split_count(text) else {
             let galley = painter.layout_no_wrap(text.to_owned(), font, color);
-            let size = galley.size();
+            let bold = if bold { faux_bold_offset(painter) } else { 0.0 };
+            let size = galley.size() + Vec2::new(bold, 0.0);
             return Self {
                 parts: vec![Part {
                     galley,
                     offset: Vec2::ZERO,
                 }],
                 size,
+                bold,
             };
         };
         let small = FontId::new(font.size * SUBSCRIPT_SCALE, font.family.clone());
@@ -75,9 +137,11 @@ impl PriceText {
             });
             x += width;
         }
+        let bold = if bold { faux_bold_offset(painter) } else { 0.0 };
         Self {
             parts,
-            size: Vec2::new(x, height),
+            size: Vec2::new(x + bold, height),
+            bold,
         }
     }
 
@@ -95,6 +159,13 @@ impl PriceText {
                 Arc::clone(&part.galley),
                 Color32::WHITE,
             );
+            if self.bold > 0.0 {
+                painter.galley(
+                    rect.min + part.offset + Vec2::new(self.bold, 0.0),
+                    Arc::clone(&part.galley),
+                    Color32::WHITE,
+                );
+            }
         }
         rect
     }
@@ -109,7 +180,20 @@ pub fn paint(
     font: FontId,
     color: Color32,
 ) -> Rect {
-    PriceText::new(painter, text, font, color).paint(painter, anchor, pos)
+    paint_weighted(painter, pos, anchor, text, font, color, false)
+}
+
+/// [`paint`], bold if `bold` (see [`faux_bold_offset`]).
+pub fn paint_weighted(
+    painter: &Painter,
+    pos: Pos2,
+    anchor: Align2,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    bold: bool,
+) -> Rect {
+    PriceText::weighted(painter, text, font, color, bold).paint(painter, anchor, pos)
 }
 
 #[cfg(test)]
@@ -141,6 +225,18 @@ mod tests {
     }
 
     #[test]
+    fn a_bold_label_is_a_little_wider_and_drawn_twice() {
+        with_painter(|painter| {
+            let font = FontId::monospace(12.0);
+            let regular =
+                PriceText::weighted(painter, "100,000", font.clone(), Color32::WHITE, false);
+            let bold = PriceText::weighted(painter, "100,000", font, Color32::WHITE, true);
+            assert!((bold.size().x - regular.size().x - faux_bold_offset(painter)).abs() < 1e-4);
+            assert_eq!(bold.size().y, regular.size().y);
+        });
+    }
+
+    #[test]
     fn a_label_with_a_count_is_one_line_with_the_count_hanging_below() {
         with_painter(|painter| {
             let font = FontId::monospace(12.0);
@@ -159,6 +255,24 @@ mod tests {
     }
 
     #[test]
+    fn room_for_the_widest_digits_holds_every_label_of_that_shape() {
+        with_painter(|painter| {
+            let font = FontId::proportional(12.0);
+            let width = |text: &str| {
+                PriceText::new(painter, text, font.clone(), Color32::WHITE)
+                    .size()
+                    .x
+            };
+            let room = |text: &str| width(&widest_digits(painter, text, &font));
+            assert_eq!(room("11:11"), room("00:00"));
+            for digit in '0'..='9' {
+                let label = format!("{digit}{digit},{digit}{digit}{digit}.{digit}");
+                assert!(width(&label) <= room("11,111.1") + 0.5, "{label}");
+            }
+        });
+    }
+
+    #[test]
     fn a_plain_label_measures_like_the_painter_does() {
         with_painter(|painter| {
             let font = FontId::monospace(12.0);
@@ -166,5 +280,23 @@ mod tests {
             let galley = painter.layout_no_wrap("67,432".to_owned(), font, Color32::WHITE);
             assert_eq!(label.size(), galley.size());
         });
+    }
+
+    #[test]
+    fn an_axis_tag_grows_left_only_for_a_line_the_axis_cannot_hold() {
+        let ctx = eframe::egui::Context::default();
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            let font = FontId::proportional(10.0);
+            let tag =
+                |lines: &[&str]| axis_tag(ui.painter(), (100.0, 152.0), (0.0, 18.0), lines, &font);
+            let across = Rect::from_min_max(Pos2::new(103.0, 0.0), Pos2::new(149.0, 18.0));
+            assert_eq!(tag(&["268.04"]), across);
+            let long = tag(&["268.04", "0.000098000"]);
+            assert!(long.left() < across.left(), "{long:?}");
+            assert_eq!(long.right(), across.right());
+            // By shape, not digits: the edge does not move as a countdown counts.
+            assert_eq!(tag(&["11:11:11.11111"]), tag(&["08:08:08.08888"]));
+        });
+        output.textures_delta.clear();
     }
 }

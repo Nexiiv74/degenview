@@ -11,82 +11,27 @@
 use super::{ChartCard, Projection, View};
 use crate::i18n::tr;
 use crate::model::chart::canvas::COLLAPSED_PANE_HEIGHT;
+use crate::model::chart::moment_format;
+use crate::model::chart::viewport::zoom::Slots;
 use crate::ui::chart::canvas::CanvasStyle;
-use crate::ui::kit::time_text;
-use crate::ui::replay::overlay::{self, ReplayChartFrame};
-use eframe::egui::{
-    self, Align2, Color32, FontId, Id, Painter, Pos2, Rect, Response, Stroke, Vec2,
-};
+use crate::ui::chart::time_tag;
+use crate::ui::replay::overlay::{self, PickTag, ReplayChartFrame};
+use degenview_market_core::market::bucket::Grid;
+use eframe::egui::{self, Id, Painter, Pos2, Rect, Response, Stroke};
 
 /// The candle whose slot holds `x`, the nearest end when `x` is past the candles: a drag that
 /// leaves the plot still ends on the first or last candle shown.
-fn candle_clamped(
-    x: f32,
-    plot_left: f32,
-    slot_width: f32,
-    lead: f32,
-    start: usize,
-    end: usize,
-) -> Option<usize> {
-    if slot_width <= 0.0 || end == 0 {
+fn candle_clamped(x: f32, slots: &Slots, start: usize, end: usize) -> Option<usize> {
+    if slots.width <= 0.0 || end <= start {
         return None;
     }
-    let slot = ((x - plot_left) / slot_width - lead).floor() as isize;
-    let first = start as isize;
-    let last = end as isize - 1;
-    if last < first {
-        return None;
-    }
-    Some((slot + first).clamp(first, last) as usize)
-}
-
-fn candle_x(index: usize, plot: Rect, view: &View) -> f32 {
-    plot.left()
-        + view.slot_width * ((index as f32 - view.start as f32) + 0.5)
-        + view.slot_width * view.lead
-}
-
-/// "Oct 9, 14:03 – 14:45", or "Oct 9, 14:03" for one bar.
-fn span_text(from_ms: i64, to_ms: i64) -> String {
-    let from = time_text::compact_text(from_ms);
-    if from_ms == to_ms {
-        return from;
-    }
-    let to = time_text::compact_text(to_ms);
-    match (from.split_once(", "), to.split_once(", ")) {
-        (Some((day, _)), Some((other, time))) if day == other => {
-            tr!("{from} – {to}", from = from, to = time)
-        }
-        _ => tr!("{from} – {to}", from = from, to = to),
-    }
-}
-
-fn paint_tag(painter: &Painter, plot: Rect, centre_x: f32, y: f32, text: String, fill: Color32) {
-    let font = FontId::monospace(10.5);
-    let galley = painter.layout_no_wrap(text.clone(), font.clone(), Color32::WHITE);
-    let size = galley.size() + Vec2::new(16.0, 6.0);
-    let x = centre_x.clamp(plot.left() + size.x / 2.0, plot.right() - size.x / 2.0);
-    let tag = Rect::from_center_size(Pos2::new(x, y), size);
-    painter.rect_filled(tag, 999.0, fill);
-    painter.text(
-        tag.center(),
-        Align2::CENTER_CENTER,
-        text,
-        font,
-        Color32::WHITE,
-    );
+    let slot = slots.at(x).floor() as isize;
+    Some(slot.clamp(start as isize, end as isize - 1) as usize)
 }
 
 impl View {
-    fn candle_clamped(&self, x: f32, plot_left: f32) -> Option<usize> {
-        candle_clamped(
-            x,
-            plot_left,
-            self.slot_width,
-            self.lead,
-            self.start,
-            self.end,
-        )
+    fn candle_clamped(&self, x: f32, plot: Rect) -> Option<usize> {
+        candle_clamped(x, &self.slots(plot), self.start, self.end)
     }
 }
 
@@ -115,24 +60,23 @@ impl ChartCard {
         plot: Rect,
         time_of: &dyn Fn(usize) -> i64,
         view: &View,
+        grid: Grid,
         replay: &mut ReplayChartFrame,
-    ) {
-        let anchor_id = Id::new(("logs-range-anchor", response.id));
+    ) -> Option<PickTag> {
+        let anchor_id = Id::unique(("logs-range-anchor", response.id));
         let accent = overlay::range_accent();
         let pointer = response
             .hover_pos()
             .or_else(|| ui.input(|input| input.pointer.latest_pos()));
         let under = pointer
             .filter(|point| plot.contains(*point) || response.dragged() || response.drag_stopped())
-            .and_then(|point| view.candle_clamped(point.x, plot.left()));
-        let Some(under) = under else {
-            return;
-        };
+            .and_then(|point| view.candle_clamped(point.x, plot));
+        let under = under?;
         ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
         if response.drag_started_by(egui::PointerButton::Primary) {
             let origin = ui
                 .input(|input| input.pointer.press_origin())
-                .and_then(|point| view.candle_clamped(point.x, plot.left()))
+                .and_then(|point| view.candle_clamped(point.x, plot))
                 .unwrap_or(under);
             ui.ctx()
                 .data_mut(|data| data.insert_temp(anchor_id, origin));
@@ -143,10 +87,10 @@ impl ChartCard {
             Some(anchor) => (anchor.min(under), anchor.max(under)),
             None => (under, under),
         };
-        let half = view.slot_width / 2.0;
+        let slots = view.slots(plot);
         let band = Rect::from_min_max(
-            Pos2::new(candle_x(first, plot, view) - half, plot.top()),
-            Pos2::new(candle_x(last, plot, view) + half, plot.bottom()),
+            Pos2::new(slots.x(first as f64), plot.top()),
+            Pos2::new(slots.x(last as f64 + 1.0), plot.bottom()),
         )
         .intersect(plot);
         let clipped = painter.with_clip_rect(plot);
@@ -158,21 +102,14 @@ impl ChartCard {
             );
         }
         let text = if from.is_some() {
+            let (from, to) = (time_of(first), time_of(last));
             tr!(
                 "Logs · {range}",
-                range = span_text(time_of(first), time_of(last))
+                range = time_tag::span(from, to, self.timeframe, grid, moment_format::active(),)
             )
         } else {
             tr!("Logs · drag over the bars").to_owned()
         };
-        paint_tag(
-            painter,
-            plot,
-            band.center().x,
-            plot.top() + self.top_inset + 12.0,
-            text,
-            accent,
-        );
 
         if response.drag_stopped() {
             if from.is_some() {
@@ -183,6 +120,7 @@ impl ChartCard {
             replay.picked_range = Some((time_of(under), time_of(under)));
             ui.ctx().data_mut(|data| data.remove::<usize>(anchor_id));
         }
+        Some(PickTag::new(band.center().x, text, accent))
     }
 
     /// The band over the bars the pane lists, across the plot and every script pane.
@@ -199,9 +137,9 @@ impl ChartCard {
         let Some((from_ms, to_ms)) = self.logs_range else {
             return;
         };
-        let half = projection.slot_width / 2.0;
-        let left = projection.x(from_ms.min(to_ms)) - half;
-        let right = projection.x(from_ms.max(to_ms)) + half;
+        let (from, to) = (from_ms.min(to_ms), from_ms.max(to_ms));
+        let left = projection.x(from) - projection.width_at_time(from) / 2.0;
+        let right = projection.x(to) + projection.width_at_time(to) / 2.0;
         if !(left.is_finite() && right.is_finite()) || right < plot.left() || left > plot.right() {
             return;
         }
@@ -233,13 +171,10 @@ impl ChartCard {
         }
         if main_visible {
             let centre = (left.max(plot.left()) + right.min(plot.right())) / 2.0;
-            paint_tag(
+            PickTag::new(centre, tr!("Logs").to_owned(), accent).paint_at(
                 painter,
                 plot,
-                centre,
                 plot.bottom() - 12.0,
-                tr!("Logs").to_owned(),
-                accent,
             );
         }
     }
@@ -252,23 +187,18 @@ mod tests {
     #[test]
     fn the_candle_is_clamped_to_the_ones_shown() {
         // Slots of 100px, candles 3..8 shown.
-        let at = |x| candle_clamped(x, 0.0, 100.0, 0.0, 3, 8);
+        let slots = |width| Slots {
+            first: 3.0,
+            left: 0.0,
+            width,
+            widths: None,
+        };
+        let at = |x| candle_clamped(x, &slots(100.0), 3, 8);
         assert_eq!(at(-500.0), Some(3));
         assert_eq!(at(50.0), Some(3));
         assert_eq!(at(250.0), Some(5));
         assert_eq!(at(9_000.0), Some(7));
-        assert_eq!(candle_clamped(10.0, 0.0, 0.0, 0.0, 3, 8), None);
-        assert_eq!(candle_clamped(10.0, 0.0, 100.0, 0.0, 0, 0), None);
-    }
-
-    #[test]
-    fn a_span_names_the_day_once() {
-        let day = 86_400_000;
-        let a = 1_700_000_000_000;
-        assert!(span_text(a, a).contains(", "));
-        let same = span_text(a, a + 3_600_000);
-        assert_eq!(same.matches(", ").count(), 1, "{same}");
-        let two = span_text(a, a + 2 * day);
-        assert_eq!(two.matches(", ").count(), 2, "{two}");
+        assert_eq!(candle_clamped(10.0, &slots(0.0), 3, 8), None);
+        assert_eq!(candle_clamped(10.0, &slots(100.0), 0, 0), None);
     }
 }

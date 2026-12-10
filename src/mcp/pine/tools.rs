@@ -59,14 +59,25 @@ impl McpScriptVersion {
     }
 }
 
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ListPineScriptsParams {
+    /// Only scripts whose name contains this text (case-insensitive), the ones named exactly this
+    /// first. Use it to find the `script_id` of a script you know by name; two scripts can share a
+    /// name, so check the matches before choosing one.
+    #[schemars(length(min = 1, max = 200))]
+    pub name: Option<String>,
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GetPineScriptParams {
     /// A `script_id` from `degenview_list_pine_scripts`.
     #[schemars(length(min = 1, max = 64))]
     pub script_id: String,
-    /// `saved` or `draft`. Asking for a draft that does not exist is an error, never the saved text.
-    pub version: McpScriptVersion,
+    /// `saved` (default) or `draft`. Asking for a draft that does not exist is an error, never the
+    /// saved text.
+    pub version: Option<McpScriptVersion>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -215,7 +226,7 @@ fn parse_instance_id(raw: &str) -> Result<u64, CallToolResult> {
 impl DegenViewMcp {
     #[tool(
         name = "degenview_list_pine_scripts",
-        description = "List the Pine scripts in DegenView's Pine Studio: id, name, type (indicator, strategy, library), whether an unsaved draft exists, and the last compile status. No file paths are returned.",
+        description = "List the Pine scripts in DegenView's Pine Studio: script_id (the id every other Pine tool takes; a name is not an id and two scripts can share one), name, type (indicator, strategy, library), whether an unsaved draft exists, and the last compile status. Give `name` to list only the scripts whose name contains it. No file paths are returned.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -226,9 +237,21 @@ impl DegenViewMcp {
     async fn list_pine_scripts(
         &self,
         Caller(client): Caller,
+        Parameters(params): Parameters<ListPineScriptsParams>,
     ) -> Result<Json<PineScriptsResult>, CallToolResult> {
-        self.pine_job(&client, Permission::PineScriptsList, |store| {
-            pine::list_scripts(store)
+        let name = match params.name.as_deref().map(str::trim) {
+            Some("") => {
+                return Err(invalid(
+                    "name must not be empty; leave it out to list every script",
+                ));
+            }
+            Some(name) if name.chars().count() > 200 => {
+                return Err(invalid("name is at most 200 characters"));
+            }
+            other => other.map(str::to_owned),
+        };
+        self.pine_job(&client, Permission::PineScriptsList, move |store| {
+            pine::list_scripts(store, name.as_deref())
         })
         .await
         .map(Json)
@@ -250,7 +273,9 @@ impl DegenViewMcp {
         Parameters(params): Parameters<GetPineScriptParams>,
     ) -> Result<Json<PineScriptSource>, CallToolResult> {
         let id = clean_script_id(&params.script_id)?;
-        let version = params.version.version();
+        let version = params
+            .version
+            .map_or(Version::Saved, McpScriptVersion::version);
         self.pine_job(&client, Permission::PineScriptsRead, move |store| {
             pine::get_script(store, &id, version)
         })
@@ -618,7 +643,7 @@ impl DegenViewMcp {
 
     #[tool(
         name = "degenview_list_pine_alerts",
-        description = "List the alert subscriptions of Pine scripts: script, market, timeframe, state (active, paused, script_changed, script_deleted) and note. DegenView keeps no log of fired script alerts, so no history is returned (event_history_available is false); reading never runs a script or sends anything.",
+        description = "List the alert subscriptions of Pine scripts: script, market, timeframe, state (active, paused, script_changed, script_deleted) and note. cannot_run is set on an active alert that does not fire because its script does not compile or stopped with a runtime error, with the diagnostic; it is known only once the alert's chart has been open since DegenView started. DegenView keeps no log of fired script alerts, so no history is returned (event_history_available is false); reading never runs a script or sends anything.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -648,7 +673,7 @@ impl DegenViewMcp {
 
     #[tool(
         name = "degenview_add_pine_script_to_chart",
-        description = "Apply a saved Pine indicator or strategy to a chart, as the app's Add to Chart does, optionally with input overrides. Uses the script's last saved source (save a draft first with degenview_save_pine_script). Refuses libraries and scripts that do not compile. The same script can be applied more than once. The script runs once its chart draws it, so check degenview_list_chart_pine_instances for run_status. The user can undo it in the app.",
+        description = "Apply a saved Pine indicator or strategy to a chart, as the app's Add to Chart does, optionally with input overrides. Uses the script's last saved source (save a draft first with degenview_save_pine_script). Refuses libraries and scripts that do not compile. Nothing is asked on screen: inputs the script marks confirm = true that you give no value run at their defaults and come back in confirm_inputs_at_default. The same script can be applied more than once. The script runs once its chart draws it, so check degenview_list_chart_pine_instances for run_status. The user can undo it in the app.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,

@@ -1,11 +1,11 @@
 //! Adding, editing and removing the markets compared on a chart, as undoable steps.
 
-use crate::model::InstrumentId;
 use crate::model::chart::price_scale::PriceScaleMode;
 use crate::model::overlay::{AddOutcome, OverlayCommand, OverlayId, OverlayScale};
 use crate::ui::chart::settings::overlay_popover::{self, OverlaySettingsPopover};
 use crate::workspace::ChartWorkspace;
 use crate::workspace::undo::Snapshot;
+use degenview_market_core::InstrumentId;
 use eframe::egui;
 use std::time::Instant;
 
@@ -205,10 +205,11 @@ mod tests {
     use super::*;
     use crate::model::overlay::feed::OverlayStatus;
     use crate::model::overlay::{OverlayScale, ScaleChoice};
-    use crate::model::{DataSource, Kline, Timeframe};
-    use crate::service::{LiveCandles, ProviderError};
+    use crate::service::LiveCandles;
     use crate::workspace::test_support::{candle, chart_with_drawings, empty_workspace};
     use crate::workspace::undo::RESTYLE_WINDOW;
+    use degenview_market::error::ProviderError;
+    use degenview_market_core::{DataSource, Kline, Timeframe};
     use eframe::egui;
     use std::sync::Arc;
 
@@ -463,7 +464,7 @@ mod tests {
             "{:?}",
             ChartWorkspace::paper_instrument(chart(&workspace, a))
         );
-        let drawings = chart(&workspace, a).drawings.clone();
+        let drawings = chart(&workspace, a).drawings.to_vec();
         for symbol in ["ETHUSDT", "SOLUSDT", "BNBUSDT"] {
             workspace.add_overlay(a, market(symbol), None);
         }
@@ -477,7 +478,7 @@ mod tests {
             format!("{:?}", ChartWorkspace::paper_instrument(after)),
             paper
         );
-        assert_eq!(after.drawings, drawings);
+        assert_eq!(*after.drawings, drawings);
         assert_eq!(workspace.focused_instrument(), Some(market("BTCUSDT")));
     }
 
@@ -490,13 +491,16 @@ mod tests {
         }
         fn klines(
             &self,
-            _: DataSource,
-            symbol: &str,
+            market: &degenview_market_core::VenueSymbol,
             _: Timeframe,
             _: u32,
         ) -> Result<LiveCandles, ProviderError> {
+            let symbol = market.as_str();
             if symbol == "BADUSDT" {
-                return Err(ProviderError::other("no such market"));
+                return Err(ProviderError::refused(
+                    degenview_market_core::DataSource::Binance,
+                    "no such market",
+                ));
             }
             Ok((0..5)
                 .map(|n| candle(n * 60_000, 2.0 + n as f64))
@@ -505,8 +509,7 @@ mod tests {
         }
         fn page(
             &self,
-            _: DataSource,
-            _: &str,
+            _: &degenview_market_core::VenueSymbol,
             _: Timeframe,
             _: i64,
         ) -> Result<Vec<Kline>, ProviderError> {

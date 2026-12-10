@@ -20,15 +20,20 @@ Three things hold for all of them:
   the bars the chart draws (constructed bars on a Renko chart, and only what a replay has shown), so
   it is the same on a linear, logarithmic, percent or indexed axis and a replay never sees a bar it
   has not revealed.
+- **Whether a level was reached reads the market.** A position's entry, outcome, P&L and progress,
+  and a forecast's Success or Failure, read the market's own candles (cut at the replay position),
+  never a price-based type's constructed bars: a Heikin Ashi or Renko price may never have traded.
+  The shapes still sit on the chart's time axis, which on Renko and the like places a candle's time
+  between bricks.
 
 Provenance, as in [Drawing tools](drawing-tools.md): **doc** is stated by a TradingView help page,
 **lib** by the Charting Library's drawing overrides, and **inferred** is chosen here because nothing
-found says. Nothing was compared pixel for pixel against TradingView (no access).
+found says. Nothing was compared pixel for pixel against TradingView.
 
 ## Tools
 
-The Forecast tile shows the last tool used from its menu; its corner, a right-click or the Right arrow
-open the menu. Tools of fixed points are placed like every other: click-click or press-drag for the
+The Forecast tile shows the last tool used from its menu and behaves as every tile with a menu (see
+[Tool strip tiles](drawing-tools.md#tool-strip-tiles)). Tools of fixed points are placed like every other: click-click or press-drag for the
 first two, a click for each more; Backspace takes the last back, Esc or a right-click abandons it.
 
 | Tool | Placement | What is drawn | Default (lib unless noted) |
@@ -65,10 +70,33 @@ The formulas are TradingView's published ones ("How to use long and short positi
   side is a loss and is shown as one. Nothing is NaN or infinite.
 - **Ticks** are steps of the last place the chart prints the price to (`PriceFormat::tick_size`: `1` for 67,432,
   `0.01` for 12.34). This build has no market's real tick size, so these are not an exchange's.
-- **How it stood**: the first bar after the entry bar to reach the stop or the target decides (a bar that
+- **How it stood**: a bar is within the drawing's time span when it opened within it, which is where
+  the chart draws it; a time between two bars is not rounded to either. Entry is the first such bar
+  whose low/high contains the entry price. A span that starts before the first loaded bar says
+  nothing (`P&L: —`) until older history is loaded, as the entry could be there. Before entry,
+  no outcome or progress is shown: earlier TP/SL touches do not count.
+  The first bar from the entry bar on to reach the stop or the target decides (a bar that
   reaches both counts as the stop, **inferred**: the bars cannot say which came first). Reached, the
-  middle shows `Closed P&L` in the success or failure colour; otherwise `Open P&L` to the last close.
+  middle shows `Closed P&L` in the success or failure colour; otherwise `Open P&L` to the last close
+  within the drawing's time span.
   Only bars the chart has are read, so a replay knows only what it has shown.
+  OHLC cannot order the touches within the entry bar, so it is read cautiously: a stop it reached
+  counts even if it may have traded before the entry, while its target counts only when the bar
+  shows it traded after, having opened across the entry from it or closed at or past it
+  (**inferred**). No win is stated that may not have happened; the cost is that some stops are
+  counted that traded before the entry. A gap over the entry is not a traded entry.
+  Seen on a live TradingView chart (BTCUSDT 1h and NVDA 1D, December 2026): progress starts on the
+  first bar to trade the entry, an earlier bar's stop touch is ignored, open P&L reads the close at
+  the right edge, and a gap over the entry does not fill it. TradingView counts the whole entry bar,
+  stop or target, also where minute bars show the touch came before the entry; it differs from this
+  build there for a target only. It also still shows an open P&L for a position whose entry never
+  traded.
+- The rectangle from the candle that first touches entry to the current outcome is shaded again
+  in the profit or stop colour, with a dashed line starting on that candle at the entry price.
+  The original target/stop zones keep their drawn bounds. Progress ends at the first TP/SL hit,
+  or the last available close
+  within the drawing's time span; a trade that ends on its entry bar has no width to shade. Replay
+  uses only revealed bars. TradingView draws the same; pixel parity has not been verified.
 - A new position is sized from what is on screen: the target a tenth of the plot's height from the
   click, the stop half that on the other side, the right edge a fifth of the plot's width on
   (**inferred**: TradingView does not say how it sizes one). The target and the stop share the right edge, which
@@ -83,7 +111,9 @@ of the account or an amount), leverage (1) and quantity precision (**lib** defau
 **Position forecast** is the source, the target and what happens between. It shows the source's price
 and the target's price change, percentage, bars and time; once the bars have reached the target it
 says Success, and once the time has run out without that, Failure (**inferred**: TradingView says the forecast "will
-automatically be deemed a success or a failure" and not how). It claims no probability.
+automatically be deemed a success or a failure" and not how). The bars judged are those that opened after the
+source's time and no later than the target's; none, or a source before the first loaded bar, and it says neither.
+It claims no probability.
 
 ## Bars pattern
 
@@ -150,36 +180,55 @@ library names three multipliers (1, 2, 3) and a mode, Standard Deviation. It run
 traded has no VWAP; a market with no volume has none at all, and the drawing says so (`No volume data`) instead
 of drawing a line it made up. A bar that is not a number is skipped.
 
+A profile's or a VWAP's note (`No volume data`, `From the loaded bars only`) is always whole in the plot
+below the chart's header and values line (`LabelPlace::Within`), for as long as the drawing (an extended point of control
+included) reaches across the plot, even with every handle off it: between the two points of a fixed range with no volume, above the anchor of
+the anchored tools, above the histogram for a range that starts before the loaded bars.
+
 ## Volume profiles
 
-`model/forecast/volume_profile.rs`, and one engine for both tools: they differ only in which bars they cover (two
-anchors, or an anchor to the latest bar).
+`model/forecast/volume_profile.rs` allocates volume for both tools over the bars they cover (two
+anchors for a fixed range, or an anchor to the latest bar for an anchored profile).
 
-- The rows span the lowest low to the highest high of the bars, as a number of rows (default 24, at
-  most 500) or rows of so many steps of the chart's last printed price place (TradingView's "Ticks Per Row").
+- The rows span the lowest low to the highest high of the bars. For fixed ranges with a venue tick
+  size, the row height is a whole number of ticks. Number of Rows chooses the tick count whose
+  resulting row count is closest to the requested count. Ticks Per Row specifies that height
+  directly. The last row may be shorter, and the engine caps the result at 500 rows.
 - **Each bar's volume is spread evenly over its low to its high**, each row taking the share its prices
   overlap; a bar with no range puts all of it in one row. A bar is **up volume when it closed above its open**
   and down volume otherwise (**doc**: "the close > open condition is used"). Volume mode is Total, Up/Down
   or Delta (up less down, in the colour of the side with more).
-- The **point of control** is the row of most volume; two equal rows are told apart by nearness to the middle
-  of the range, then the lower (**inferred**). The **value area** starts at the point of control and grows by the heavier
-  pair of rows beside it (two above against two below; one if only one is left; a tie grows upward) until it
-  holds the value area percentage (70 by default, **doc**) of the volume. This is the classical market-profile
-  method: TradingView does not document its own (**inferred**), and the area is not simply the middle 70 % of the price range.
-- Drawn: bars from the range's left edge (or its right, leftwards) up to 70 % of its width; rows outside
-  the value area dimmer; the point of control (optionally run on to the edge of the chart) and the value area's
-  high and low as lines.
+- The **point of control** is the row of most volume. Equal rows favor the one nearer the middle of
+  the range, then the lower one (inferred). For fixed ranges the **value area** starts there,
+  adds the heavier adjacent row, and stops before exceeding the target (70% by default).
+  Ties favor the nearer row, then the higher one. Anchored profiles use the two-row expansion.
+- The histogram grows from the range's left edge (or its right edge, leftwards) and uses up to 70 %
+  of the range width by default. Rows are separated by a small gap when the zoom allows it.
+- The Style tab has separate up/down colors for volume inside and outside the value area. The outside
+  colors default to two shades of gray. The value area's high and low share a color, thickness and
+  line style. The point of control has its own stroke and can extend to the right edge of the chart.
 
-**What the data can and cannot say.** A bar carries one volume and a range, not the trades inside it. TradingView
-refines a profile with lower-timeframe bars (down to one second, stepping through 1, 5, 15, 30, 60, 240 minutes and a day until
-the range holds fewer than 5,000 bars); this build has no bars under an hour, so a profile here is a distribution of
-the chart's own bars and must not be read as tick-accurate. Volume is not comparable across sources (CoinGecko,
+On Binance time-based market charts, fixed profiles use finer candles for the selected window
+when the venue can cover it. A drawing saves its original candle interval so the end of the last
+selected candle stays fixed when the chart interval changes. The workspace fetches and caches
+that complete window even if the chart has loaded only the recent end. Older drawings recover
+their interval when both anchors are loaded on the chart where the range was drawn.
+For both spot and USD-M perpetuals the source interval is chosen from the saved range, with
+fewer than 5,000 candles. The preferred intervals are 1, 5, 15, 30, 60, 240 minutes and one day.
+Second charts and ranges of at most five minutes try one-second candles. The workspace loads
+through the provider's existing history service and refreshes the forming end of a range on a
+timer. The profile uses available chart candles while its own history is loading or unavailable. Anchored
+profiles, other providers, synthetic charts and replay use chart bars.
+
+**What the data can and cannot say.** A bar carries one volume and a range, so any source interval
+still gives an estimate of volume at each price. TradingView's historical candle coverage can
+differ.
+Volume is not comparable across sources (CoinGecko,
 Polymarket, Kalshi and CoinMarketCap send none; Binance and Coinbase send base volume, GeckoTerminal quote volume;
-Alpaca's volume is IEX's, a few percent of the market, below 1D and consolidated from 1D), so a profile's absolute volume is not labelled, only its shape. A range that starts before the
-oldest bar the chart has loaded covers the loaded bars only, and says so (`From the loaded bars only`): scrolling
-back pages older bars in and the drawing follows.
+Alpaca's volume is IEX's, a few percent of the market, below 1D and consolidated from 1D), so a profile's absolute volume is not labelled, only its shape. When a profile has only part of its
+range available and uses chart candles, it says `From the loaded bars only`.
 
-Profiles and the VWAP are computed when the shape is built, from the bars the chart draws, over the bars in range
+Profiles and the VWAP are computed when the shape is built, over the bars in range
 (each bar touches only the rows its range overlaps), so they are cheap enough to rebuild without a background job; the
 shape is cached and rebuilt when the bars change. The cache key reads the newest bar's **volume** too: a live bar whose
 volume alone changes used to leave a cached shape stale.
@@ -208,22 +257,24 @@ move a position's stop and draw another ghost run (each uploads one record), and
 
 ## Not done, approximate or unverified
 
-- **Nothing was compared with TradingView**; every visual (label plates, zone and candle colours, arrow heads, the profile's
-  look) is chosen here or taken from the Charting Library's defaults.
+- The fixed range profile's row spacing, outside colors and line controls were compared with
+  reference screenshots. The other tools' visuals were chosen here or taken from the Charting
+  Library's defaults.
 - **Inferred**: the Bars pattern's placement clicks and its mirror and flip; the Ghost feed's candle model; the Sector's construction;
   the Position forecast's success rule; how a new position is sized; a double-hit bar counting as the stop; the value area
   and point of control methods; the profile's width, placement and colours; the VWAP not resetting and its default bands;
   ticks as the chart's last printed place.
-- **Volume is an approximation of the chart's own bars** (above), with no lower-timeframe data; a profile or a VWAP of a market
+- **Volume at each price is an approximation from candles** (above). A profile or a VWAP of a market
   with no volume says so.
 - **No account integration**: the account size is typed, never the paper account's; no "trade this" action, since
   no order-from-drawing flow exists to reuse (the only drawing-to-action path is an alert at a horizontal line's price, which
   opens the alert editor without saving).
 - **No contract specifications**: no tick size, lot size, multiplier or quote currency is known for any market, so a
   position's point value is one and its amounts carry no currency.
-- **Not offered**: a position's reverse action, its alerts, "Open P&L" of a position drawn in the future in TradingView's sense
-  (here: to the last close), the volume profile's developing lines and value labels, anchored VWAP's other band modes, a measurer's
-  extend flags, creating or editing these over MCP.
+- **Not offered**: a position's reverse action, its alerts, "Open P&L" for a position whose entry no bar
+  has traded, one drawn in the future included (TradingView shows one; here `P&L: —`), the volume
+  profile's developing lines and value labels, anchored VWAP's other band modes, a measurer's extend
+  flags, creating or editing these over MCP.
 
 ## Tests
 
@@ -257,7 +308,7 @@ renderer; it is not a comparison with TradingView.
 | Bands on and off, the fill, a source change; a chart with no volume | Anchored VWAP |
 | Rows, up/down/delta, left and right, the point of control extended; a range before the loaded bars; scrolling back | profiles |
 | Labels' readability over dense candles in both themes | measurers |
-| The Forecast menu: width, section headings, scrolling in a short window, keyboard | the tile's corner |
+| The Forecast menu: width, section headings, scrolling in a short window, keyboard | the tile's arrow |
 
 ## Sources
 

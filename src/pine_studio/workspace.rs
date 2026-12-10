@@ -63,7 +63,7 @@ impl PineStudio {
         }
     }
 
-    /// Scripts exist but none is open: say so and offer the picker, which is under the bar.
+    /// Scripts exist but none is open: say so and offer the picker.
     fn no_script_open(&mut self, ui: &mut Ui) {
         centered(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 12.0;
@@ -189,7 +189,7 @@ impl PineStudio {
             };
             split::show(
                 ui,
-                Id::new(("script-workspace", horizontal)),
+                Id::unique(("script-workspace", horizontal)),
                 spec,
                 &mut state,
                 |ui| {
@@ -288,7 +288,7 @@ fn editor_pane(
     };
     split::show(
         ui,
-        Id::new("script-ai-split"),
+        Id::unique("script-ai-split"),
         spec,
         &mut state,
         |ui| editor_and_debug(ui, open, shared, cmds, changed, profile_column),
@@ -362,7 +362,7 @@ fn editor_and_debug(
     };
     split::show(
         ui,
-        Id::new("script-debug-split"),
+        Id::unique("script-debug-split"),
         spec,
         &mut state,
         draw_editor,
@@ -424,7 +424,7 @@ fn preview_pane(
     let problems = input.problems.clone();
     split::show(
         &mut middle_ui,
-        Id::new("script-preview-drawer"),
+        Id::unique("script-preview-drawer"),
         spec,
         &mut drawer_state,
         |ui| super::preview::chart::chart(ui, &mut preview.borrow_mut(), input, cmds),
@@ -441,7 +441,10 @@ fn preview_pane(
                         preview.borrow_mut().apply_input_edit(edit);
                     }
                 }
-                DrawerTab::Report => drawer::report(ui, preview.borrow().visual()),
+                DrawerTab::Report => {
+                    let preview = preview.borrow();
+                    drawer::report(ui, preview.visual(), preview.coverage());
+                }
                 DrawerTab::Problems => {
                     let mut at = copied.borrow_mut();
                     if let Some(diagnostic) = drawer::problems(ui, &problems, &mut at) {

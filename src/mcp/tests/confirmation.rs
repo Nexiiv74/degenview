@@ -6,6 +6,7 @@ use super::{ALL, Harness, call, error_code};
 use crate::mcp::confirm::PENDING_TTL;
 use crate::mcp::paper::PaperCommand;
 use crate::model::mcp::{McpAuditKind, McpAuditOutcome};
+use crate::service::work_queue::wait_until;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
@@ -225,12 +226,11 @@ fn the_activity_log_shows_the_call_that_was_held_the_answer_and_the_call_that_ra
     harness.confirmations().approve(Instant::now(), id);
     assert_eq!(remove(&url, "tok")["isError"], json!(false));
 
-    let deadline = Instant::now() + Duration::from_secs(3);
     let mut rows = Vec::new();
-    while rows.len() < 3 && Instant::now() < deadline {
+    wait_until("the three rows were never queued", || {
         rows.extend(harness.shared.audit().take(0, false));
-        std::thread::sleep(Duration::from_millis(20));
-    }
+        rows.len() >= 3
+    });
     let summary: Vec<_> = rows
         .iter()
         .map(|row| (row.kind, row.outcome, row.code.as_str(), row.tool.as_str()))
@@ -300,7 +300,7 @@ fn a_dry_run_is_never_asked_about() {
     use crate::model::paper::{PaperInstrument, PaperOrderRequest};
     let instrument: PaperInstrument = serde_json::from_value(json!({
         "key": "BINANCE:BTCUSDT",
-        "source": serde_json::to_value(crate::model::DataSource::Binance).unwrap(),
+        "source": serde_json::to_value(degenview_market_core::DataSource::Binance).unwrap(),
     }))
     .unwrap();
     let request = Box::new(PaperOrderRequest {
@@ -336,11 +336,11 @@ mod summaries {
     use crate::clock::now_ms;
     use crate::host::mcp::confirmation as describe;
     use crate::mcp::bridge::McpError;
-    use crate::model::DataSource;
     use crate::model::paper::{
         PaperAccountSettings, PaperCurrency, PaperInstrument, PaperOrderChanges, PaperOrderRequest,
         PaperOrderSide, PaperOrderType, PaperQuote, PaperTimeInForce,
     };
+    use degenview_market_core::DataSource;
 
     fn instrument() -> PaperInstrument {
         PaperInstrument::chart("BTCUSDT", "Bitcoin", DataSource::Binance)

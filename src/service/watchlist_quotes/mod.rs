@@ -8,24 +8,28 @@
 
 mod book;
 mod engine;
-mod provider;
+#[cfg(test)]
+mod live_tests;
+pub(in crate::service) mod provider;
 mod quote_stream;
 
-use crate::lock::lock;
 pub use book::WatchlistQuoteBook;
+use degenview_market_core::lock::lock;
 pub use engine::Config;
 #[cfg(test)]
-pub use engine::Outcome;
+pub use engine::SIDEBAR_LEASE_MS;
 pub use provider::QuoteProvider;
 #[cfg(test)]
-pub use provider::{QuoteFailure, QuoteRequest};
+pub use provider::Supply;
 
 use crate::clock::now_ms;
 use crate::model::alert::AlertProviderHealth;
-use crate::model::{DataSource, InstrumentId};
+use crate::service::venues;
+use degenview_market::venue::streams::{QuoteStream, StreamTick};
+use degenview_market_core::{DataSource, InstrumentId};
 use engine::Engine;
 use provider::LiveProvider;
-use quote_stream::{QuoteSocket, StreamTick};
+use quote_stream::QuoteSocket;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -50,7 +54,12 @@ impl WatchlistQuoteCoordinator {
     /// Starts the background loop. `repaint` is called (from that thread) whenever a
     /// quote changed.
     pub fn new(book: WatchlistQuoteBook, repaint: Arc<dyn Fn() + Send + Sync>) -> Self {
-        Self::with_provider(book, repaint, Arc::new(LiveProvider), Config::default())
+        Self::with_provider(
+            book,
+            repaint,
+            Arc::new(LiveProvider::app()),
+            Config::default(),
+        )
     }
 
     pub fn with_provider(
@@ -59,12 +68,16 @@ impl WatchlistQuoteCoordinator {
         provider: Arc<dyn QuoteProvider>,
         config: Config,
     ) -> Self {
-        let engine = Arc::new(Mutex::new(Engine::new(book.clone(), config)));
+        let engine = Arc::new(Mutex::new(Engine::new(
+            book.clone(),
+            config,
+            provider.as_ref(),
+        )));
         let shutdown = Arc::new(AtomicBool::new(false));
         {
             let (engine, book, shutdown) =
                 (Arc::clone(&engine), book.clone(), Arc::clone(&shutdown));
-            std::thread::spawn(move || run(&engine, &book, provider.as_ref(), &repaint, &shutdown));
+            std::thread::spawn(move || run(&engine, &book, &provider, &repaint, &shutdown));
         }
         Self {
             inner: Arc::new(CoordinatorInner { engine, shutdown }),
@@ -106,14 +119,17 @@ impl Drop for CoordinatorInner {
 }
 
 fn run(
-    engine: &Mutex<Engine>,
+    engine: &Arc<Mutex<Engine>>,
     book: &WatchlistQuoteBook,
-    provider: &dyn QuoteProvider,
+    provider: &Arc<dyn QuoteProvider>,
     repaint: &Arc<dyn Fn() + Send + Sync>,
     shutdown: &AtomicBool,
 ) {
     let (sender, receiver): (_, Receiver<StreamTick>) = mpsc::channel();
     let mut sockets: HashMap<DataSource, QuoteSocket> = HashMap::new();
+    let streamed: Vec<(DataSource, &dyn QuoteStream)> = venues()
+        .filter_map(|venue| Some((venue.info().id, venue.quote_stream()?)))
+        .collect();
     let mut last_round = i64::MIN / 2;
     let mut seen_revision = book.revision();
 
@@ -123,8 +139,12 @@ fn run(
         let (streams, interval, active, renew) = {
             let mut guard = lock(engine);
             guard.expire_leases(now);
+            guard.set_daily_change(crate::model::watchlist::daily_change::active(), now);
             (
-                DataSource::QUOTE_STREAMS.map(|source| (source, guard.stream_products(source))),
+                streamed
+                    .iter()
+                    .map(|&(source, stream)| (source, stream, guard.stream_products(source)))
+                    .collect::<Vec<_>>(),
                 guard.poll_interval_ms(),
                 guard.has_subscriptions(),
                 guard.lease_aging(now),
@@ -136,15 +156,19 @@ fn run(
         }
 
         // One socket per streamed source, for every product any visible sidebar shows of it.
-        for (source, products) in streams {
-            if sockets.get(&source).map(QuoteSocket::products) == Some(products.as_slice()) {
+        for (source, stream, products) in streams {
+            if let Some(socket) = sockets.get_mut(&source)
+                && !products.is_empty()
+                && (socket.products() == products || socket.retarget(stream, &products))
+            {
                 continue;
             }
             sockets.remove(&source);
-            if !products.is_empty()
-                && let Some(socket) = QuoteSocket::connect(source, products, sender.clone())
-            {
-                sockets.insert(source, socket);
+            if !products.is_empty() {
+                sockets.insert(
+                    source,
+                    QuoteSocket::connect(stream, products, sender.clone()),
+                );
             }
         }
 
@@ -155,7 +179,16 @@ fn run(
 
         if active && now - last_round >= interval {
             last_round = now;
-            engine::poll(engine, provider, &now_ms);
+            engine::poll(engine, provider.as_ref(), &now_ms);
+            // The previous closes of markets that lack one are read on each source's own lane, so a
+            // slow candle endpoint never holds back the prices, the ticks or the repaints.
+            let asked_at = now_ms();
+            for instrument in lock(engine).claim_references(asked_at) {
+                let (engine, provider) = (Arc::clone(engine), Arc::clone(provider));
+                crate::service::work_queue::submit_for(instrument.source, move || {
+                    engine::look_up_reference(&engine, provider.as_ref(), &instrument, asked_at);
+                });
+            }
         }
 
         let revision = book.revision();

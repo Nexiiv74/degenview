@@ -14,20 +14,19 @@ use crate::i18n::tr;
 use crate::model::chart::kind::{LineDash, Rgba};
 use crate::model::drawings::style::DrawingStyle;
 use crate::model::forecast;
+use crate::model::forecast::fixed_profile::Selection;
 use crate::model::forecast::style::{ProfileOptions, ProfileVolume, RowsLayout};
 use crate::model::forecast::volume_profile::RowSize;
 use crate::model::{Anchor, Geometry};
 use crate::ui::drawing::geometry::line as lines;
-use eframe::egui::{Pos2, Rect, pos2, vec2};
+use eframe::egui::{Pos2, Rect, Vec2, pos2, vec2};
 
 /// How far (px) beyond the shape its labels may reach, for its bounds.
 const REACH: f32 = 60.0;
-/// A row shorter than this (px) is still drawn this tall, so a thin row is not invisible.
-const MIN_ROW_HEIGHT: f32 = 0.5;
-/// The share of its colour's opacity a row outside the value area keeps.
-const OUTSIDE_VALUE_AREA: f32 = 0.55;
 /// The opacity of the shade between a VWAP's bands.
 const BAND_SHADE: f32 = 0.12;
+/// Space (px) between a note and the point or histogram it stands above.
+const NOTE_GAP: f32 = 7.0;
 
 /// Builds the screen shape of an anchored VWAP or a volume profile. `anchors` are the geometry's
 /// anchors on screen, already checked to be finite.
@@ -39,7 +38,9 @@ pub(super) fn project(
 ) -> Option<Screen> {
     let screen = match geometry {
         Geometry::Vwap { at } => vwap(*at, style, proj, &anchors),
-        Geometry::FixedProfile { a, b } => profile(Range::Fixed(*a, *b), style, proj, &anchors),
+        Geometry::FixedProfile { a, b, basis } => {
+            profile(Range::Fixed(*a, *b, *basis), style, proj, &anchors)
+        }
         Geometry::AnchoredProfile { at } => profile(Range::Anchored(*at), style, proj, &anchors),
         _ => return None,
     }?;
@@ -66,8 +67,9 @@ fn before_the_loaded_bars(proj: &Projection, time_ms: i64) -> bool {
     proj.times.index_of(time_ms) < -0.5
 }
 
-/// A grey note on a plate, for what cannot be shown.
-fn note(at: Pos2, text: &str) -> PivotLabel {
+/// A grey note on a plate, for what cannot be shown, on `at` as `edge` says
+/// ([`PivotLabel::edge`]) and always whole in the plot below the header and the values line.
+fn note(at: Pos2, edge: Vec2, text: &str) -> PivotLabel {
     PivotLabel {
         at,
         text: text.to_owned(),
@@ -75,11 +77,22 @@ fn note(at: Pos2, text: &str) -> PivotLabel {
             fill: [88, 88, 88, 255],
             ink: [255, 255, 255, 255],
         },
-        place: LabelPlace::Beside,
+        place: LabelPlace::Within,
         push: vec2(0.0, -1.0),
-        edge: vec2(0.0, 0.0),
+        edge,
         on_select: false,
     }
+}
+
+/// A note standing above a point.
+fn note_above(at: Pos2, text: &str) -> PivotLabel {
+    note(at - vec2(0.0, NOTE_GAP), vec2(0.0, 1.0), text)
+}
+
+/// Whether anything drawn from `left` to `right` is in sight across the plot: what a note of it
+/// goes by.
+fn reaches(proj: &Projection, left: f32, right: f32) -> bool {
+    right >= proj.plot.left() && left <= proj.plot.right()
 }
 
 // MARK: Anchored VWAP
@@ -96,17 +109,15 @@ fn vwap(
     let series = forecast::volume_profile::anchored_vwap(bars, first, options.source);
     let mut screen = Screen::empty();
 
-    // Only the stretch the plot can see (with a bar of margin) is made into a path.
-    let (left, right) = (
-        proj.plot.left() - proj.slot_width,
-        proj.plot.right() + proj.slot_width,
+    // Only the stretch the plot can see (with a bar of margin) is made into a path: counted in
+    // bars, as a slot past an edge may be far wider than an ordinary one.
+    let (from, to) = (
+        proj.index_at(proj.plot.left()) - 1.0,
+        proj.index_at(proj.plot.right()) + 1.0,
     );
     let visible: Vec<&forecast::volume_profile::VwapPoint> = series
         .iter()
-        .filter(|point| {
-            let x = proj.x_at_index(point.index as f64);
-            x >= left && x <= right
-        })
+        .filter(|point| (from..=to).contains(&(point.index as f64)))
         .collect();
     let path = |offset: f64| -> Vec<Pos2> {
         visible
@@ -158,12 +169,17 @@ fn vwap(
         )
     });
     screen.handles = vertex_handles(&[at]);
-    if series.is_empty() && first < bars.len() {
-        screen.labels.push(note(at, tr!("No volume data")));
-    } else if before_the_loaded_bars(proj, anchor.time_ms) {
-        screen
-            .labels
-            .push(note(at, tr!("From the loaded bars only")));
+    // A VWAP runs from its anchor to the newest bar.
+    let newest = bars.len().saturating_sub(1) as f64;
+    let end = proj.x_at_index(newest) + proj.width_at(newest) / 2.0;
+    if reaches(proj, at.x, end) {
+        if series.is_empty() && first < bars.len() {
+            screen.labels.push(note_above(at, tr!("No volume data")));
+        } else if before_the_loaded_bars(proj, anchor.time_ms) {
+            screen
+                .labels
+                .push(note_above(at, tr!("From the loaded bars only")));
+        }
     }
     Some(screen)
 }
@@ -173,9 +189,59 @@ fn vwap(
 /// Which bars a profile covers.
 enum Range {
     /// Between two times.
-    Fixed(Anchor, Anchor),
+    Fixed(Anchor, Anchor, Option<degenview_market_core::Timeframe>),
     /// From a time to the latest bar.
     Anchored(Anchor),
+}
+
+struct ProfileInput<'a> {
+    bars: &'a [degenview_market_core::Kline],
+    left: f32,
+    right: f32,
+    tick: Option<f64>,
+    partial: bool,
+}
+
+fn profile_input<'a>(range: &Range, proj: &'a Projection<'_>) -> Option<ProfileInput<'a>> {
+    let bars = proj.times.bars();
+    let last = bars.len().checked_sub(1)?;
+    if let Range::Fixed(a, b, Some(basis)) = *range
+        && let Some(history) = proj.fixed_profile_history
+        && let Some(selection) = Selection::new(a.time_ms, b.time_ms, basis)
+    {
+        let window = selection.window;
+        let loaded = window.loaded(bars);
+        let source = history.bars.get(&selection);
+        return Some(ProfileInput {
+            bars: source.map_or(loaded, |finer| finer.as_slice()),
+            left: proj.x(window.start) - proj.width_at_time(window.start) / 2.0,
+            right: proj.x(window.end) - proj.width_at_time(window.end) / 2.0,
+            tick: history.tick,
+            partial: source.is_none()
+                && (loaded
+                    .first()
+                    .is_none_or(|bar| bar.open_time != window.start)
+                    || loaded
+                        .last()
+                        .is_none_or(|bar| bar.close_time.saturating_add(1) != window.end)),
+        });
+    }
+    let (a, b) = match *range {
+        Range::Fixed(a, b, _) => (
+            a.time_ms.min(b.time_ms),
+            bar_at(proj, a.time_ms.max(b.time_ms)),
+        ),
+        Range::Anchored(at) => (at.time_ms, last),
+    };
+    let first = bar_at(proj, a);
+    let last = last.min(b);
+    Some(ProfileInput {
+        bars: bars.get(first..=last)?,
+        left: proj.x_at_index(first as f64) - proj.width_at(first as f64) / 2.0,
+        right: proj.x_at_index(last as f64) + proj.width_at(last as f64) / 2.0,
+        tick: None,
+        partial: before_the_loaded_bars(proj, a),
+    })
 }
 
 fn profile(
@@ -185,90 +251,95 @@ fn profile(
     points: &[Pos2],
 ) -> Option<Screen> {
     let options = &style.profile;
-    let bars = proj.times.bars();
     let mut screen = Screen::empty();
     screen.handles = vertex_handles(points);
-    if bars.is_empty() {
+    let Some(ProfileInput {
+        bars,
+        left,
+        right,
+        tick,
+        partial,
+    }) = profile_input(&range, proj)
+    else {
         return Some(screen);
-    }
-    let (first, last) = match range {
-        Range::Fixed(a, b) => {
-            let (a, b) = (bar_at(proj, a.time_ms), bar_at(proj, b.time_ms));
-            (a.min(b), a.max(b))
-        }
-        Range::Anchored(at) => (bar_at(proj, at.time_ms), bars.len() - 1),
     };
-    if first >= bars.len() {
+    let Some(first) = bars.first() else {
         return Some(screen);
-    }
-    let last = last.min(bars.len() - 1);
+    };
 
     // The rows: a number of them, or rows of so many of the chart's price steps.
     let size = match options.layout {
         RowsLayout::Rows => RowSize::Count(options.rows),
-        RowsLayout::Ticks => {
-            RowSize::Height(f64::from(options.ticks) * proj.format.tick_size(bars[first].close))
+        RowsLayout::Ticks => RowSize::Height(
+            f64::from(options.ticks) * tick.unwrap_or_else(|| proj.format.tick_size(first.close)),
+        ),
+    };
+    let fraction = f64::from(options.value_area) / 100.0;
+    let built = match range {
+        Range::Fixed(..) => forecast::volume_profile::fixed_profile(bars, size, tick, fraction),
+        Range::Anchored(..) => {
+            forecast::volume_profile::profile(bars, 0, bars.len() - 1, size, fraction)
         }
     };
-    let left = proj.x_at_index(first as f64) - proj.slot_width / 2.0;
-    let right = proj.x_at_index(last as f64) + proj.slot_width / 2.0;
-    let Some(built) = forecast::volume_profile::profile(
-        bars,
-        first,
-        last,
-        size,
-        f64::from(options.value_area) / 100.0,
-    ) else {
-        screen.labels.push(note(
-            pos2(left.max(proj.plot.left()), proj.plot.top() + 20.0),
-            tr!("No volume data"),
-        ));
+    let Some(built) = built else {
+        let on_plot = reaches(proj, left, right);
+        // Where the histogram was asked for: between the two points, or above the only one.
+        let text = tr!("No volume data");
+        match points {
+            [a, b] if on_plot => screen.labels.push(note(a.lerp(*b, 0.5), Vec2::ZERO, text)),
+            [at] if on_plot => screen.labels.push(note_above(*at, text)),
+            _ => {}
+        }
         return Some(screen);
     };
 
     histogram(&mut screen, &built, options, proj, left, right);
-    let starts = match range {
-        Range::Fixed(a, b) => a.time_ms.min(b.time_ms),
-        Range::Anchored(at) => at.time_ms,
-    };
-    if before_the_loaded_bars(proj, starts) {
-        screen.labels.push(note(
-            pos2(left.max(proj.plot.left()), proj.plot.top() + 20.0),
-            tr!("From the loaded bars only"),
-        ));
-    }
     // The point of control and the edges of the value area, across the range.
-    let line = |price: f64, to: f32, color: Rgba, width: f32, dash: LineDash| Styled {
-        path: vec![
-            pos2(left, proj.scale.y(price)),
-            pos2(to, proj.scale.y(price)),
-        ],
-        color,
-        width,
-        dash,
+    let saved_range = matches!(range, Range::Fixed(_, _, Some(_)));
+    let shown = |to: f32| {
+        if saved_range {
+            (left.max(proj.plot.left()), to.min(proj.plot.right()))
+        } else {
+            (left, to)
+        }
+    };
+    let line = |price: f64, to: f32, color: Rgba, width: f32, dash: LineDash| {
+        let (from, to) = shown(to);
+        // A 1m chart can put the left edge thousands of bars off-screen. Limit the length
+        // before the painter expands a dashed stroke into individual segments.
+        (from <= to).then(|| Styled {
+            path: vec![
+                pos2(from, proj.scale.y(price)),
+                pos2(to, proj.scale.y(price)),
+            ],
+            color,
+            width,
+            dash,
+        })
+    };
+    // An extended point of control stays in sight after the range has left the plot.
+    let line_end = if options.poc && options.extend_poc {
+        proj.plot.right().max(right)
+    } else {
+        right
     };
     if options.poc {
-        let to = if options.extend_poc {
-            proj.plot.right().max(right)
-        } else {
-            right
-        };
-        screen.styled.push(line(
+        screen.styled.extend(line(
             built.poc_price(),
-            to,
+            line_end,
             options.poc_color,
-            1.5,
-            LineDash::Solid,
+            options.poc_width,
+            options.poc_dash,
         ));
     }
     if options.value_area_lines {
         for price in [built.value_area_high(), built.value_area_low()] {
-            screen.styled.push(line(
+            screen.styled.extend(line(
                 price,
                 right,
                 options.value_area_color,
-                1.0,
-                LineDash::Dashed,
+                options.value_area_width,
+                options.value_area_dash,
             ));
         }
     }
@@ -278,17 +349,30 @@ fn profile(
         proj.scale.y(built.rows[0].low),
     );
     let (top, bottom) = (top.min(bottom), top.max(bottom));
-    screen.guides.extend([
-        [pos2(left, top), pos2(right, top)],
-        [pos2(left, bottom), pos2(right, bottom)],
-        [pos2(left, top), pos2(left, bottom)],
-        [pos2(right, top), pos2(right, bottom)],
-    ]);
+    if partial && reaches(proj, left, line_end) {
+        screen.labels.push(note(
+            pos2(left, top - NOTE_GAP),
+            vec2(-1.0, 1.0),
+            tr!("From the loaded bars only"),
+        ));
+    }
+    let (from, to) = shown(right);
+    if from <= to {
+        screen.guides.extend([
+            [pos2(from, top), pos2(to, top)],
+            [pos2(from, bottom), pos2(to, bottom)],
+        ]);
+        for edge in [left, right] {
+            if (from..=to).contains(&edge) {
+                screen.guides.push([pos2(edge, top), pos2(edge, bottom)]);
+            }
+        }
+    }
     Some(screen)
 }
 
 /// The bars of the histogram, from the range's left edge (or its right, leftwards) as wide as the
-/// longest bar is allowed, each in its mode's colours, those outside the value area faded.
+/// longest bar is allowed, with separate colors inside and outside the value area.
 fn histogram(
     screen: &mut Screen,
     built: &forecast::volume_profile::Profile,
@@ -315,15 +399,27 @@ fn histogram(
         return;
     }
     let length = |volume: f64| (volume / scale) as f32 * longest;
+    let pixel = 1.0 / proj.pixels_per_point;
     for (index, row) in built.rows.iter().enumerate() {
         let (y0, y1) = (proj.scale.y(row.high), proj.scale.y(row.low));
         let (top, bottom) = (y0.min(y1), y0.max(y1));
         if bottom < proj.plot.top() - 1.0 || top > proj.plot.bottom() + 1.0 {
             continue;
         }
-        let bottom = bottom.max(top + MIN_ROW_HEIGHT);
-        let inside = index >= built.value_area.0 && index <= built.value_area.1;
-        let tint = |color: Rgba| faded(color, if inside { 1.0 } else { OUTSIDE_VALUE_AREA });
+        // A single row can contain all volume at one price. Give it at least one pixel.
+        // Between multiple rows, leave a pixel of space where the chart scale has room.
+        let space = bottom - top - pixel;
+        let inset = if built.rows.len() == 1 {
+            space.min(0.0) / 2.0
+        } else {
+            space.clamp(0.0, pixel) / 2.0
+        };
+        let (top, bottom) = (top + inset, bottom - inset);
+        let (up_color, down_color) = if (built.value_area.0..=built.value_area.1).contains(&index) {
+            (options.up, options.down)
+        } else {
+            (options.outside_up, options.outside_down)
+        };
         let mut bar = |from: f32, to: f32, color: Rgba| {
             if (to - from).abs() > 0.0 {
                 screen.boxes.push(ColorBox {
@@ -331,27 +427,23 @@ fn histogram(
                         pos2(origin + direction * from, top),
                         pos2(origin + direction * to, bottom),
                     ),
-                    color: tint(color),
+                    color,
                 });
             }
         };
         match options.volume {
-            ProfileVolume::Total => bar(0.0, length(row.total()), options.up),
+            ProfileVolume::Total => bar(0.0, length(row.total()), up_color),
             ProfileVolume::UpDown => {
                 let up = length(row.up);
-                bar(0.0, up, options.up);
-                bar(up, up + length(row.down), options.down);
+                bar(0.0, up, up_color);
+                bar(up, up + length(row.down), down_color);
             }
             ProfileVolume::Delta => {
                 let delta = row.up - row.down;
                 bar(
                     0.0,
                     length(delta.abs()),
-                    if delta >= 0.0 {
-                        options.up
-                    } else {
-                        options.down
-                    },
+                    if delta >= 0.0 { up_color } else { down_color },
                 );
             }
         }

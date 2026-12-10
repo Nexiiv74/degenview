@@ -42,7 +42,7 @@ pub(super) fn permissions_sheet(
     };
     let mut close = false;
 
-    sheet::show(ctx, Id::new("mcp-permissions"), SHEET_WIDTH, |ui| {
+    sheet::show(ctx, Id::unique("mcp-permissions"), SHEET_WIDTH, |ui| {
         ui.add_space(24.0);
         sheet::inset(ui, |ui| match client {
             Some(client) => {
@@ -72,7 +72,7 @@ pub(super) fn permissions_sheet(
                 ui,
                 Icon::Link,
                 tr!("Remote ceiling"),
-                tr!("The most a credential with remote access can do, even on this Mac."),
+                crate::platform::mcp_remote_ceiling_hint(),
                 theme::text_secondary(),
             ),
             None => sheet::header(
@@ -170,7 +170,7 @@ fn client_remote_block(
                                 "Held to the remote ceiling, and every change waits for your approval."
                             )
                         } else {
-                            tr!("Off: this credential works from this Mac only.")
+                            crate::platform::mcp_local_only()
                         },
                     );
                 });
@@ -228,7 +228,7 @@ fn client_remote_block(
                     let width = ui.available_width();
                     let response = field(
                         ui,
-                        Id::new("mcp-range"),
+                        Id::unique("mcp-range"),
                         &mut state.range_text,
                         "192.168.1.0/24",
                         width,
@@ -308,7 +308,7 @@ fn range_chip(ui: &mut Ui, text: &str) -> bool {
     );
     let response = ui.interact(
         mark,
-        ui.id().with(("mcp-range-remove", text)),
+        ui.scope_id().with(("mcp-range-remove", text)),
         Sense::click(),
     );
     icons::paint(
@@ -439,14 +439,14 @@ fn permission_row(
                     response.on_hover_text(tr!("Can change DegenView"));
                 }
                 ui.label(kit::text(
-                    permission.title(),
+                    permission.local_title(),
                     12.5,
                     kit::MEDIUM,
                     theme::text_primary(),
                 ))
                 .on_hover_text(permission.id());
             });
-            caption(ui, permission.detail());
+            caption(ui, permission.local_detail());
             if held_back {
                 ui.label(kit::text(
                     tr!("Held back: the maximum does not allow this"),

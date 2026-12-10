@@ -6,13 +6,13 @@
 //! drawing; linked charts follow through the same time-range sync as any other pan.
 
 use super::{ChartCard, Projection};
-use crate::format;
-use crate::model::Kline;
-use crate::model::Timeframe;
 use crate::model::chart::canvas::COLLAPSED_PANE_HEIGHT;
 use crate::ui::chart::canvas::{self, CanvasStyle};
+use crate::ui::chart::time_tag;
 use crate::ui::theme;
-use eframe::egui::{Align2, Color32, Painter, Pos2, Rect, Stroke, Vec2};
+use degenview_market_core::Kline;
+use degenview_market_core::market::bucket::Grid;
+use eframe::egui::{Painter, Rect, Stroke};
 use std::time::{Duration, Instant};
 
 /// How long the marker stays up.
@@ -30,19 +30,6 @@ pub enum Scrolled {
     NoBars,
 }
 
-/// The label a marked bar carries: the date for a daily or longer bar, the date and time below,
-/// with seconds on a candle shorter than a minute.
-pub fn marker_label(open_time_ms: i64, timeframe: Option<Timeframe>) -> String {
-    let full = format::timestamp(open_time_ms);
-    match timeframe {
-        Some(timeframe) if !timeframe.is_intraday() => {
-            full.split(' ').next().unwrap_or(&full).to_owned()
-        }
-        Some(timeframe) if timeframe.is_subminute() => format::timestamp_seconds(open_time_ms),
-        _ => full,
-    }
-}
-
 impl ChartCard {
     /// Scrolls so the bar holding `time_ms` sits in the middle of the view, and marks it. A time
     /// past the newest bar means the newest. The bars are the ones the chart draws: a price-based
@@ -56,18 +43,23 @@ impl ChartCard {
         let Some(first) = candles.first() else {
             return Scrolled::NoBars;
         };
+        let widths = self.bar_widths(candles);
+        let axis = self.bar_axis(total, widths.as_deref());
         // Linked charts follow the move: the frame that draws next measures it from here.
         self.scroll_from.get_or_insert(self.viewport.horizontal);
         let horizontal = &mut self.viewport.horizontal;
         if time_ms < first.open_time {
-            horizontal.right_offset = horizontal.offset_limits(total).1;
+            horizontal.right_offset = horizontal.offset_limits(axis).1;
             return Scrolled::BeforeHistory;
         }
         let index = candles
             .partition_point(|candle| candle.open_time <= time_ms)
             .saturating_sub(1);
-        horizontal.right_offset = (total - 1 - index) as f64 - horizontal.visible as f64 / 2.0;
-        horizontal.clamp(total);
+        // The right edge lies half the bars shown (and half a unit), then the free slots, past
+        // the bar's middle.
+        let past = (horizontal.visible as f64 + 1.0) / 2.0 + axis.reserved as f64;
+        horizontal.right_offset = axis.offset_at(axis.units_at(index as f64 + 0.5) + past);
+        horizontal.clamp(axis);
         self.bar_marker = Some((candles[index].open_time, Instant::now()));
         Scrolled::Done
     }
@@ -96,6 +88,7 @@ impl ChartCard {
         pane_rects: &[Rect],
         style: &CanvasStyle,
         main_visible: bool,
+        grid: Grid,
     ) {
         let Some((time_ms, since)) = self.bar_marker else {
             return;
@@ -124,30 +117,15 @@ impl ChartCard {
                 canvas::vertical(painter, x, (pane.top(), pane.bottom()), line);
             }
         }
-        let label = marker_label(time_ms, self.timeframe);
-        let width = (label.chars().count() as f32 * 6.4 + 20.0) * style.time_size / 9.0;
-        let tag = Rect::from_center_size(
-            Pos2::new(x, rect.bottom() - style.time_axis_height() / 2.0),
-            Vec2::new(width, style.time_axis_height() - 6.0),
-        )
-        .intersect(Rect::from_min_max(
-            Pos2::new(plot.left(), plot.bottom()),
-            Pos2::new(plot.right(), rect.bottom()),
-        ));
-        painter.rect_filled(tag, 3.0, accent);
-        painter.text(
-            tag.center(),
-            Align2::CENTER_CENTER,
-            label,
-            style.time_font(),
-            Color32::WHITE,
-        );
+        let label = self.time_text(time_ms, grid);
+        time_tag::paint(painter, plot, rect, x, label, accent, style);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use degenview_market_core::Timeframe;
 
     fn candles(count: i64) -> Vec<Kline> {
         (0..count)
@@ -199,18 +177,53 @@ mod tests {
     }
 
     #[test]
+    fn a_scroll_over_volume_sized_slots_centres_the_bar_asked_for() {
+        use crate::model::chart::canvas::visible_window_of;
+        use crate::model::chart::kind::ChartType;
+        // The oldest 200 trade a hundred times what the newest 300 do: far wider slots.
+        let mut bars = candles(500);
+        for bar in &mut bars[..200] {
+            bar.volume = 100.0;
+        }
+        let mut card = ChartCard::default();
+        card.set_chart_type(ChartType::VolumeCandles);
+        card.set_market_volume(true);
+        assert_eq!(card.scroll_to_time(100 * 3_600_000, &bars), Scrolled::Done);
+        let widths = card.bar_widths(&bars).expect("volume");
+        let horizontal = card.viewport.horizontal;
+        let reserved = card.reserved_slots();
+        let window = visible_window_of(
+            500,
+            horizontal.visible,
+            horizontal.right_offset,
+            reserved,
+            Some(&widths),
+        );
+        assert!((window.start..window.end).contains(&100), "{window:?}");
+        let axis = card.bar_axis(500, Some(&widths));
+        let left =
+            axis.right_edge(horizontal.right_offset) - (horizontal.visible + reserved) as f64;
+        let middle = left + horizontal.visible as f64 / 2.0;
+        // Half a unit past the bar's middle, as over even slots.
+        assert!(
+            (middle - widths.units_at(100.5) - 0.5).abs() < 1e-9,
+            "{middle}"
+        );
+    }
+
+    #[test]
     fn linked_charts_are_told_about_the_scroll() {
-        use crate::model::DataSource;
+        use degenview_market_core::DataSource;
         let bars = candles(500);
         let mut card = ChartCard::default();
         card.scroll_to_time(100 * 3_600_000, &bars);
         // The next frame starts from where the view was before the scroll, so it sees the move.
         card.begin_sync_frame();
-        card.end_sync_frame(DataSource::Binance, &bars);
+        card.end_sync_frame(("X", DataSource::Binance), &bars);
         assert!(card.sync_change.is_some());
         // And a frame after that has nothing new to report.
         card.begin_sync_frame();
-        card.end_sync_frame(DataSource::Binance, &bars);
+        card.end_sync_frame(("X", DataSource::Binance), &bars);
         assert!(card.sync_change.is_none());
     }
 
@@ -234,7 +247,11 @@ mod tests {
             ..Default::default()
         };
         let built = card
-            .constructed_series(&bars, ChartType::Renko)
+            .constructed_series(
+                &bars,
+                ChartType::Renko,
+                ("BTCUSDT", degenview_market_core::DataSource::Binance),
+            )
             .expect("renko builds bars");
         assert_ne!(built.klines.len(), bars.len(), "the series differ");
         let middle = built.klines[built.klines.len() / 2].open_time;
@@ -276,29 +293,22 @@ mod tests {
     }
 
     #[test]
-    fn a_chart_of_seconds_writes_its_times_with_seconds() {
+    fn a_bar_time_is_written_as_the_tags_write_it() {
+        use crate::model::chart::moment_format;
+        use crate::model::{DateFormat, MomentFormat, TimeFormat};
         let time = 1_700_000_022_000;
         let mut card = ChartCard::default();
-        assert_eq!(card.time_text(time), "2023-11-14 22:13");
         card.set_timeframe(Timeframe::MINUTE_1);
-        assert_eq!(card.time_text(time), "2023-11-14 22:13");
+        assert_eq!(card.time_text(time, Grid::Utc), "Tue 14 Nov '23   22:13");
         card.set_timeframe(Timeframe::SECOND_30);
-        assert_eq!(card.time_text(time), "2023-11-14 22:13:42");
-    }
-
-    #[test]
-    fn the_label_has_the_detail_of_the_timeframe() {
-        let time = 1_700_000_000_000;
-        assert_eq!(
-            marker_label(time, Some(Timeframe::HOUR_1)),
-            "2023-11-14 22:13"
-        );
-        assert_eq!(marker_label(time, Some(Timeframe::DAY_1)), "2023-11-14");
-        assert_eq!(marker_label(time, Some(Timeframe::MONTH_1)), "2023-11-14");
-        assert_eq!(marker_label(time, None), "2023-11-14 22:13");
-        assert_eq!(
-            marker_label(time + 22_000, Some(Timeframe::SECOND_15)),
-            "2023-11-14 22:13:42"
-        );
+        assert_eq!(card.time_text(time, Grid::Utc), "Tue 14 Nov '23   22:13:42");
+        let chosen = MomentFormat {
+            date: Some(DateFormat::YearMonthDayDash),
+            weekday: false,
+            time: TimeFormat::Hour12,
+        };
+        moment_format::with_format(chosen, || {
+            assert_eq!(card.time_text(time, Grid::Utc), "2023-11-14   10:13:42 PM");
+        });
     }
 }

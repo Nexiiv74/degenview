@@ -1,8 +1,10 @@
 //! The chart settings window and applying one chart's appearance to the others.
 
-use crate::model::DataSource;
+use crate::model::BuiltIn;
+use crate::model::indicators::catalog::EntryKey;
 use crate::ui::chart::settings::{self, ChartSettingsAction, ChartSettingsContext};
-use crate::workspace::{ChartWorkspace, WorkspaceAction};
+use crate::workspace::{ChartWorkspace, WorkspaceAction, events};
+use degenview_market_core::{DataSource, InstrumentId};
 use eframe::egui;
 
 impl ChartWorkspace {
@@ -20,6 +22,12 @@ impl ChartWorkspace {
             return Vec::new();
         };
         let title = chart.display_title();
+        let events_errors = events::load_errors(
+            self.fundamentals.as_ref(),
+            ctx,
+            &InstrumentId::new(chart.source, &chart.symbol),
+        );
+        let before = chart.indicators;
         let outcome = settings::show(
             ctx,
             &mut self.settings_state,
@@ -30,9 +38,18 @@ impl ChartWorkspace {
                 indicators: &mut chart.indicators,
                 card: &mut chart.chart,
                 scale_mode: chart.scale_mode,
+                scale_inverted: chart.scale_inverted,
                 store: &self.store,
+                events_errors: &events_errors,
             },
         );
+        // The sheet switches built-in indicators on in place.
+        let after = chart.indicators;
+        for kind in BuiltIn::ALL {
+            if kind.applied(&after) && !kind.applied(&before) {
+                self.used_indicator(&EntryKey::Native(kind));
+            }
+        }
         let mut actions = Vec::new();
         match outcome {
             Some(ChartSettingsAction::Done) => {
@@ -55,7 +72,21 @@ impl ChartWorkspace {
             Some(ChartSettingsAction::ConfigureScript(id, anchor)) => {
                 self.toggle_script_popover(chart_id, id, anchor);
             }
+            Some(ChartSettingsAction::AddScript(script)) => {
+                self.add_script(chart_id, script);
+            }
+            Some(ChartSettingsAction::Script(command)) => {
+                self.edit_script(chart_id, &command);
+            }
             Some(ChartSettingsAction::SetScaleMode(mode)) => self.set_scale_mode(chart_id, mode),
+            Some(ChartSettingsAction::SetScaleInverted(on)) => {
+                self.set_scale_inverted(chart_id, on);
+            }
+            Some(ChartSettingsAction::SetMomentFormat(format)) => {
+                // Applied in memory even when the save fails, like the time zone.
+                crate::model::chart::moment_format::set_active(format);
+                let _ = degenview_market_core::lock::lock(&self.store).set_moment_format(format);
+            }
             Some(ChartSettingsAction::Overlay(command)) => {
                 self.apply_overlay_command(chart_id, command);
             }
@@ -93,11 +124,14 @@ impl ChartWorkspace {
         appearance: &crate::model::ChartAppearance,
         scope: crate::model::chart::template::ApplyScope,
     ) -> String {
-        let markets: Vec<(u64, DataSource)> = self
+        let markets: Vec<(u64, DataSource, bool)> = self
             .charts
             .iter()
             .filter(|chart| chart.is_market())
-            .map(|chart| (chart.id, chart.source))
+            .map(|chart| {
+                let has_volume = chart.chart.has_volume(chart.source);
+                (chart.id, chart.source, has_volume)
+            })
             .collect();
         let plan = crate::model::chart::template::plan_apply_to_all(
             &markets,
@@ -117,8 +151,8 @@ impl ChartWorkspace {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::InstrumentId;
     use crate::workspace::test_support::empty_workspace;
+    use degenview_market_core::InstrumentId;
 
     #[test]
     #[allow(clippy::field_reassign_with_default)]
@@ -155,6 +189,7 @@ mod tests {
         look.bullish = [9, 8, 7];
         look.canvas.background.mode = BackgroundMode::Gradient;
         look.canvas.margins.right = 21;
+        look.canvas.bar_countdown = false;
         look.style.chart_type = crate::model::ChartType::Renko;
         let message = workspace.apply_appearance_to_all(ids[0], &look, ApplyScope::ColorsAndCanvas);
         assert_eq!(message, "Applied the appearance to 2 charts.");

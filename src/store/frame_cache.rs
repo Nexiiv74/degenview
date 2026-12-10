@@ -9,10 +9,12 @@
 
 use super::Store;
 use super::chart::template::default_look::DefaultTemplate;
-use crate::model::Timeframe;
+use super::timeframe_favorites::TimeframePreferences;
 use crate::model::alert::pine::PineAlertSubscription;
 use crate::model::drawings::favorites::{BarPrefs, Favorite};
+use crate::model::indicators::catalog::EntryKey;
 use crate::model::webhook::WebhookEndpoint;
+use crate::store::drawing_template::DrawingPrefs;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -103,15 +105,21 @@ pub(crate) struct FrameCaches {
     muted_alerts: ChangeCached<HashSet<u64>>,
     /// `(delivered, attempted)` per alert event, for the Alerts window's history chips.
     webhook_summaries: ChangeCachedMap<u64, Option<(usize, usize)>>,
-    /// The timeframe picker's pinned list, which every chart toolbar and Pine Studio bar shows.
-    pinned_timeframes: ChangeCached<Vec<Timeframe>>,
+    /// The shared timeframe row and picker catalog.
+    timeframe_preferences: ChangeCached<TimeframePreferences>,
+    /// The starred built-in and bundled indicators, which an open indicator picker shows.
+    indicator_favorites: ChangeCached<Vec<EntryKey>>,
     /// The starred drawing tools and cursors, which every flyout row, the cursor menu and the
     /// favorites bar show.
     drawing_favorites: ChangeCached<Vec<Favorite>>,
+    /// The drawing strip's options, which every tab follows.
+    drawing_prefs: ChangeCached<DrawingPrefs>,
     /// The favorites bar's place and hidden flag.
     favorites_bar: ChangeCached<BarPrefs>,
     /// The template new charts start from, which every added chart and the template manager read.
     default_chart_template: ChangeCached<DefaultTemplate>,
+    /// Whether the blank tab's animation is paused, which that page reads every frame.
+    new_tab_animation_paused: ChangeCached<bool>,
 }
 
 impl Store {
@@ -126,6 +134,13 @@ impl Store {
             .query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
             .ok()?;
         Some((self.connection.total_changes(), version))
+    }
+
+    /// `drawing_prefs`, read again only after a write.
+    pub fn drawing_prefs_cached(&self) -> Arc<DrawingPrefs> {
+        self.frame_caches
+            .drawing_prefs
+            .get(self.change_stamp(), || self.drawing_prefs())
     }
 
     /// `pine_subscriptions`, read again only after a write. For drawing; an edit that is written
@@ -150,11 +165,18 @@ impl Store {
             .get(self.change_stamp(), || self.muted_alerts())
     }
 
-    /// `pinned_timeframes`, read again only after a write.
-    pub fn pinned_timeframes_cached(&self) -> Arc<Vec<Timeframe>> {
+    /// The timeframe row and custom catalog, read again only after a write.
+    pub fn timeframe_preferences_cached(&self) -> Arc<TimeframePreferences> {
         self.frame_caches
-            .pinned_timeframes
-            .get(self.change_stamp(), || self.pinned_timeframes())
+            .timeframe_preferences
+            .get(self.change_stamp(), || self.timeframe_preferences())
+    }
+
+    /// `indicator_favorites`, read again only after a write.
+    pub fn indicator_favorites_cached(&self) -> Arc<Vec<EntryKey>> {
+        self.frame_caches
+            .indicator_favorites
+            .get(self.change_stamp(), || self.indicator_favorites())
     }
 
     /// `drawing_favorites`, read again only after a write.
@@ -176,6 +198,13 @@ impl Store {
         self.frame_caches
             .default_chart_template
             .get(self.change_stamp(), || self.default_chart_template())
+    }
+
+    /// The saved half of `new_tab_animation_paused`, read again only after a write.
+    pub(super) fn cached_new_tab_animation_paused(&self, read: impl FnOnce() -> bool) -> Arc<bool> {
+        self.frame_caches
+            .new_tab_animation_paused
+            .get(self.change_stamp(), read)
     }
 
     /// How many of `event_id`'s webhook deliveries arrived, of how many were attempted; `None`
@@ -201,6 +230,7 @@ impl Store {
 mod tests {
     use super::*;
     use crate::store::pine::tests::subscription;
+    use degenview_market_core::Timeframe;
 
     #[test]
     fn a_cached_read_is_reused_until_a_write() {
@@ -242,7 +272,7 @@ mod tests {
     /// change through `write_raw_rows`, and the cached read sees it.
     #[test]
     fn a_remote_change_applied_by_sync_is_seen() {
-        use crate::model::{SavedView, Timeframe};
+        use crate::model::SavedView;
         let store = Store::open_in_memory().expect("open");
         assert!(store.layout_index().layouts.is_empty());
         let view = SavedView {

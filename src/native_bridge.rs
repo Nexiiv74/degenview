@@ -11,6 +11,10 @@ pub enum NativeCommand {
     OpenPineStudio,
     /// View ▸ Portfolio.
     OpenPortfolio,
+    /// File ▸ Import from TradingView….
+    ImportTradingView,
+    /// Help ▸ Setup Assistant….
+    OpenSetupAssistant,
     /// Help ▸ DegenView Documentation.
     OpenDocs,
     /// Help ▸ DegenView on GitHub.
@@ -138,6 +142,7 @@ mod menu_titles {
             // File.
             "newWindowForTab:" => tr!("New Tab").to_string(),
             "newScript:" => tr!("New Script").to_string(),
+            "importTradingView:" => tr!("Import from TradingView…").to_string(),
             "closeTab:" => tr!("Close Tab").to_string(),
             "saveCurrentLayout:" => tr!("Save").to_string(),
             // Edit.
@@ -149,18 +154,29 @@ mod menu_titles {
             // View.
             "openPineStudio:" => tr!("Pine Studio").to_string(),
             "openPortfolio:" => tr!("Portfolio").to_string(),
+            "toggleFullScreen:" => full_screen(false),
             // Window.
-            "performMiniaturize:" => tr!("Minimize").to_string(),
+            "performMiniaturize:" => tr_c!("menu bar", "Minimize").to_string(),
             "moveTabToNewWindow:" => tr!("Move Tab to New Window").to_string(),
             "mergeAllWindows:" => tr!("Merge All Windows").to_string(),
             "selectNextTab:" => tr!("Show Next Tab").to_string(),
             "selectPreviousTab:" => tr!("Show Previous Tab").to_string(),
             // Help.
+            "openSetupAssistant:" => tr!("Setup Assistant…").to_string(),
             "openDocs:" => tr!("DegenView Documentation").to_string(),
             "openGitHub:" => tr!("DegenView on GitHub").to_string(),
             "openCoffee:" => tr!("Help supporting this project").to_string(),
             _ => return None,
         })
+    }
+
+    /// The title of View's full-screen item, which says what choosing it would do.
+    pub fn full_screen(is_full_screen: bool) -> String {
+        if is_full_screen {
+            tr!("Exit Full Screen").to_string()
+        } else {
+            tr!("Enter Full Screen").to_string()
+        }
     }
 
     /// The title of the Services submenu of the application menu, which has no action.
@@ -172,16 +188,19 @@ mod menu_titles {
 #[cfg(target_os = "macos")]
 mod platform {
     use super::{NativeCommand, menu_titles};
+    use block2::RcBlock;
     use eframe::egui;
     use objc2::ffi;
     use objc2::rc::Retained;
     use objc2::runtime::{AnyClass, AnyObject, Bool, ProtocolObject, Sel};
     use objc2::sel;
     use objc2_app_kit::{
-        NSAccessibility, NSApplication, NSApplicationDelegate, NSEventModifierFlags, NSMenu,
-        NSMenuItem, NSWindow,
+        NSAccessibility, NSApplication, NSApplicationDelegate, NSEvent, NSEventMask,
+        NSEventModifierFlags, NSMenu, NSMenuItem, NSWindow, NSWindowStyleMask,
     };
     use objc2_foundation::{MainThreadMarker, NSString, ns_string};
+    use std::cell::RefCell;
+    use std::ptr::NonNull;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Mutex, OnceLock};
 
@@ -225,6 +244,52 @@ mod platform {
         TERMINATE_CANCEL
     }
 
+    thread_local! {
+        /// The latest press of the primary button, which a window drag starts from. Main thread
+        /// only, where AppKit delivers events.
+        static LAST_PRESS: RefCell<Option<Retained<NSEvent>>> = const { RefCell::new(None) };
+    }
+
+    fn remember_presses() {
+        let remember = RcBlock::new(|event: NonNull<NSEvent>| {
+            // SAFETY: AppKit hands the monitor a live event; retaining it keeps it so.
+            let press = unsafe { Retained::retain(event.as_ptr()) };
+            LAST_PRESS.with(|last| *last.borrow_mut() = press);
+            // Passed on untouched.
+            event.as_ptr()
+        });
+        // SAFETY: the block returns the event it was given, which is valid to dispatch.
+        let monitor = unsafe {
+            NSEvent::addLocalMonitorForEventsMatchingMask_handler(
+                NSEventMask::LeftMouseDown,
+                &remember,
+            )
+        };
+        // Watches for as long as the app runs.
+        std::mem::forget(monitor);
+    }
+
+    /// Hands AppKit the drag of the window that was pressed, from the press itself. winit's own
+    /// `drag_window` passes whatever event came last, and AppKit reads the pointer's place in the
+    /// window from it: after an app activation that place is its left edge, and the window jumps
+    /// sideways by as far as the pointer was from there. `false` if no press was seen.
+    pub fn drag_window() -> bool {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return false;
+        };
+        let Some(press) = LAST_PRESS.with(|last| last.borrow().clone()) else {
+            return false;
+        };
+        let Some(window) = press.window(mtm) else {
+            return false;
+        };
+        // Let go before the drag was recognised: there is nothing left to move.
+        if NSEvent::pressedMouseButtons() & 1 != 0 {
+            window.performWindowDragWithEvent(&press);
+        }
+        true
+    }
+
     pub fn intercept_quit(on: bool) {
         INTERCEPT_QUIT.store(on, Ordering::Release);
     }
@@ -252,6 +317,18 @@ mod platform {
 
     extern "C-unwind" fn open_portfolio(_d: &AnyObject, _s: Sel, _sender: Option<&AnyObject>) {
         push(NativeCommand::OpenPortfolio);
+    }
+
+    extern "C-unwind" fn import_tradingview(_d: &AnyObject, _s: Sel, _sender: Option<&AnyObject>) {
+        push(NativeCommand::ImportTradingView);
+    }
+
+    extern "C-unwind" fn open_setup_assistant(
+        _d: &AnyObject,
+        _s: Sel,
+        _sender: Option<&AnyObject>,
+    ) {
+        push(NativeCommand::OpenSetupAssistant);
     }
 
     extern "C-unwind" fn open_docs(_d: &AnyObject, _s: Sel, _sender: Option<&AnyObject>) {
@@ -364,6 +441,29 @@ mod platform {
         Bool::new(enabled)
     }
 
+    /// `menuNeedsUpdate:` of the View menu: names the full-screen item for the window in front.
+    /// AppKit leaves a translated title alone, so it would keep saying "Enter" in full screen.
+    extern "C-unwind" fn name_full_screen_item(
+        _delegate: &AnyObject,
+        _selector: Sel,
+        menu: Option<&AnyObject>,
+    ) {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let Some(item) = menu
+            .and_then(|menu| menu.downcast_ref::<NSMenu>())
+            .and_then(|menu| item_sending(menu, sel!(toggleFullScreen:)))
+        else {
+            return;
+        };
+        let is_full_screen = NSApplication::sharedApplication(mtm)
+            .keyWindow()
+            .is_some_and(|window| window.styleMask().contains(NSWindowStyleMask::FullScreen));
+        let title = menu_titles::full_screen(is_full_screen);
+        set_title(&item, &NSString::from_str(&title));
+    }
+
     fn push(command: NativeCommand) {
         if let Ok(mut commands) = COMMANDS.lock() {
             commands.push(command);
@@ -419,7 +519,7 @@ mod platform {
     /// every frame and writes only what differs. Windows without full-size content (Settings,
     /// Alerts) keep their native title bars untouched.
     pub fn center_traffic_lights(height: f64) {
-        use objc2_app_kit::{NSWindowButton, NSWindowStyleMask};
+        use objc2_app_kit::NSWindowButton;
         use objc2_foundation::{NSPoint, NSRect, NSSize};
 
         let Some(mtm) = MainThreadMarker::new() else {
@@ -483,6 +583,7 @@ mod platform {
             install_menus(&app, mtm, delegate_object);
             // Tabs are drawn by the app (`ui::window::tab_bar`); keep AppKit from adding its own.
             NSWindow::setAllowsAutomaticWindowTabbing(false, mtm);
+            remember_presses();
         });
     }
 
@@ -510,9 +611,21 @@ mod platform {
         install_action(delegate_class, sel!(openSettings:), open_settings);
         install_action(delegate_class, sel!(openPineStudio:), open_pine_studio);
         install_action(delegate_class, sel!(openPortfolio:), open_portfolio);
+        install_action(
+            delegate_class,
+            sel!(openSetupAssistant:),
+            open_setup_assistant,
+        );
         install_action(delegate_class, sel!(openDocs:), open_docs);
+        install_action(delegate_class, sel!(importTradingView:), import_tradingview);
         install_action(delegate_class, sel!(openGitHub:), open_github);
         install_action(delegate_class, sel!(openCoffee:), open_coffee);
+        // The View menu's `NSMenuDelegate` method.
+        install_action(
+            delegate_class,
+            sel!(menuNeedsUpdate:),
+            name_full_screen_item,
+        );
         install_action(
             delegate_class,
             sel!(saveCurrentLayout:),
@@ -619,6 +732,7 @@ mod platform {
         for (selector, key) in [
             (sel!(newWindowForTab:), ns_string!("t")),
             (sel!(newScript:), ns_string!("n")),
+            (sel!(importTradingView:), ns_string!("")),
             (sel!(closeTab:), ns_string!("w")),
             (sel!(saveCurrentLayout:), ns_string!("s")),
         ] {
@@ -656,13 +770,26 @@ mod platform {
         }
         menubar.addItem(&top_level(mtm, menu_titles::EDIT, &edit_menu));
 
-        // View: the two tabs that are one per app. Each opens its tab, or shows the one that is
-        // open, as the chart toolbar's buttons do.
+        // View: the two tabs that are one per app (each opens its tab, or shows the one that is
+        // open, as the chart toolbar's buttons do), and full screen.
         let view_menu = submenu(mtm, menu_titles::VIEW);
         for selector in [sel!(openPineStudio:), sel!(openPortfolio:)] {
             let item = menu_item(mtm, selector, ns_string!(""));
             unsafe { item.setTarget(Some(delegate)) };
             view_menu.addItem(&item);
+        }
+        view_menu.addItem(&NSMenuItem::separatorItem(mtm));
+        // macOS gets ⌃⌘F from this item; winit's menu bar has none. It has no target, so it goes
+        // to whichever window is in front.
+        let full_screen = menu_item(mtm, sel!(toggleFullScreen:), ns_string!("f"));
+        full_screen.setKeyEquivalentModifierMask(
+            NSEventModifierFlags::Control | NSEventModifierFlags::Command,
+        );
+        view_menu.addItem(&full_screen);
+        // SAFETY: the app delegate answers `menuNeedsUpdate:` (see `install_delegate_actions`)
+        // and lives as long as the app.
+        unsafe {
+            let _: () = objc2::msg_send![&*view_menu, setDelegate: delegate];
         }
         menubar.addItem(&top_level(mtm, menu_titles::VIEW, &view_menu));
 
@@ -682,13 +809,21 @@ mod platform {
         menubar.addItem(&top_level(mtm, menu_titles::WINDOW, &window_menu));
         app.setWindowsMenu(Some(&window_menu));
 
-        // Help: the user guide, the project's GitHub organisation and the maintainer's Buy Me a
-        // Coffee page.
+        // Help: the Setup Assistant, then the user guide, the project's GitHub organisation and the
+        // maintainer's Buy Me a Coffee page.
         let help_menu = submenu(mtm, menu_titles::HELP);
-        for selector in [sel!(openDocs:), sel!(openGitHub:), sel!(openCoffee:)] {
+        for selector in [
+            sel!(openSetupAssistant:),
+            sel!(openDocs:),
+            sel!(openGitHub:),
+            sel!(openCoffee:),
+        ] {
             let item = menu_item(mtm, selector, ns_string!(""));
             unsafe { item.setTarget(Some(delegate)) };
             help_menu.addItem(&item);
+            if selector == sel!(openSetupAssistant:) {
+                help_menu.addItem(&NSMenuItem::separatorItem(mtm));
+            }
         }
         menubar.addItem(&top_level(mtm, menu_titles::HELP, &help_menu));
         app.setHelpMenu(Some(&help_menu));
@@ -823,6 +958,10 @@ mod platform {
 
     pub fn intercept_quit(_on: bool) {}
 
+    pub fn drag_window() -> bool {
+        false
+    }
+
     pub fn center_traffic_lights(_height: f64) {}
 
     pub fn main_work_area() -> Option<[f32; 4]> {
@@ -859,10 +998,125 @@ fn top_left_frame(frame: [f64; 4], primary_height: f64) -> [f32; 4] {
     ]
 }
 
+/// Asks Windows 11 to round the corners of the app's windows, as macOS and the Linux corner pass
+/// do for theirs; a no-op elsewhere. Runs every frame, since a
+/// window is created after the app starts, and touches each window once.
+pub fn round_window_corners() {
+    #[cfg(windows)]
+    round_corners::apply();
+}
+
+/// DWM draws a window's rounded corners, antialiased and square again when maximized or
+/// fullscreen, so unlike Linux nothing is painted by the app. A tab window hides its native frame
+/// (winit keeps the overlapped-window style, `WS_CAPTION` included, and draws no frame) and comes
+/// out square, and egui has no hook for a deferred viewport's handle, so the app's windows are
+/// found by their thread. Every one is asked, including those with a native title bar, which
+/// DWM rounds anyway. The preference is write-only (`DwmGetWindowAttribute` fails with
+/// `E_INVALIDARG` for it), so the windows already handled are remembered here instead of read
+/// back. Windows 10 does not know the attribute: setting it fails, and its windows keep the
+/// square corners every window there has.
+#[cfg(windows)]
+mod round_corners {
+    use std::cell::RefCell;
+    use std::collections::HashSet;
+    use std::ffi::c_void;
+
+    type Hwnd = *mut c_void;
+
+    /// `DWMWA_WINDOW_CORNER_PREFERENCE`.
+    const WINDOW_CORNER_PREFERENCE: u32 = 33;
+    /// `DWMWCP_ROUND`: round, whatever the window's style.
+    const ROUND: u32 = 2;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn EnumThreadWindows(
+            thread: u32,
+            callback: unsafe extern "system" fn(Hwnd, isize) -> i32,
+            data: isize,
+        ) -> i32;
+        fn IsWindow(window: Hwnd) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThreadId() -> u32;
+    }
+
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmSetWindowAttribute(
+            window: Hwnd,
+            attribute: u32,
+            value: *const c_void,
+            size: u32,
+        ) -> i32;
+    }
+
+    thread_local! {
+        /// The windows (as handle values) already asked to round, whether or not the system
+        /// could: a failure on Windows 10 would only repeat.
+        static HANDLED: RefCell<HashSet<isize>> = RefCell::new(HashSet::new());
+    }
+
+    /// Rounds every window this thread owns that has not been handled yet.
+    pub fn apply() {
+        HANDLED.with(|handled| {
+            let mut handled = handled.borrow_mut();
+            // A closed window's handle value can be reused by a later window.
+            // SAFETY: `IsWindow` accepts any handle value, live or not.
+            handled.retain(|window| unsafe { IsWindow(*window as Hwnd) } != 0);
+            let data = std::ptr::from_mut(&mut *handled) as isize;
+            // SAFETY: `data` points at the set borrowed for this call, which outlives the
+            // synchronous enumeration; the callback is its only user meanwhile.
+            unsafe { EnumThreadWindows(GetCurrentThreadId(), round_unhandled, data) };
+        });
+    }
+
+    unsafe extern "system" fn round_unhandled(window: Hwnd, data: isize) -> i32 {
+        // SAFETY: `data` is the `HashSet<isize>` `apply` passed, alive and not aliased during the
+        // enumeration; `window` is a live handle for it; the attribute is set from a pointer to
+        // a local of the stated size.
+        unsafe {
+            let handled = &mut *(data as *mut HashSet<isize>);
+            // `insert` is false for a window seen before.
+            if handled.insert(window as isize) {
+                let round = ROUND;
+                // The result is not used: Windows 10 refuses the attribute and stays square.
+                DwmSetWindowAttribute(
+                    window,
+                    WINDOW_CORNER_PREFERENCE,
+                    (&raw const round).cast(),
+                    size_of::<u32>() as u32,
+                );
+            }
+        }
+        1
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn the_corner_preference_is_the_documented_attribute() {
+            // dwmapi.h: DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_ROUND = 2.
+            assert_eq!((WINDOW_CORNER_PREFERENCE, ROUND), (33, 2));
+        }
+    }
+}
+
 /// Keeps the macOS window buttons centred in a title bar `height` points tall (see
 /// `platform::center_traffic_lights`); nothing to do elsewhere.
 pub fn center_traffic_lights(height: f32) {
     platform::center_traffic_lights(f64::from(height));
+}
+
+/// Moves the pressed window with the pointer, where the platform needs more than
+/// `ViewportCommand::StartDrag` to do it right (see `platform::drag_window`). `false` leaves the
+/// drag to the caller.
+pub fn drag_window() -> bool {
+    platform::drag_window()
 }
 
 pub fn install(ctx: &egui::Context) {
@@ -1211,7 +1465,7 @@ mod menu_title_tests {
     use crate::i18n::{Locale, with_locale};
 
     /// Every action the menus send, as `install_menus` builds them.
-    const ACTIONS: [&str; 24] = [
+    const ACTIONS: [&str; 27] = [
         "openSettings:",
         "hide:",
         "hideOtherApplications:",
@@ -1228,11 +1482,14 @@ mod menu_title_tests {
         "renameSymbol:",
         "openPineStudio:",
         "openPortfolio:",
+        "toggleFullScreen:",
+        "importTradingView:",
         "performMiniaturize:",
         "moveTabToNewWindow:",
         "mergeAllWindows:",
         "selectNextTab:",
         "selectPreviousTab:",
+        "openSetupAssistant:",
         "openDocs:",
         "openGitHub:",
         "openCoffee:",
@@ -1256,6 +1513,8 @@ mod menu_title_tests {
             let title = menu_titles::item(action).unwrap_or_default();
             assert!(!title.is_empty(), "{action} has no title");
         }
+        assert_eq!(menu_titles::full_screen(false), "Enter Full Screen");
+        assert_eq!(menu_titles::full_screen(true), "Exit Full Screen");
         assert_eq!(menu_titles::item("noSuchAction:"), None);
         for tag in [
             menu_titles::FILE,
@@ -1284,6 +1543,7 @@ mod menu_title_tests {
                     .starts_with('[')
             );
             assert!(menu_titles::services().starts_with('['));
+            assert!(menu_titles::full_screen(true).starts_with('['));
         });
     }
 

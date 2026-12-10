@@ -5,15 +5,14 @@
 //! volume and a high and a low, not the trades inside it, so a profile spreads each bar's volume
 //! evenly over the prices from its low to its high (the usual approximation) and calls it up
 //! volume when the bar closed above its open and down volume otherwise (TradingView's own rule for a
-//! single bar). TradingView refines this with lower-timeframe bars (down to 1 second); this build
-//! has none under an hour, so what it shows is a distribution of the chart's own bars, not the
-//! tick-accurate one, and must not be read as such. A market with no volume (some providers send
+//! single bar). A fixed range can take finer source candles than the chart draws. A market
+//! with no volume (some providers send
 //! none) has no VWAP and no profile, and says so rather than inventing one.
 //!
 //! Pure: no egui types, nothing read but the slice of bars it is given.
 
 use crate::model::chart::kind::PriceSource;
-use crate::model::market::kline::Kline;
+use degenview_market_core::Kline;
 use serde::{Deserialize, Serialize};
 
 /// The most rows a profile is built with, however many are asked for.
@@ -157,14 +156,27 @@ pub fn profile(
     size: RowSize,
     value_area: f64,
 ) -> Option<Profile> {
-    if bars.is_empty() || first >= bars.len() {
-        return None;
-    }
-    let last = last.min(bars.len() - 1);
-    if last < first {
-        return None;
-    }
-    let slice = &bars[first..=last];
+    let slice = bars.get(first..=last.min(bars.len().saturating_sub(1)))?;
+    build(slice, size, value_area, Method::Classic)
+}
+
+/// A fixed range uses whole price ticks when the venue supplies a tick size, and grows the
+/// value area one row at a time around the point of control.
+pub fn fixed_profile(
+    bars: &[Kline],
+    size: RowSize,
+    tick: Option<f64>,
+    value_area: f64,
+) -> Option<Profile> {
+    build(bars, size, value_area, Method::Fixed { tick })
+}
+
+enum Method {
+    Classic,
+    Fixed { tick: Option<f64> },
+}
+
+fn build(slice: &[Kline], size: RowSize, value_area: f64, method: Method) -> Option<Profile> {
     let usable = |bar: &&Kline| {
         bar.high.is_finite() && bar.low.is_finite() && bar.volume.is_finite() && bar.volume > 0.0
     };
@@ -177,6 +189,51 @@ pub fn profile(
         return None;
     }
     let span = high - low;
+    let (height, count) = match method {
+        Method::Fixed { tick: Some(tick) } if tick.is_finite() && tick > 0.0 && span > 0.0 => {
+            tick_rows(span, tick, &size)
+        }
+        _ => evenly_spaced_rows(span, size)?,
+    };
+    let mut rows: Vec<Row> = (0..count)
+        .map(|index| Row {
+            low: low + height * index as f64,
+            high: if index + 1 == count {
+                high
+            } else {
+                low + height * (index + 1) as f64
+            },
+            up: 0.0,
+            down: 0.0,
+        })
+        .collect();
+    allocate_volume(slice.iter().filter(usable), &mut rows, low, height);
+    let total: f64 = rows.iter().map(Row::total).sum();
+    if !(total.is_finite() && total > 0.0) {
+        return None;
+    }
+    let totals: Vec<f64> = rows.iter().map(Row::total).collect();
+    let middles: Vec<f64> = rows.iter().map(Row::middle).collect();
+    let middle = (low + high) / 2.0;
+    let (poc, value_area) = match method {
+        Method::Classic => point_of_control_and_value_area(&totals, &middles, middle, value_area),
+        Method::Fixed { .. } => {
+            let poc = point_of_control(&totals, &middles, middle);
+            (
+                poc,
+                fixed_value_area(&totals, poc, total * value_area.clamp(0.0, 1.0)),
+            )
+        }
+    };
+    Some(Profile {
+        rows,
+        poc,
+        value_area,
+        total,
+    })
+}
+
+fn evenly_spaced_rows(span: f64, size: RowSize) -> Option<(f64, usize)> {
     let count = match size {
         RowSize::Count(rows) => rows.clamp(MIN_ROWS, MAX_ROWS),
         RowSize::Height(height) => {
@@ -195,18 +252,42 @@ pub fn profile(
         RowSize::Height(wanted) if (span / wanted).ceil() <= f64::from(MAX_ROWS) => wanted,
         _ => span / count as f64,
     };
-    let mut rows: Vec<Row> = (0..count)
-        .map(|index| Row {
-            low: low + height * index as f64,
-            high: if index + 1 == count {
-                high
-            } else {
-                low + height * (index + 1) as f64
-            },
-            up: 0.0,
-            down: 0.0,
-        })
-        .collect();
+    Some((height, count))
+}
+
+fn tick_rows(span: f64, tick: f64, size: &RowSize) -> (f64, usize) {
+    // The prices were parsed as floats. Treat values within a small fraction of a tick
+    // as on-grid, and preserve the final partial row for older off-grid prices.
+    let ticks = span / tick;
+    let span_ticks = if (ticks - ticks.round()).abs() < 1e-6 {
+        ticks.round() as u64
+    } else {
+        ticks.ceil() as u64
+    }
+    .max(1);
+    let per_row = match *size {
+        RowSize::Count(requested) => {
+            let requested = u64::from(requested.clamp(MIN_ROWS, MAX_ROWS));
+            let down = (span_ticks / requested).max(1);
+            let up = span_ticks.div_ceil(requested);
+            [down, up]
+                .into_iter()
+                .min_by_key(|width| span_ticks.div_ceil(*width).abs_diff(requested))
+                .unwrap_or(1)
+        }
+        RowSize::Height(height) => ((height / tick).round() as u64).max(1),
+    }
+    .max(span_ticks.div_ceil(u64::from(MAX_ROWS)));
+    (per_row as f64 * tick, span_ticks.div_ceil(per_row) as usize)
+}
+
+fn allocate_volume<'a>(
+    bars: impl Iterator<Item = &'a Kline>,
+    rows: &mut [Row],
+    low: f64,
+    height: f64,
+) {
+    let count = rows.len();
     let row_of = |price: f64| -> usize {
         if height > 0.0 {
             (((price - low) / height) as usize).min(count - 1)
@@ -214,7 +295,7 @@ pub fn profile(
             0
         }
     };
-    for bar in slice.iter().filter(usable) {
+    for bar in bars {
         let (bottom, top) = (bar.low.min(bar.high), bar.high.max(bar.low));
         let up = bar.close > bar.open;
         let put = |rows: &mut [Row], row: usize, volume: f64| {
@@ -225,30 +306,43 @@ pub fn profile(
             }
         };
         if top - bottom <= 0.0 || height <= 0.0 {
-            put(&mut rows, row_of(bottom), bar.volume);
+            put(rows, row_of(bottom), bar.volume);
             continue;
         }
         let (from, to) = (row_of(bottom), row_of(top));
         for row in from..=to {
             // The part of the bar's range inside this row.
             let overlap = (rows[row].high.min(top) - rows[row].low.max(bottom)).max(0.0);
-            put(&mut rows, row, bar.volume * overlap / (top - bottom));
+            put(rows, row, bar.volume * overlap / (top - bottom));
         }
     }
-    let total: f64 = rows.iter().map(Row::total).sum();
-    if !(total.is_finite() && total > 0.0) {
-        return None;
+}
+
+fn fixed_value_area(totals: &[f64], poc: usize, target: f64) -> (usize, usize) {
+    let mut remaining = target - totals[poc];
+    let (mut bottom, mut top) = (poc, poc);
+    let tolerance = target * f64::EPSILON * totals.len() as f64;
+    while remaining > 0.0 {
+        let below = bottom.checked_sub(1);
+        let above = (top + 1 < totals.len()).then_some(top + 1);
+        let next = match (below, above) {
+            (Some(below), Some(above)) => match totals[below].total_cmp(&totals[above]) {
+                std::cmp::Ordering::Greater => below,
+                std::cmp::Ordering::Less => above,
+                _ if poc - below < above - poc => below,
+                _ => above,
+            },
+            (Some(index), None) | (None, Some(index)) => index,
+            (None, None) => break,
+        };
+        if totals[next] - remaining > tolerance {
+            break;
+        }
+        remaining -= totals[next];
+        bottom = bottom.min(next);
+        top = top.max(next);
     }
-    let totals: Vec<f64> = rows.iter().map(Row::total).collect();
-    let middles: Vec<f64> = rows.iter().map(Row::middle).collect();
-    let (poc, value_area) =
-        point_of_control_and_value_area(&totals, &middles, (low + high) / 2.0, value_area);
-    Some(Profile {
-        rows,
-        poc,
-        value_area,
-        total,
-    })
+    (bottom, top)
 }
 
 /// The row of most volume (the point of control) and the rows the value area spans, from each row's
@@ -263,19 +357,7 @@ pub fn point_of_control_and_value_area(
 ) -> (usize, (usize, usize)) {
     let count = totals.len();
     let total: f64 = totals.iter().sum();
-    let poc = (0..count)
-        .max_by(|a, b| {
-            totals[*a]
-                .total_cmp(&totals[*b])
-                // The nearer the middle wins a tie, so it compares greater; then the lower row.
-                .then_with(|| {
-                    (middles[*b] - range_middle)
-                        .abs()
-                        .total_cmp(&(middles[*a] - range_middle).abs())
-                })
-                .then_with(|| b.cmp(a))
-        })
-        .unwrap_or(0);
+    let poc = point_of_control(totals, middles, range_middle);
     let target = total * fraction.clamp(0.0, 1.0);
     let (mut bottom, mut top) = (poc, poc);
     let mut held = totals[poc];
@@ -297,9 +379,50 @@ pub fn point_of_control_and_value_area(
     (poc, (bottom, top))
 }
 
+fn point_of_control(totals: &[f64], middles: &[f64], range_middle: f64) -> usize {
+    (0..totals.len())
+        .max_by(|a, b| {
+            totals[*a]
+                .total_cmp(&totals[*b])
+                // The nearer the middle wins a tie, so it compares greater; then the lower row.
+                .then_with(|| {
+                    (middles[*b] - range_middle)
+                        .abs()
+                        .total_cmp(&(middles[*a] - range_middle).abs())
+                })
+                .then_with(|| b.cmp(a))
+        })
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixed_rows_round_to_price_ticks_and_keep_the_final_partial_row() {
+        let bars = [bar(10.0, 11.0, 10.0, 11.0, 100.0)];
+        let profile = fixed_profile(&bars, RowSize::Count(30), Some(0.01), 0.7).unwrap();
+        assert_eq!(profile.rows.len(), 34);
+        assert!(close(profile.rows[0].high, 10.03));
+        assert!(close(profile.rows[33].low, 10.99));
+        assert!(close(profile.rows[33].high, 11.0));
+        assert!(close(profile.total, 100.0));
+        let profile = fixed_profile(&bars, RowSize::Height(0.07), Some(0.01), 0.7).unwrap();
+        assert_eq!(profile.rows.len(), 15);
+        assert!(close(profile.rows[14].low, 10.98));
+    }
+
+    #[test]
+    fn fixed_value_area_grows_one_row_and_stops_before_overshooting() {
+        assert_eq!(
+            fixed_value_area(&[3.0, 20.0, 40.0, 25.0, 12.0], 2, 70.0),
+            (2, 3)
+        );
+        assert_eq!(fixed_value_area(&[6.0, 10.0, 6.0, 6.0], 1, 16.0), (1, 2));
+        assert_eq!(fixed_value_area(&[6.0, 10.0, 6.0, 6.0], 1, 22.0), (0, 2));
+        assert_eq!(fixed_value_area(&[6.0, 10.0, 6.0, 6.0], 1, 100.0), (0, 3));
+    }
 
     fn bar(open: f64, high: f64, low: f64, close: f64, volume: f64) -> Kline {
         Kline {

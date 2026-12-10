@@ -78,6 +78,17 @@ impl McpState {
         }
     }
 
+    /// Gives the server the app's company data, which starts after it (there is none without a
+    /// cache folder).
+    pub(super) fn attach_fundamentals(
+        &self,
+        fundamentals: &crate::host::fundamentals::FundamentalsHost,
+    ) {
+        if let Ok(host) = self.host.lock() {
+            host.shared().attach_fundamentals(fundamentals.clone());
+        }
+    }
+
     /// The server's host, for the Settings window's MCP page.
     pub(super) fn host(&self) -> &Arc<Mutex<McpHost>> {
         &self.host
@@ -251,7 +262,9 @@ impl DegenViewApp {
         match command {
             McpCommand::Chart(command) => mcp::chart::run(command, &self.tabs, ctx),
             McpCommand::Alert(command) => mcp::alert::run(command, &self.alert_access(), ctx),
-            McpCommand::Pine(command) => mcp::pine::run(command, &self.tabs, &self.store, shared),
+            McpCommand::Pine(command) => {
+                mcp::pine::run(command, &self.tabs, &self.store, &self.pine_host, shared)
+            }
             McpCommand::Paper(command) => {
                 mcp::paper::run(command, &self.paper, &self.mcp.orders, ctx)
             }

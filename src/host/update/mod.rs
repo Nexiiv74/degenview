@@ -3,16 +3,17 @@
 //!
 //! The network and install work is `service::update::check` / `service::update::install`; this is the
 //! stateful bridge that runs them on `work_queue::UPDATES`, remembers the outcome, and exposes it
-//! as a plain `UpdateView` both UIs draw. Nothing here is persisted: a launch starts unchecked.
+//! as a plain `UpdateView` both UIs draw. Each launch starts unchecked.
 
 use crate::build_info::VERSION;
 use crate::i18n::tr;
-use crate::lock::lock;
-use crate::model::changelog::{Coverage, ReleaseNotes};
+use crate::model::changelog::ReleaseNotes;
+use crate::service::update::NEX_UPDATES;
 use crate::service::update::check::{self, Channel, Release, UpdateOutcome};
 use crate::service::update::install::{self, Prepared, Progress, Stage};
 use crate::service::work_queue;
 use crate::store::{SharedStore, Store};
+use degenview_market_core::lock::lock;
 use eframe::egui;
 use review::ReviewState;
 use std::collections::HashSet;
@@ -24,6 +25,7 @@ mod review;
 
 /// The `setting` key holding the chosen update channel. Local to this Mac: not in `sync::record::policy`.
 pub const CHANNEL_KEY: &str = "update.channel";
+const NEX_ON_QUIT_KEY: &str = "update.nexOnQuit";
 
 /// How long after launch the first check waits, so it never competes with startup.
 const FIRST_CHECK_DELAY: Duration = Duration::from_secs(15);
@@ -60,6 +62,7 @@ enum Install {
 struct State {
     /// Which releases checks offer.
     channel: Channel,
+    nex_on_quit: bool,
     /// The newest answer GitHub gave, and when it came back.
     last: Option<(UpdateOutcome, Instant)>,
     checking: bool,
@@ -88,6 +91,34 @@ struct State {
 }
 
 impl State {
+    fn automatic_offer(&self) -> Option<String> {
+        if !self.nex_on_quit
+            || self.checking
+            || self.target.is_err()
+            || !matches!(self.install, Install::Idle)
+        {
+            return None;
+        }
+        let Some((UpdateOutcome::Available(release), _)) = &self.last else {
+            return None;
+        };
+        (release.asset.is_some() && self.channel.accepts_version(&release.version))
+            .then(|| release.version.clone())
+    }
+
+    #[cfg(any(windows, test))]
+    fn automatic_install(&self) -> Option<Prepared> {
+        let Install::Ready {
+            version,
+            prepared,
+            applied: false,
+        } = &self.install
+        else {
+            return None;
+        };
+        (self.nex_on_quit && self.channel.accepts_version(version)).then(|| prepared.clone())
+    }
+
     /// Called by whatever changed the offer or the install: the review sheet goes with the update
     /// it was about.
     fn settle(&mut self) {
@@ -138,11 +169,9 @@ pub enum Phase {
         installable: bool,
         /// Why it cannot, when it cannot.
         note: Option<String>,
-        /// What changed after this build, up to this release. Shared: every window clones the view
-        /// each frame.
-        notes: Arc<ReleaseNotes>,
-        /// What those notes could not read: releases they say nothing about.
-        coverage: Coverage,
+        /// What changed after this build, up to this release; none when the release's notes could
+        /// not be had. Shared: every window clones the view each frame.
+        notes: Option<Arc<ReleaseNotes>>,
     },
     Installing(Progress),
     Ready {
@@ -192,14 +221,15 @@ impl UpdateHost {
     /// `new`, with the channel the user saved. A value this version cannot read is ignored.
     pub fn load(store: &SharedStore) -> Self {
         let host = Self::new();
-        let saved = store
-            .lock()
-            .ok()
-            .and_then(|store| store.setting_strict::<String>(CHANNEL_KEY).ok())
-            .flatten()
-            .and_then(|key| Channel::from_key(&key));
-        if let Some(channel) = saved {
-            host.lock().channel = channel;
+        if let Ok(store) = store.lock() {
+            let mut state = host.lock();
+            if let Some(channel) = store
+                .setting::<String>(CHANNEL_KEY)
+                .and_then(|key| Channel::from_key(&key))
+            {
+                state.channel = channel;
+            }
+            state.nex_on_quit = NEX_UPDATES && store.setting(NEX_ON_QUIT_KEY).unwrap_or(false);
         }
         host
     }
@@ -208,6 +238,7 @@ impl UpdateHost {
         Self {
             shared: Arc::new(Mutex::new(State {
                 channel,
+                nex_on_quit: false,
                 last: None,
                 checking: false,
                 last_started: None,
@@ -239,7 +270,7 @@ impl UpdateHost {
     /// on offer.
     #[cfg(test)]
     pub(crate) fn stand_at(&self, phase: &Phase) {
-        let release = |installable: bool, notes: Arc<ReleaseNotes>, coverage: Coverage| Release {
+        let release = |installable: bool, notes: Option<Arc<ReleaseNotes>>| Release {
             tag: "v9.9.9".to_owned(),
             version: "9.9.9".to_owned(),
             url: "https://example.test/release".to_owned(),
@@ -250,8 +281,15 @@ impl UpdateHost {
                 sha256: "00".repeat(32),
             }),
             manual_only: None,
+            notes_asset: notes.is_none().then(|| {
+                Box::new(check::ReleaseAsset {
+                    name: "DegenView-9.9.9-notes.json".to_owned(),
+                    url: "https://example.test/notes.json".to_owned(),
+                    size: 10,
+                    sha256: "00".repeat(32),
+                })
+            }),
             notes,
-            coverage,
         };
         {
             let mut state = self.lock();
@@ -266,20 +304,15 @@ impl UpdateHost {
                     version,
                     installable,
                     notes,
-                    coverage,
                     ..
                 } => {
-                    let mut offer = release(*installable, Arc::clone(notes), *coverage);
+                    let mut offer = release(*installable, notes.clone());
                     offer.version.clone_from(version);
                     state.last = Some((UpdateOutcome::Available(offer), Instant::now()));
                 }
                 Phase::Installing(progress) => {
                     state.last = Some((
-                        UpdateOutcome::Available(release(
-                            true,
-                            Arc::default(),
-                            Coverage::default(),
-                        )),
+                        UpdateOutcome::Available(release(true, Some(Arc::default()))),
                         Instant::now(),
                     ));
                     state.install = Install::Working(*progress);
@@ -293,11 +326,7 @@ impl UpdateHost {
                 }
                 Phase::InstallFailed { message, .. } => {
                     state.last = Some((
-                        UpdateOutcome::Available(release(
-                            true,
-                            Arc::default(),
-                            Coverage::default(),
-                        )),
+                        UpdateOutcome::Available(release(true, Some(Arc::default()))),
                         Instant::now(),
                     ));
                     state.install = Install::Failed {
@@ -342,6 +371,16 @@ impl UpdateHost {
         self.lock().channel
     }
 
+    pub fn nex_on_quit(&self) -> bool {
+        self.lock().nex_on_quit
+    }
+
+    pub fn set_nex_on_quit(&self, store: &Store, enabled: bool) {
+        if NEX_UPDATES && store.set_setting(NEX_ON_QUIT_KEY, &enabled).is_ok() {
+            self.lock().nex_on_quit = enabled;
+        }
+    }
+
     /// Switches channel, saves the choice and looks again. `store` is the one the caller already
     /// holds (Settings draws under its lock). An update only the old channel offers is dropped; the
     /// new check brings back whatever the new one offers. Never downgrades: a release older than
@@ -374,6 +413,10 @@ impl UpdateHost {
         if due {
             self.start_check(ctx, false);
         }
+        let automatic = self.lock().automatic_offer();
+        if let Some(version) = automatic {
+            self.install(ctx, &version);
+        }
     }
 
     /// Looks up what this copy can replace, once, on the update worker. It runs before any check
@@ -400,7 +443,7 @@ impl UpdateHost {
     /// `manual`: a check someone asked for. A scheduled one leaves a failed install's error in
     /// place until it finds a different release (`finish_check`), so it is not wiped unseen.
     fn start_check(&self, ctx: &egui::Context, manual: bool) {
-        let channel = {
+        let (channel, previous) = {
             let mut state = self.lock();
             if state.checking || matches!(state.install, Install::Working(_)) {
                 return;
@@ -410,7 +453,11 @@ impl UpdateHost {
             if manual && matches!(state.install, Install::Failed { .. }) {
                 state.install = Install::Idle;
             }
-            state.channel
+            let previous = match &state.last {
+                Some((UpdateOutcome::Available(release), _)) => Some(release.clone()),
+                _ => None,
+            };
+            (state.channel, previous)
         };
         if cfg!(test) {
             return;
@@ -418,7 +465,7 @@ impl UpdateHost {
         let host = self.clone();
         let ctx = ctx.clone();
         work_queue::UPDATES.submit(move || {
-            host.finish_check(check::check(VERSION, channel), channel);
+            host.finish_check(check::check(VERSION, channel, previous.as_ref()), channel);
             host.repaint(&ctx);
         });
     }
@@ -480,7 +527,7 @@ impl UpdateHost {
                     prepared,
                     applied: false,
                 };
-                state.restart_prompt = true;
+                state.restart_prompt = !state.nex_on_quit;
             }
             Err(message) => state.install = Install::Failed { version, message },
         }
@@ -537,6 +584,16 @@ impl UpdateHost {
     /// the next time that id opens. A review shown elsewhere is left alone.
     pub fn close_review_in(&self, viewport: egui::ViewportId) {
         self.lock().review.close_in(viewport);
+    }
+
+    /// Called after the framework has saved the session and a normal quit is certain.
+    #[cfg(windows)]
+    pub(crate) fn apply_nex_on_quit(&self, store: &SharedStore) -> Result<(), String> {
+        let prepared = self.lock().automatic_install();
+        if let Some(prepared) = prepared {
+            install::backup_and_apply(&prepared, &lock(store))?;
+        }
+        Ok(())
     }
 
     /// Swaps the prepared update in and schedules the reopen. On `Ok` the caller must quit now.
@@ -667,8 +724,7 @@ fn available_phase(release: &Release, target: &Result<PathBuf, String>) -> Phase
         url: release.url.clone(),
         installable,
         note,
-        notes: Arc::clone(&release.notes),
-        coverage: release.coverage,
+        notes: release.notes.clone(),
     }
 }
 
@@ -679,10 +735,15 @@ fn check_due(state: &State, now: Instant) -> bool {
     if state.checking || matches!(state.install, Install::Working(_) | Install::Ready { .. }) {
         return false;
     }
+    // An update whose notes could not be had is asked about again soon, as after a failure.
+    let notes_missing = matches!(
+        &state.last,
+        Some((UpdateOutcome::Available(release), _)) if release.notes_missing()
+    );
     match state.last_started {
         None => now.saturating_duration_since(state.born) >= FIRST_CHECK_DELAY,
         Some(started) => {
-            let wait = if state.last_failed {
+            let wait = if state.last_failed || notes_missing {
                 RETRY_INTERVAL
             } else {
                 CHECK_INTERVAL
@@ -695,6 +756,7 @@ fn check_due(state: &State, now: Instant) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::changelog::{Change, Group};
     use crate::service::update::check::ReleaseAsset;
 
     fn release(manual_only: Option<&'static str>, with_asset: bool) -> Release {
@@ -709,15 +771,19 @@ mod tests {
                 sha256: "00".repeat(32),
             }),
             manual_only,
-            notes: Arc::new(notes()),
-            coverage: Coverage::default(),
+            notes_asset: None,
+            notes: Some(Arc::new(notes())),
         }
     }
 
     fn notes() -> ReleaseNotes {
         ReleaseNotes {
-            new: vec!["A new thing.".to_owned()],
-            fixed: vec!["A fixed thing.".to_owned()],
+            groups: vec![Group {
+                version: "9.9.9".to_owned(),
+                new: vec![Change::english("A new thing.")],
+                fixed: vec![Change::english("A fixed thing.")],
+                ..Group::default()
+            }],
             ..ReleaseNotes::default()
         }
     }
@@ -766,8 +832,7 @@ mod tests {
                 url: "https://example.test/release".to_owned(),
                 installable: true,
                 note: None,
-                notes: Arc::new(notes()),
-                coverage: Coverage::default(),
+                notes: Some(Arc::new(notes())),
             }
         );
     }
@@ -876,6 +941,33 @@ mod tests {
         assert!(host.restart_prompt_pending());
     }
 
+    #[test]
+    fn nex_automatic_updates_require_opt_in_and_the_selected_channel() {
+        let host = on_offer();
+        assert_eq!(host.lock().automatic_offer(), None);
+        host.lock().nex_on_quit = true;
+        host.lock().target = Err("development build".to_owned());
+        assert_eq!(host.lock().automatic_offer(), None);
+        host.lock().target = Ok(PathBuf::from("installed.exe"));
+        assert_eq!(host.lock().automatic_offer().as_deref(), Some("9.9.9"));
+        host.tick(&ctx());
+        assert!(matches!(host.view().phase, Phase::Installing(_)));
+        host.finish_install("9.9.9".to_owned(), Ok(Prepared::for_test()));
+        assert!(!host.restart_prompt_pending());
+        assert!(host.lock().automatic_install().is_some());
+
+        host.lock().nex_on_quit = false;
+        assert!(host.lock().automatic_install().is_none());
+        host.lock().nex_on_quit = true;
+        host.finish_install("9.9.9-rc.2".to_owned(), Ok(Prepared::for_test()));
+        assert!(host.lock().automatic_install().is_none());
+        host.lock().channel = Channel::ReleaseCandidate;
+        assert!(host.lock().automatic_install().is_some());
+
+        host.restart_with(|_| Ok(())).unwrap();
+        assert!(host.lock().automatic_install().is_none());
+    }
+
     fn ready_host() -> UpdateHost {
         UpdateHost::at_phase(&Phase::Ready {
             version: "9.9.9".to_owned(),
@@ -970,6 +1062,19 @@ mod tests {
         state.last_failed = true;
         assert!(check_due(&state, born + RETRY_INTERVAL));
         state.last_failed = false;
+
+        // So is an update whose notes could not be had.
+        let mut missing = release(None, true);
+        missing.notes = None;
+        missing.notes_asset = missing.asset.clone().map(Box::new);
+        state.last = Some((UpdateOutcome::Available(missing), born));
+        assert!(!check_due(
+            &state,
+            born + RETRY_INTERVAL - Duration::from_secs(1)
+        ));
+        assert!(check_due(&state, born + RETRY_INTERVAL));
+        state.last = Some((UpdateOutcome::Available(release(None, true)), born));
+        assert!(!check_due(&state, born + RETRY_INTERVAL));
 
         // Never while one runs, an install runs, or a restart waits.
         state.checking = true;

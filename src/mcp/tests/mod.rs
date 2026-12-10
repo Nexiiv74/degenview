@@ -21,8 +21,8 @@ use crate::mcp::types::{
     PineAlertsResult, PineReportResult, PineStylesResult, RunStatus, ScriptStatus,
     UpdateAlertResult, UpdateAlertStatus, WorkspaceInfo,
 };
-use crate::model::InstrumentId;
 use crate::model::mcp::{McpClient, Permission, PermissionSet};
+use degenview_market_core::InstrumentId;
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -114,7 +114,7 @@ const DAY: i64 = 86_400_000;
 
 /// Thirty daily bars, then whatever the tests draw on them.
 struct StubChart {
-    candles: Vec<crate::model::Kline>,
+    candles: Vec<degenview_market_core::Kline>,
     drawings: Vec<crate::model::Drawing>,
     next_id: u64,
 }
@@ -127,7 +127,7 @@ impl Default for StubChart {
                     // A zig-zag with a swing low every ten days (5, 15, 25) and shallower dips between.
                     let wave = [0.0, 2.0, 4.0, 2.0, 1.0, -3.0, 1.0, 3.0, 5.0, 4.0];
                     let base = 100.0 + wave[(day % 10) as usize] + day as f64 * 0.5;
-                    crate::model::Kline {
+                    degenview_market_core::Kline {
                         open_time: T0 + day * DAY,
                         close_time: T0 + (day + 1) * DAY - 1,
                         open: base,
@@ -379,6 +379,7 @@ fn instance_changed(status: InstanceStatus, instance_id: &str) -> McpReply {
     McpReply::PineInstanceChanged(Box::new(crate::mcp::types::PineInstanceChangeResult {
         status,
         instance_id: instance_id.into(),
+        confirm_inputs_at_default: Vec::new(),
         chart: AppliedPineList {
             workspace_id: "1".into(),
             chart_id: "2".into(),
@@ -678,7 +679,10 @@ fn stub_app(
                 target_price: Some(request.target_text.clone()),
                 percent: None,
                 reference_price: None,
-                currency: request.currency.code().into(),
+                currency: request
+                    .currency
+                    .map_or("USD", |currency| currency.code())
+                    .into(),
                 frequency: AlertFrequencyKind::Once,
                 status: AlertStatus::Active,
                 note: request.note.clone(),
@@ -853,9 +857,13 @@ fn stub_app(
             stub_chart_known(workspace_id, chart_id)?;
             let chart = stub.chart.lock().unwrap();
             let meta = crate::mcp::chart::data::CandleMeta {
+                session: Default::default(),
                 workspace_id,
                 chart_id,
-                instrument: InstrumentId::new(crate::model::DataSource::Binance, "BTCUSDT"),
+                instrument: InstrumentId::new(
+                    degenview_market_core::DataSource::Binance,
+                    "BTCUSDT",
+                ),
                 timeframe: "1D".into(),
                 chart_type: crate::model::ChartType::Candles,
                 older_supported: true,
@@ -1171,7 +1179,7 @@ fn stub_app(
                 chart_type: "candles".into(),
                 constructed: false,
                 replay_ms: None,
-                now_ms: i64::MAX,
+                market_time_ms: i64::MAX,
             };
             Ok(McpReply::IndicatorValues(Box::new(
                 crate::mcp::indicator::indicator_values(&meta, &chart.candles, &request),
@@ -1190,6 +1198,7 @@ fn stub_app(
                 instrument: "BINANCE:BTCUSDT".into(),
                 timeframe: "1D".into(),
                 bar_ms: 86_400_000,
+                session: degenview_market_core::market::session::SessionMode::Regular,
                 hours: crate::model::session_stats::MarketHours::Continuous,
             };
             crate::mcp::session_stats::session_stats(&meta, &chart.candles, &query)
@@ -1319,13 +1328,19 @@ fn call(url: &str, token: &str, name: &str, arguments: Value) -> Value {
     reply.json()["result"].clone()
 }
 
-fn tool_names(url: &str, token: &str) -> Vec<String> {
+/// Every tool `tools/list` returns for this token, as the client receives them.
+fn listed_tools(url: &str, token: &str) -> Vec<Value> {
     let reply = rpc(url, Some(token), "tools/list", json!({}));
     assert_eq!(reply.status, 200, "{}", reply.body);
-    let mut names: Vec<String> = reply.json()["result"]["tools"]
-        .as_array()
-        .unwrap()
+    reply.json()["result"]["tools"].as_array().unwrap().clone()
+}
+
+/// The names of the listed tools this credential may call now (`_meta.degenview.granted`), sorted.
+/// The list itself holds every tool; see `every_tool_is_listed_and_a_grant_applies_to_the_next_call`.
+fn tool_names(url: &str, token: &str) -> Vec<String> {
+    let mut names: Vec<String> = listed_tools(url, token)
         .iter()
+        .filter(|tool| tool["_meta"]["degenview"]["granted"] == json!(true))
         .map(|tool| tool["name"].as_str().unwrap().to_owned())
         .collect();
     names.sort();
@@ -1585,7 +1600,7 @@ fn every_routed_tool_has_a_permission_and_an_unmapped_name_is_not_run() {
 #[test]
 fn the_tool_list_and_its_permissions_are_pinned() {
     use crate::mcp::tools::{DegenViewMcp, required_permission};
-    const TOOLS: [(&str, &str); 58] = [
+    const TOOLS: [(&str, &str); 59] = [
         ("degenview_add_chart", "charts.create"),
         ("degenview_add_drawings", "drawings.write"),
         ("degenview_add_indicator", "charts.indicators.write"),
@@ -1604,6 +1619,7 @@ fn the_tool_list_and_its_permissions_are_pinned() {
         ("degenview_delete_watchlist", "watchlists.delete"),
         ("degenview_get_candles", "charts.candles.read"),
         ("degenview_get_chart_snapshot", "charts.snapshot.read"),
+        ("degenview_get_fundamentals", "markets.read"),
         ("degenview_get_indicator_values", "charts.candles.read"),
         ("degenview_get_market_candles", "markets.read"),
         ("degenview_get_paper_account", "paper.read"),
@@ -1692,7 +1708,7 @@ fn permissions_are_enforced_on_every_call_not_just_discovery() {
     );
     assert!(tool_names(&url, "none-tok").is_empty());
 
-    // Guessing the name of a hidden tool is denied, and nothing runs.
+    // A tool the credential may not use is listed but denied, and nothing runs.
     let add = json!({"workspace_id": "1", "source": "binance", "symbol": "BTCUSDT"});
     let denied = call(&url, "read-tok", "degenview_add_chart", add.clone());
     assert_eq!(error_code(&denied), "PERMISSION_DENIED");
@@ -1738,6 +1754,75 @@ fn permissions_are_enforced_on_every_call_not_just_discovery() {
             "degenview_list_workspaces"
         ]
     );
+}
+
+#[test]
+fn every_tool_is_listed_and_a_grant_applies_to_the_next_call() {
+    // A client may read the list once and keep it for days, while the user changes its permissions
+    // in Settings: the list must not depend on them, and the call must see the change at once.
+    let harness = Harness::start(&[("c1", "tok", READ)]);
+    let url = harness.url();
+    let add = json!({"workspace_id": "1", "source": "binance", "symbol": "BTCUSDT"});
+
+    let listed = listed_tools(&url, "tok");
+    let find = |name: &str| listed.iter().find(|tool| tool["name"] == name).cloned();
+    let add_chart =
+        find("degenview_add_chart").expect("a tool the credential may not use is listed");
+    assert!(listed.len() > tool_names(&url, "tok").len());
+    assert_eq!(add_chart["_meta"]["degenview"]["granted"], json!(false));
+    assert_eq!(
+        add_chart["_meta"]["degenview"]["permission"],
+        json!(Permission::ChartsCreate.id())
+    );
+    let description = add_chart["description"].as_str().unwrap();
+    assert!(
+        description.ends_with(&format!(
+            "Needs the “{}” permission.",
+            Permission::ChartsCreate.title()
+        )),
+        "{description}"
+    );
+    // The read tools carry the same sentence; a granted one says so in `_meta` only.
+    assert_eq!(
+        find("degenview_list_charts").unwrap()["_meta"]["degenview"]["granted"],
+        json!(true)
+    );
+
+    // Refused, and the message says what to turn on.
+    let denied = call(&url, "tok", "degenview_add_chart", add.clone());
+    assert_eq!(error_code(&denied), "PERMISSION_DENIED");
+    let message = denied["structuredContent"]["message"].as_str().unwrap();
+    assert!(
+        message.contains(Permission::ChartsCreate.title()),
+        "{message}"
+    );
+    assert!(message.contains(Permission::ChartsCreate.id()), "{message}");
+    assert!(message.contains("Settings"), "{message}");
+    assert!(message.contains("for this client"), "{message}");
+    assert!(!message.contains("Maximum permissions"), "{message}");
+    assert!(harness.added.lock().unwrap().is_empty());
+
+    // The client holds it but the global cap does not: the message points at the cap, since turning
+    // on the client again would change nothing.
+    harness.shared.replace(
+        vec![client("c1", "tok", BOTH)],
+        PermissionSet::of([Permission::ChartsRead]),
+    );
+    let capped = call(&url, "tok", "degenview_add_chart", add.clone());
+    assert_eq!(error_code(&capped), "PERMISSION_DENIED");
+    let message = capped["structuredContent"]["message"].as_str().unwrap();
+    assert!(message.contains("Maximum permissions"), "{message}");
+    assert!(!message.contains("for this client"), "{message}");
+
+    // The user grants it: the same call, from the same list, now runs.
+    harness.shared.replace(
+        vec![client("c1", "tok", BOTH)],
+        PermissionSet::of(Permission::ALL),
+    );
+    let done = call(&url, "tok", "degenview_add_chart", add);
+    assert_ne!(done["isError"], json!(true), "{done}");
+    assert_eq!(harness.added.lock().unwrap().len(), 1);
+    assert!(tool_names(&url, "tok").contains(&"degenview_add_chart".to_owned()));
 }
 
 #[test]
@@ -2435,6 +2520,29 @@ fn pine_scripts_can_be_listed_read_compiled_and_their_inputs_read() {
     let url = harness.url();
     let id = seed_script(&harness, "Good", GOOD_SCRIPT);
 
+    // The name filter goes through the wire schema: a match, a miss, and an empty name refused.
+    let hit = call(
+        &url,
+        "tok",
+        "degenview_list_pine_scripts",
+        json!({"name": "goo"}),
+    );
+    assert_eq!(hit["structuredContent"]["total"], json!(1), "{hit}");
+    let miss = call(
+        &url,
+        "tok",
+        "degenview_list_pine_scripts",
+        json!({"name": "zzz"}),
+    );
+    assert_eq!(miss["structuredContent"]["total"], json!(0), "{miss}");
+    let empty = call(
+        &url,
+        "tok",
+        "degenview_list_pine_scripts",
+        json!({"name": "  "}),
+    );
+    assert_eq!(error_code(&empty), "INVALID_ARGUMENT", "{empty}");
+
     let listed = call(&url, "tok", "degenview_list_pine_scripts", json!({}));
     assert_eq!(listed["isError"], json!(false), "{listed}");
     let scripts = listed["structuredContent"]["scripts"].as_array().unwrap();
@@ -2456,6 +2564,15 @@ fn pine_scripts_can_be_listed_read_compiled_and_their_inputs_read() {
     );
     assert_eq!(source["structuredContent"]["source"], GOOD_SCRIPT);
     assert_eq!(source["structuredContent"]["version"], "saved");
+    // `version` is optional and defaults to the saved text, as for compile and inputs: a client that
+    // names only the script_id it was given must not be refused.
+    let defaulted = call(
+        &url,
+        "tok",
+        "degenview_get_pine_script",
+        json!({"script_id": id}),
+    );
+    assert_eq!(defaulted["structuredContent"], source["structuredContent"]);
     assert_eq!(
         source["structuredContent"]["source_hash"]
             .as_str()
@@ -2585,7 +2702,6 @@ fn bad_pine_arguments_are_refused_and_paths_cannot_be_reached() {
     let url = harness.url();
     let id = seed_script(&harness, "Good", GOOD_SCRIPT);
     let cases = [
-        ("degenview_get_pine_script", json!({"script_id": id})),
         (
             "degenview_get_pine_script",
             json!({"script_id": id, "version": "latest"}),
@@ -3905,6 +4021,7 @@ mod audit;
 mod chart_control;
 mod confirmation;
 mod drawing_tools;
+mod fundamentals;
 mod hardening;
 mod indicator;
 mod market;

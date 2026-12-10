@@ -14,6 +14,7 @@ use super::{
 };
 use crate::i18n::tr;
 use crate::ui::theme;
+use eframe::egui::emath::GuiRounding;
 use eframe::egui::{
     self, Color32, CursorIcon, FontId, Id, Key, Mesh, Painter, Pos2, Rect, Sense, Shape, Stroke,
     StrokeKind, Ui, Vec2, pos2, vec2,
@@ -133,17 +134,15 @@ pub fn show(
     style: Style,
     expression: impl FnOnce(&Hsv, Output) -> String,
 ) -> Output {
-    let layout = Layout::new(ui.cursor().min);
+    // On whole pixels, so the meshes of the square and strips end where their outlines do.
+    let layout = Layout::new(ui.cursor().min.round_to_pixels(ui.ctx().pixels_per_point()));
     ui.allocate_space(layout.total);
     let mut output = Output::default();
 
     // Saturation and brightness.
     let square = ui.interact(layout.square, id.with("square"), Sense::click_and_drag());
-    let square = accessibility::label_as(
-        square,
-        egui::WidgetType::Slider,
-        tr!("Saturation and brightness"),
-    );
+    let square =
+        accessibility::label_as(square, egui::Role::Slider, tr!("Saturation and brightness"));
     square.widget_info(|| {
         egui::WidgetInfo::slider(
             true,
@@ -365,7 +364,7 @@ fn strip(
     name: &str,
 ) -> Moved {
     let response = ui.interact(rect, id, Sense::click_and_drag());
-    let response = accessibility::label_as(response, egui::WidgetType::Slider, name);
+    let response = accessibility::label_as(response, egui::Role::Slider, name);
     let scale = match direction {
         Direction::OpaqueAtTop => 100.0,
         Direction::HueDown => 360.0,

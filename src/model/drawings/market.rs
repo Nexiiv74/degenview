@@ -5,7 +5,8 @@
 //! drawing records and their ids stay as they were) and each drawing's body names its market.
 //! A drawing that names none is dropped on reading.
 
-use super::{DRAWING_FORMAT, Drawing, lenient};
+use super::{Drawing, groups, lenient, stored_format};
+use degenview_market_core::InstrumentId;
 use serde::ser::SerializeSeq;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
@@ -54,6 +55,24 @@ impl MarketDrawings {
         }
     }
 
+    /// Brings every group's drawings together, as rows merged from elsewhere may not be.
+    pub fn normalize(&mut self) {
+        for set in self.sets.values_mut() {
+            groups::normalize(set);
+        }
+    }
+
+    /// Gives every group a new id, for drawings copied onto another chart: group ids name one
+    /// group wherever they are, so a copy that kept them would join the group it came from.
+    pub fn regroup(&mut self) {
+        let mut renamed = std::collections::HashMap::new();
+        for drawing in self.sets.values_mut().flatten() {
+            if let Some(filing) = drawing.filing_mut() {
+                filing.regroup(&mut renamed);
+            }
+        }
+    }
+
     /// The highest id any drawing was stored with, a newer build's included.
     pub fn highest_id(&self) -> Option<u64> {
         self.all().map(Drawing::stored_id).max()
@@ -81,6 +100,7 @@ impl<'de> Deserialize<'de> for MarketDrawings {
             let Some(market) = market_of(&value) else {
                 continue;
             };
+            let market = InstrumentId::current_key(&market).unwrap_or(market);
             drawings
                 .sets
                 .entry(market)
@@ -122,10 +142,22 @@ fn filed(market: &str, drawing: &Drawing) -> Result<Value, serde_json::Error> {
         }
         return Ok(raw);
     }
-    let mut value = serde_json::to_value(drawing)?;
+    let mut value = versioned(drawing)?;
     if let Some(body) = body(&mut value) {
         body.insert("market".into(), market.into());
-        body.insert("since".into(), DRAWING_FORMAT.into());
+    }
+    Ok(value)
+}
+
+/// One drawing as stored, with the format that wrote it. One this build cannot read is written as
+/// it was.
+pub(super) fn versioned(drawing: &Drawing) -> Result<Value, serde_json::Error> {
+    if let Drawing::Unreadable(raw) = drawing {
+        return Ok(raw.clone());
+    }
+    let mut value = serde_json::to_value(drawing)?;
+    if let Some(body) = body(&mut value) {
+        body.insert("since".into(), stored_format(drawing).into());
     }
     Ok(value)
 }
@@ -133,6 +165,24 @@ fn filed(market: &str, drawing: &Drawing) -> Result<Value, serde_json::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drawings_a_release_filed_under_a_requoted_pair_come_back_on_the_pairs_market() {
+        let mut stored = MarketDrawings::default();
+        stored.put("BINANCE:SUSDTUSDT", vec![line(1)]);
+        stored.put("BINANCE:SUSDT", vec![line(2)]);
+        stored.put("BINANCE:BTCUSDT", vec![line(3)]);
+
+        let back: MarketDrawings =
+            serde_json::from_value(serde_json::to_value(&stored).unwrap()).unwrap();
+
+        assert_eq!(back.get("BINANCE:SUSDT").len(), 2);
+        assert!(back.get("BINANCE:SUSDTUSDT").is_empty());
+        assert_eq!(back.get("BINANCE:BTCUSDT").len(), 1);
+        // Saved again, each names the market it is filed under.
+        let saved = serde_json::to_string(&back).unwrap();
+        assert!(!saved.contains("SUSDTUSDT"), "{saved}");
+    }
     use crate::model::drawings::{Anchor, Tool};
     use serde_json::json;
 
@@ -176,8 +226,43 @@ mod tests {
         );
         for value in &values {
             let body = value.as_object().unwrap().values().next().unwrap();
-            assert_eq!(body["since"], DRAWING_FORMAT);
+            assert_eq!(body["since"], super::super::MARKET_FORMAT);
         }
+    }
+
+    #[test]
+    fn only_a_profile_with_a_saved_interval_needs_the_new_drawing_format() {
+        use crate::model::{Anchor, Geometry, Tool};
+        use degenview_market_core::Timeframe;
+        let tool = Tool::FixedRangeVolumeProfile;
+        let profile = Drawing::build(
+            tool,
+            1,
+            &[
+                Anchor {
+                    time_ms: 0,
+                    price: 100.0,
+                },
+                Anchor {
+                    time_ms: Timeframe::HOUR_4.nominal_ms(),
+                    price: 100.0,
+                },
+            ],
+            tool.default_style(),
+        )
+        .unwrap();
+        let mut fixed = profile.clone();
+        let Some(Geometry::FixedProfile { basis, .. }) = fixed.geometry_mut() else {
+            panic!("fixed range")
+        };
+        *basis = Some(Timeframe::HOUR_4);
+        let mut drawings = MarketDrawings::default();
+        drawings.put("BINANCE:BTCUSDT", vec![profile, fixed]);
+        let values = stored(&drawings);
+        assert_eq!(values[0]["Shape"]["since"], 2);
+        assert_eq!(values[1]["Shape"]["since"], super::super::DRAWING_FORMAT);
+        let restored: MarketDrawings = serde_json::from_value(serde_json::json!(values)).unwrap();
+        assert_eq!(restored, drawings);
     }
 
     #[test]

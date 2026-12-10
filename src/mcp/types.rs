@@ -38,6 +38,9 @@ macro_rules! wire_words {
 }
 
 wire_words! {
+    /// How far a drawing is shared: this chart's own, every chart of the market in the
+    /// layout, or every chart of the market.
+    DrawingSync { NoSync, Layout, Global }
     /// Whether a chart's candles have arrived.
     ChartStatus { Loading, Ready, Error }
     /// Whether a chart was added or the workspace already charted the market.
@@ -85,12 +88,29 @@ wire_words! {
     TradeDirection { Long, Short }
     /// Where a script alert subscription stands.
     ScriptAlertState { Active, Paused, ScriptChanged, ScriptDeleted }
+    /// Where an active script alert's script fails.
+    PineAlertFailureStage { Compile, Runtime }
     /// Which edit a script edit was.
     EditAction { UpdateDraft, Save }
     /// What a script edit did.
     EditStatus { Updated, Saved, Unchanged }
     /// What a change did to a chart's drawings.
     DrawingsStatus { Added, Updated, Unchanged, Removed }
+    /// Whether a section of a company's fundamentals has its figures.
+    SectionStatus { Ready, Loading, Unavailable }
+    /// Why a section of a company's fundamentals could not be given.
+    UnavailableReason {
+        AlpacaKeysMissing, SecContactMissing, NoSecCompany, SecCompanyMismatch, NotAuthorized, RateLimited, Network,
+        ProviderError, Unknown
+    }
+    /// What a company figure is counted in.
+    FigureUnit { Money, MoneyPerShare, Shares, Percent, Times }
+    /// How often a company pays its regular dividend.
+    DividendFrequency { Monthly, Quarterly, SemiAnnual, Annual }
+    /// Whether a dividend is paid in cash or in shares.
+    DividendKind { Cash, Stock }
+    /// What a cash dividend is.
+    DividendCharacter { Dividend, ReturnOfCapital, Interest }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
@@ -101,7 +121,8 @@ pub struct WorkspaceInfo {
     pub chart_count: usize,
     /// Whether this is the workspace whose window last had focus.
     pub active: bool,
-    /// The timeframe every chart in the workspace uses (`1h`, `22m`, `1D`, `2W`, `3M`, `1Y`, ...).
+    /// The focused chart's timeframe (`1h`, `22m`, `1D`, `2W`, `3M`, `1Y`, ...). A workspace's
+    /// charts may each have their own: degenview_list_charts gives every chart's.
     pub timeframe: String,
 }
 
@@ -160,7 +181,7 @@ pub struct AddChartResult {
     pub source: String,
     pub symbol: String,
     pub display_symbol: String,
-    /// The workspace's timeframe, which the new chart uses.
+    /// The timeframe the chart is on.
     pub timeframe: String,
     /// `created`, or `already_present` when the workspace already charted this market (that
     /// chart is returned and focused, so a retried request is harmless).
@@ -222,6 +243,7 @@ pub struct AlertInfo {
     /// For `rises_by` / `falls_by`: the percentage, and the price it counts from.
     pub percent: Option<String>,
     pub reference_price: Option<String>,
+    /// The currency the prices are in, or `points` for a stock market index.
     pub currency: String,
     /// `once` or `every_time`.
     pub frequency: AlertFrequencyKind,
@@ -403,8 +425,8 @@ pub struct AppliedPineInfo {
     pub visible: bool,
     /// SHA-256 of the source this instance runs (its own copy, taken when it was applied).
     pub source_hash: String,
-    /// `ok`, `error` (the last run failed) or `not_run` (the chart has not computed it yet:
-    /// scripts run only while their chart is drawn).
+    /// `ok`, `error` (the last run failed) or `not_run` (the chart has not computed the script
+    /// with these inputs on its current bars yet: scripts run only while their chart is drawn).
     pub run_status: RunStatus,
     pub error: Option<PineDiagnosticInfo>,
     /// Known once it has run.
@@ -425,6 +447,10 @@ pub struct PineInstanceChangeResult {
     /// `added`, `updated`, `unchanged` or `removed`.
     pub status: InstanceStatus,
     pub instance_id: String,
+    /// For an added script: the inputs it marks `confirm` that got no value and run at their
+    /// defaults (the app would have asked a person for them).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub confirm_inputs_at_default: Vec<String>,
     /// The scripts on the chart afterwards. A script runs once its chart draws it, so a new or
     /// changed one reads `not_run` until then.
     pub chart: AppliedPineList,
@@ -588,6 +614,14 @@ pub struct PineReportResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+pub struct PineAlertFailureInfo {
+    /// `compile` (the script does not compile) or `runtime` (it stopped with an error, on history
+    /// or on a live bar).
+    pub stage: PineAlertFailureStage,
+    pub diagnostic: PineDiagnosticInfo,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 pub struct PineAlertInfo {
     pub subscription_id: String,
     pub script_id: Option<String>,
@@ -595,9 +629,19 @@ pub struct PineAlertInfo {
     /// Source-qualified market the script watches, e.g. `binance:BTCUSDT`.
     pub instrument: String,
     pub timeframe: String,
+    /// The hours of a US stock's day it watches: `regular`, `extended`, `24h` or `23h`. It does
+    /// not run while its chart shows others.
+    pub session: String,
     /// `active`, `paused`, `script_changed` or `script_deleted`.
     pub state: ScriptAlertState,
+    /// Set when an `active` alert's script cannot run, so the alert does not fire. Known only for
+    /// alerts the app has run since it started: absent says nothing about one whose chart has not
+    /// been open.
+    pub cannot_run: Option<PineAlertFailureInfo>,
     pub note: String,
+    /// The tab holding the chart; with `chart_id` it names the chart. Null for an alert saved
+    /// before alerts named their tab, until its chart is open.
+    pub workspace_id: Option<String>,
     pub chart_id: String,
     pub instance_id: Option<String>,
     pub source_hash: String,
@@ -780,7 +824,7 @@ pub struct CandlesResult {
     pub workspace_id: String,
     pub chart_id: String,
     pub instrument: String,
-    /// The workspace timeframe, i.e. the length of each bar.
+    /// This chart's timeframe, i.e. the length of each bar.
     pub timeframe: String,
     /// How the chart draws its bars. The candles below are always the market's own.
     pub chart_type: String,
@@ -836,6 +880,10 @@ pub struct DrawingInfo {
     pub text: Option<String>,
     pub locked: bool,
     pub hidden: bool,
+    /// `no_sync` (this chart only), `layout` (every chart of the market in this layout) or
+    /// `global` (every chart of the market, in every layout). A change or removal of a synced
+    /// drawing reaches all of them.
+    pub sync: DrawingSync,
     /// Whether this server can change it: a tool `degenview_add_drawings` draws, not locked.
     pub editable: bool,
 }

@@ -4,8 +4,8 @@
 //! (hollow candles' four states, colouring by the previous close, the width a volume candle gets,
 //! where a step turns, where a baseline line crosses) are testable without a window.
 
-use crate::model::Kline;
 use crate::model::chart::kind::{BarSettings, CandleSettings, Rgba};
+use degenview_market_core::Kline;
 
 /// The chart's up and down colours (`ChartAppearance::bullish`/`bearish`, opaque).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -61,39 +61,13 @@ pub fn candle_look(
     previous_close: Option<f64>,
     recolor: Option<Rgba>,
 ) -> CandleLook {
-    let up = is_rising(bar, previous_close, settings.color_by_previous_close);
-    let body = settings
-        .up_body
-        .filter(|_| up)
-        .or(settings.down_body.filter(|_| !up))
-        .unwrap_or_else(|| palette.pick(up));
-    // A script's `barcolor()` recolours the body and the wick, whatever the user chose for them.
-    // The border keeps the chart's own colour: TradingView draws a recoloured candle with its
-    // usual outline (seen on a script that dims bodies toward the background), so the candle
-    // stays visible. This is inferred from that, not documented.
-    let border = if up {
-        settings.up_border
-    } else {
-        settings.down_border
-    }
-    .unwrap_or(body);
-    let body = recolor.unwrap_or(body);
-    let wick = recolor
-        .or(if up {
-            settings.up_wick
-        } else {
-            settings.down_wick
-        })
-        .unwrap_or(body);
-    CandleLook {
-        body: if settings.body {
-            Fill::Solid(body)
-        } else {
-            Fill::None
-        },
-        border: settings.border.then_some(border),
-        wick: settings.wick.then_some(wick),
-    }
+    look_for_direction(
+        settings,
+        palette,
+        is_rising(bar, previous_close, settings.color_by_previous_close),
+        false,
+        recolor,
+    )
 }
 
 /// A hollow candle has four states. The colour follows the close against the previous close
@@ -116,40 +90,45 @@ pub fn hollow_look(
     previous_close: Option<f64>,
     recolor: Option<Rgba>,
 ) -> CandleLook {
-    let green = is_rising(bar, previous_close, true);
-    let hollow = bar.close >= bar.open;
-    let color = settings
-        .up_body
-        .filter(|_| green)
-        .or(settings.down_body.filter(|_| !green))
-        .unwrap_or_else(|| palette.pick(green));
-    let color = recolor.unwrap_or(color);
-    let border = recolor
-        .or(if green {
-            settings.up_border
-        } else {
-            settings.down_border
-        })
-        .unwrap_or(color);
-    let wick = recolor
-        .or(if green {
-            settings.up_wick
-        } else {
-            settings.down_wick
-        })
-        .unwrap_or(color);
+    look_for_direction(
+        settings,
+        palette,
+        is_rising(bar, previous_close, true),
+        bar.close >= bar.open,
+        recolor,
+    )
+}
+
+fn look_for_direction(
+    settings: &CandleSettings,
+    palette: Palette,
+    up: bool,
+    hollow: bool,
+    recolor: Option<Rgba>,
+) -> CandleLook {
+    let (body, border, wick) = if up {
+        (settings.up_body, settings.up_border, settings.up_wick)
+    } else {
+        (settings.down_body, settings.down_border, settings.down_wick)
+    };
+    let appearance_body = body.unwrap_or_else(|| palette.pick(up));
+    let appearance_border = border.unwrap_or(appearance_body);
+    let appearance_wick = wick.unwrap_or(appearance_body);
     CandleLook {
         body: if !settings.body {
             Fill::None
         } else if hollow {
             Fill::Hollow
         } else {
-            Fill::Solid(color)
+            Fill::Solid(recolor.unwrap_or(appearance_body))
         },
-        // The outline is what carries a hollow body, so it stays even when borders are switched
-        // off in favour of the body colour.
-        border: (settings.border || hollow).then_some(border),
-        wick: settings.wick.then_some(wick),
+        // A hollow body is drawn as an outline, so it receives the body recolor.
+        border: if hollow {
+            Some(recolor.unwrap_or(appearance_border))
+        } else {
+            settings.border.then_some(appearance_border)
+        },
+        wick: settings.wick.then_some(appearance_wick),
     }
 }
 
@@ -166,22 +145,6 @@ pub fn bar_color(
         .or(if up { settings.up } else { settings.down })
         .unwrap_or_else(|| palette.pick(up))
 }
-
-/// The width of a volume candle's body as a fraction of its slot's candle width: the volume
-/// against the largest in view, never thinner than `MIN_VOLUME_WIDTH` so a quiet bar can still be
-/// seen. Without volume (a missing or all-zero window) every candle is full width, so nothing is
-/// invented from data the source does not have.
-///
-/// TradingView does not document its scaling, so the linear scale against the visible maximum is
-/// this app's own choice.
-pub fn volume_width_fraction(volume: f64, window_max: f64) -> f64 {
-    if !(window_max.is_finite() && window_max > 0.0) || !volume.is_finite() {
-        return 1.0;
-    }
-    (volume / window_max).clamp(MIN_VOLUME_WIDTH, 1.0)
-}
-
-pub const MIN_VOLUME_WIDTH: f64 = 0.12;
 
 /// The high and low a candle is drawn to: the wicks cannot stop short of the body, so values a
 /// script gives that contradict each other are widened to include the open and close.
@@ -330,29 +293,55 @@ mod tests {
     }
 
     #[test]
-    fn a_script_recolour_wins_over_body_and_wick_but_not_the_border() {
+    fn a_script_recolour_keeps_custom_and_default_wick_colours() {
         let settings = CandleSettings {
             up_border: Some([1, 2, 3, 255]),
+            up_wick: Some([4, 5, 6, 255]),
+            down_body: Some([7, 8, 9, 255]),
             ..CandleSettings::default()
         };
         let purple = [128, 0, 128, 200];
-        let look = candle_look(&settings, PALETTE, &bar(10.0, 11.0), None, Some(purple));
-        assert_eq!(look.body, Fill::Solid(purple));
-        assert_eq!(look.border, Some([1, 2, 3, 255]));
-        assert_eq!(look.wick, Some(purple));
-        // With no border colour of its own the outline is the chart's colour for the bar.
-        let look = candle_look(&settings, PALETTE, &bar(11.0, 10.0), None, Some(purple));
-        assert_eq!(look.border, Some(RED));
-        // A hollow candle's outline is its body, so it follows the script.
-        let look = hollow_look(
-            &settings,
-            PALETTE,
-            &bar(10.0, 11.0),
-            Some(9.0),
-            Some(purple),
-        );
-        assert_eq!(look.body, Fill::Hollow);
-        assert_eq!(look.border, Some(purple));
+        let up = bar(10.0, 11.0);
+        let down = bar(11.0, 10.0);
+        for (look, candle, previous, body, border, wick) in [
+            (
+                candle_look as fn(_, _, _, _, _) -> _,
+                &up,
+                None,
+                Fill::Solid(purple),
+                settings.up_border,
+                settings.up_wick,
+            ),
+            (
+                candle_look,
+                &down,
+                None,
+                Fill::Solid(purple),
+                settings.down_body,
+                settings.down_body,
+            ),
+            (
+                hollow_look,
+                &up,
+                Some(9.0),
+                Fill::Hollow,
+                Some(purple),
+                settings.up_wick,
+            ),
+            (
+                hollow_look,
+                &down,
+                Some(11.0),
+                Fill::Solid(purple),
+                settings.down_body,
+                settings.down_body,
+            ),
+        ] {
+            assert_eq!(
+                look(&settings, PALETTE, candle, previous, Some(purple)),
+                CandleLook { body, border, wick },
+            );
+        }
     }
 
     #[test]
@@ -404,18 +393,6 @@ mod tests {
             bar_color(&settings, PALETTE, &bar(11.0, 10.0), None, Some(RED)),
             RED
         );
-    }
-
-    #[test]
-    fn volume_widths_scale_against_the_window_and_never_vanish() {
-        assert_eq!(volume_width_fraction(50.0, 100.0), 0.5);
-        assert_eq!(volume_width_fraction(100.0, 100.0), 1.0);
-        assert_eq!(volume_width_fraction(0.0, 100.0), MIN_VOLUME_WIDTH);
-        assert_eq!(volume_width_fraction(500.0, 100.0), 1.0);
-        // No volume anywhere, or not a number: full width rather than invented thinness.
-        assert_eq!(volume_width_fraction(0.0, 0.0), 1.0);
-        assert_eq!(volume_width_fraction(f64::NAN, 100.0), 1.0);
-        assert_eq!(volume_width_fraction(5.0, f64::NAN), 1.0);
     }
 
     #[test]

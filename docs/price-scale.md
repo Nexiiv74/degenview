@@ -55,15 +55,18 @@ series' reference.
 
 `PriceScale::axis_ticks` is the one list the grid lines and the labels come from (the grid and the
 axis-width pass used to build it twice). In a relative mode the ticks are picked **in the value the
-axis shows**, with the same nice steps as a price axis (1, 2, 2.5, 5 x 10^n), then mapped back to
-prices: `-10%`, `0%`, `+10%` are round, `0%` / `100` lie exactly on the reference, and a grid line
-never sits away from its label. Logarithmic uses the existing decade ticks.
+axis shows**, with the same steps as a price axis (`degenview_chart_core::axis::price`, TradingView's;
+a change is read to two decimals), then mapped back to prices: `-10%`, `0%`, `+10%` are round, `0%` /
+`100` lie exactly on the reference, and a grid line never sits away from its label. The round labels
+are bold, as on any price axis. Logarithmic works its step out again after every label, as
+TradingView does, so labels crowd toward the low prices.
 
 Labels: Percent carries its sign and never reads `-0%` (zero is `0%`); places follow the tick step
 (`+2.5%`) and a tag writes two (`+12.35%`); Indexed is a plain number; thousands are grouped. The
 axis is as wide as the widest of the tick and tag labels, measured in the mode's own text.
 
-On the axis column the **tags** read as the axis does: the last-price tag, the constructed-bar tag,
+On the axis column the **tags** read as the axis does: the last-price tag (its countdown row is a
+time, never a price, and is not touched by the mode), the constructed-bar tag,
 the crosshair pill and a drawing's price tag. **Everything else keeps real prices**: the header and
 the OHLC legend, alert tags and paper order/position pills (trading semantics), Fibonacci and Gann labels, ruler,
 arrow and price-label text, high/low markers, "Copy price", the order and alert entries, indicator
@@ -71,8 +74,8 @@ panes (they have a scale of their own that the mode never touches) and Pine labe
 
 ## Logarithmic
 
-Logarithmic keeps its existing behaviour (margins in log space, drag and zoom by ratio, decade
-ticks, regression in logs; a retracement's and an extension's levels by the ratio of the prices when
+Logarithmic keeps its existing behaviour (margins in log space, drag and zoom by ratio, regression
+in logs; a retracement's and an extension's levels by the ratio of the prices when
 their "levels based on log scale" switch is on). What is new is the rule for a price a logarithm cannot
 take. If the visible range holds a price at or below zero (an oscillator crossing zero, a negative
 series) the frame is **drawn linear**, consistently: the range, the ticks and the map all agree, no
@@ -92,6 +95,41 @@ position, the bars shown or the drawings. A **manual price range** (real prices)
 valid for the new map, otherwise the chart autoscales (the precedent set by log scale before). Wheel,
 drag and the price-axis drag edit `VerticalViewport` as before, in log space only while the frame is
 logarithmic (`Navigation::logarithmic`).
+
+## Inverted scale
+
+Any mode can also be **inverted** (TradingView's "Invert scale", Alt+I): prices grow downward. It is
+not a fifth mode: it is a flag beside the mode (`Chart::scale_inverted`, `ChartCard::set_scale_inverted`),
+so it combines with Regular, Percent, Indexed and Logarithmic, and setting it never touches the mode.
+It is one switch in `PriceScale` (`inverted`): `y()` and `price()` are each other's inverse as ever, so
+the grid, drawings, alerts, orders, the crosshair and every click on the plot follow without a branch of
+their own. What the map cannot do by itself, the code handles in these places:
+
+* **Margins.** `ChartMargins` are screen distances: the "top" margin stays at the top of the plot, so
+  the view swaps which end of the price range each one pads (`view::view_with`).
+* **Navigation.** A drag's vertical delta is negated (`navigation/mod.rs`), so the chart follows the
+  pointer.
+* **Columns** hang from the top edge (the lowest price's edge); areas still fill to the bottom and a
+  baseline's level is a share of the plot's height, both as TradingView does.
+* **Pine.** `location.abovebar` / `belowbar` markers and labels stay on the same side of the *price*
+  (so they swap sides on the screen); shape glyphs and label text are not mirrored
+  (`PineLayer::inverted`, `off_candle`, `text_under`).
+* **Drawings.** Every drawing stores prices and goes through the same map, so they follow with no branch of their own. What a tool *sizes from the screen* has to know which way is up in price: a new long or short position puts its target a tenth of the plot away toward the profit (`sized_position`), which is down the screen on an inverted scale. A glyph (arrow marks, pins) is not turned over.
+* **Axis.** Tick labels read in the scale's own order, the corner menu and the price-axis menu carry an
+  "Invert scale" row, and Settings ▸ Appearance has a switch.
+
+`every_chart_type_draws_as_its_own_mirror_image_on_an_inverted_scale` draws each chart type both ways
+and compares what is on the screen (columns, area and baseline excepted, for the reasons above);
+`gallery_of_the_inverted_scale` writes PNGs of every type.
+
+Verified against a live TradingView chart: the Alt+I shortcut and the menu entry, markers
+following the price side, areas still filling to the bottom, columns hanging from the top and a
+baseline's colours and level staying screen-based. **Not compared:** the exact margin behaviour with
+a manual range and the look of every drawing tool (they use the same map).
+
+Saved as `scale_inverted` in the chart's row, written only when set; part of the layout fingerprint
+(`ChartConfig`). An older build drops the key when it re-saves a layout, so the chart opens upright
+there (the same caveat as `scale_mode`).
 
 ## The corner button
 

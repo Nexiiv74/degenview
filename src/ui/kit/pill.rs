@@ -1,7 +1,6 @@
-//! Capsules: status badges, icon chips, counts and quick-value pills; and the rounded-rectangle
-//! chips of a grid of choices.
+//! Capsules: status badges, icon chips, counts and quick-value pills.
 
-use super::{MEDIUM, REGULAR, SEMIBOLD, Tone, digits, galley, primary, size};
+use super::{MEDIUM, SEMIBOLD, Tone, digits, galley, primary, size};
 use crate::ui::icons::{self, Icon};
 use crate::ui::theme;
 use eframe::egui::{self, Color32, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
@@ -57,6 +56,47 @@ pub fn paint_status_badge(ui: &Ui, right: f32, center_y: f32, label: &str, tone:
 pub fn status_badge(ui: &mut Ui, label: &str, tone: Tone) -> Rect {
     let (rect, _) = ui.allocate_exact_size(status_badge_size(ui, label), Sense::hover());
     paint_status_badge(ui, rect.right(), rect.center().y, label, tone)
+}
+
+/// How far [`paint_delay_badge`]'s plate reaches around its letter, on each side.
+const DELAY_BADGE_PAD: f32 = 4.0;
+
+fn delay_galley(ui: &Ui) -> std::sync::Arc<egui::Galley> {
+    galley(
+        ui,
+        crate::model::labels::delay_badge(),
+        size::CAPTION,
+        SEMIBOLD,
+        Tone::Warning.text(),
+        f32::INFINITY,
+    )
+}
+
+/// The size [`paint_delay_badge`] draws at.
+pub fn delay_badge_size(ui: &Ui) -> Vec2 {
+    let text = delay_galley(ui).size();
+    vec2((text.x + 2.0 * DELAY_BADGE_PAD).max(14.0), text.y + 2.0)
+}
+
+/// The "D" that marks a delayed price, in the warning tone, its left edge at `left`.
+pub fn paint_delay_badge(ui: &Ui, painter: &egui::Painter, left: f32, center_y: f32) -> Rect {
+    let text = delay_galley(ui);
+    let size = delay_badge_size(ui);
+    let rect = Rect::from_min_size(pos2(left, center_y - size.y / 2.0), size);
+    painter.rect_filled(rect, 4.0, Tone::Warning.fill());
+    painter.galley(
+        rect.center() - text.size() / 2.0,
+        text,
+        Tone::Warning.text(),
+    );
+    rect
+}
+
+/// [`paint_delay_badge`] laid out inline where the cursor is, saying `delay` under the pointer.
+pub fn delay_badge(ui: &mut Ui, delay: std::time::Duration) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(delay_badge_size(ui), Sense::hover());
+    paint_delay_badge(ui, ui.painter(), rect.left(), rect.center().y);
+    response.on_hover_text(crate::model::labels::data_delay(delay))
 }
 
 /// `paint_chip`'s size for `label`.
@@ -160,67 +200,5 @@ pub fn value_chip(ui: &mut Ui, label: &str, selected: bool) -> egui::Response {
     ui.painter().rect_filled(rect, size.y / 2.0, fill);
     ui.painter()
         .galley(rect.center() - text.size() / 2.0, text, color);
-    response
-}
-
-const TILE_RADIUS: f32 = 6.0;
-
-/// How wide `label` is inside a [`tile_chip`], at its widest weight; a grid sizes its chips from
-/// the widest of its labels.
-pub fn tile_chip_text_width(ui: &Ui, label: &str) -> f32 {
-    galley(
-        ui,
-        label,
-        size::BODY,
-        SEMIBOLD,
-        Color32::PLACEHOLDER,
-        f32::INFINITY,
-    )
-    .size()
-    .x
-}
-
-/// One choice of a grid: a rounded rectangle of exactly `extent` with a hairline border, the label
-/// centred. `selected` is the choice made (lit, semibold); `highlighted` is the keyboard's place,
-/// drawn like a hover.
-pub fn tile_chip(
-    ui: &mut Ui,
-    extent: Vec2,
-    label: &str,
-    selected: bool,
-    highlighted: bool,
-) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(extent, Sense::click());
-    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, label)
-    });
-    let lit = response.hovered() || highlighted;
-    let fill = if selected {
-        theme::selected_tint(lit)
-    } else {
-        theme::card_fill(lit)
-    };
-    let painter = ui.painter();
-    painter.rect_filled(rect, TILE_RADIUS, fill);
-    painter.rect_stroke(
-        rect,
-        TILE_RADIUS,
-        Stroke::new(1.0, theme::card_border(lit)),
-        StrokeKind::Inside,
-    );
-    let text = galley(
-        ui,
-        label,
-        size::BODY,
-        if selected { SEMIBOLD } else { REGULAR },
-        theme::text_primary(),
-        f32::INFINITY,
-    );
-    ui.painter().galley(
-        rect.center() - text.size() / 2.0,
-        text,
-        theme::text_primary(),
-    );
     response
 }

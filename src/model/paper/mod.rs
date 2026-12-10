@@ -6,14 +6,23 @@ pub mod engine;
 pub mod export;
 pub mod format;
 pub mod integrity;
+pub mod note;
 pub mod prefs;
 pub mod ticket;
+
+#[cfg(test)]
+mod currency_tests;
 
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::DataSource;
+use crate::i18n::tr;
+use degenview_market_core::DataSource;
+use degenview_market_core::market::contract::ContractKind;
+use degenview_market_core::market::currency::is_dollar_quote;
+use degenview_market_core::market::{option, session};
+pub use note::PaperNote;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -25,6 +34,28 @@ pub enum PaperCurrency {
     Jpy,
     Usdt,
     Usdc,
+}
+
+impl PaperCurrency {
+    /// The account currency that trades a market quoted in `quote`: US dollars for a dollar or a
+    /// dollar coin, else the currency of that code. `None` where paper has no such account.
+    pub fn for_quote(quote: &str) -> Option<Self> {
+        if is_dollar_quote(quote) {
+            return Some(Self::Usd);
+        }
+        Self::ALL
+            .into_iter()
+            .find(|currency| currency.code().eq_ignore_ascii_case(quote))
+    }
+
+    /// Whether an account in this currency can book a price quoted in `quote` as it stands.
+    /// Paper converts nothing, so this is the same money: dollars and dollar coins count as one.
+    pub fn books(self, quote: &str) -> bool {
+        match Self::for_quote(quote) {
+            Some(Self::Usd) => matches!(self, Self::Usd | Self::Usdt | Self::Usdc),
+            needed => needed == Some(self),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
@@ -217,8 +248,6 @@ pub struct PaperInstrument {
     #[serde(default)]
     pub asset_class: PaperAssetClass,
     #[serde(default)]
-    pub quote_currency: PaperCurrency,
-    #[serde(default)]
     pub tick_size: f64,
     #[serde(default)]
     pub minimum_quantity: f64,
@@ -240,38 +269,63 @@ impl PaperInstrument {
         display_name: impl Into<String>,
         source: DataSource,
     ) -> Self {
-        let asset_class = if source == DataSource::Alpaca {
-            PaperAssetClass::Stock
-        } else if source.is_prediction_market() {
-            PaperAssetClass::Prediction
-        } else {
-            PaperAssetClass::Crypto
+        let symbol = symbol.into();
+        let contract = source.contract(&symbol).map(|contract| contract.kind);
+        // Shares and contracts are whole; a currency pair is traded in any amount.
+        let whole_units = contract.map_or(source.trades_whole_units(&symbol), |kind| {
+            kind == ContractKind::Future
+        });
+        let asset_class = match contract {
+            Some(ContractKind::Future) => PaperAssetClass::Futures,
+            Some(ContractKind::Currency) => PaperAssetClass::Forex,
+            None if whole_units => PaperAssetClass::Stock,
+            None if source.is_prediction_market() => PaperAssetClass::Prediction,
+            None => PaperAssetClass::Crypto,
         };
+        // A market whose quoted places are known is counted in them; any other has no tick of its
+        // own here, and is counted finely enough for any price.
+        // A premium is quoted for one share of the hundred a contract is on, and the contract ends
+        // with the session of its expiry date.
+        let option = source.option(&symbol);
+        let multiplier = option.as_ref().map_or(1.0, |_| option::MULTIPLIER);
+        let expiration = option.map(|option| session::close_ms(option.expiry_day));
         let tick_size = match source {
             DataSource::Polymarket => 0.001,
             DataSource::Kalshi => 0.01,
-            _ => 0.000_000_01,
+            _ => source
+                .quoted_decimals(&symbol)
+                .map_or(0.000_000_01, |places| 1.0 / 10f64.powi(i32::from(places))),
         };
-        let (minimum_quantity, quantity_increment) = if source == DataSource::Alpaca {
+        let (minimum_quantity, quantity_increment) = if whole_units {
             (1.0, 1.0)
         } else {
             (0.000_000_01, 0.000_000_01)
         };
-        let symbol = symbol.into();
         Self {
             key: format!("{}:{}", source.display_name(), symbol),
             symbol,
             display_name: display_name.into(),
             source,
             asset_class,
-            quote_currency: PaperCurrency::Usd,
             tick_size,
             minimum_quantity,
             quantity_increment,
-            contract_multiplier: 1.0,
-            point_value: 1.0,
-            expiration: None,
+            contract_multiplier: multiplier,
+            point_value: multiplier,
+            expiration,
         }
+    }
+
+    /// The market's name as it is shown: `EURUSD` for the `eurusd` Tiingo files it under. The
+    /// raw `symbol` is the id, which is not always how a name is written.
+    pub fn written(&self) -> String {
+        self.source.display_symbol(&self.symbol)
+    }
+
+    /// What the market's prices are in. Read from the market every time and never stored: rows
+    /// written by earlier builds say dollars for every market.
+    pub fn quote_currency(&self) -> String {
+        self.source.price_currency(&self.symbol)
     }
 }
 
@@ -294,6 +348,19 @@ pub struct PaperAccount {
 }
 
 impl PaperAccount {
+    /// Refuses a market this account cannot book: see [`PaperCurrency::books`].
+    pub fn check_currency(&self, instrument: &PaperInstrument) -> Result<(), PaperTradingError> {
+        let quote = instrument.quote_currency();
+        if self.base_currency.books(&quote) {
+            Ok(())
+        } else {
+            Err(PaperTradingError::CurrencyMismatch {
+                quote,
+                account: self.base_currency,
+            })
+        }
+    }
+
     #[cfg(test)]
     pub fn new(id: u64, name: impl Into<String>, created_at: i64) -> Self {
         Self {
@@ -493,9 +560,23 @@ pub struct PaperOrderEvent {
     pub kind: PaperOrderEventKind,
     /// Epoch milliseconds.
     pub timestamp: i64,
+    /// The sentence as written when it happened, in English: for the exports and MCP.
     #[serde(default)]
     pub message: String,
+    /// What happened, for the table to write in the language in use. A line written before notes
+    /// existed has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<PaperNote>,
     pub order: PaperOrder,
+}
+
+impl PaperOrderEvent {
+    /// What the history says, in the language in use.
+    pub fn text(&self) -> String {
+        self.note
+            .as_ref()
+            .map_or_else(|| self.message.clone(), PaperNote::text)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -529,7 +610,20 @@ pub struct PaperJournalEntry {
     pub account_id: u64,
     /// Epoch milliseconds.
     pub timestamp: i64,
+    /// The sentence as written when it happened, in English.
     pub message: String,
+    /// What happened; see [`PaperOrderEvent::note`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<PaperNote>,
+}
+
+impl PaperJournalEntry {
+    /// What the journal says, in the language in use.
+    pub fn text(&self) -> String {
+        self.note
+            .as_ref()
+            .map_or_else(|| self.message.clone(), PaperNote::text)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -575,7 +669,8 @@ pub struct PaperTradingSnapshot {
     pub quotes: HashMap<String, PaperQuote>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(tag = "error", content = "detail", rename_all = "snake_case")]
 pub enum PaperTradingError {
     AccountNotFound,
     OrderNotFound,
@@ -584,9 +679,10 @@ pub enum PaperTradingError {
     InvalidPrice(String),
     StaleMarketData,
     NoMarketData,
-    UnsupportedCurrencyConversion {
-        from: PaperCurrency,
-        to: PaperCurrency,
+    /// The market is priced in money the account does not hold, and paper converts nothing.
+    CurrencyMismatch {
+        quote: String,
+        account: PaperCurrency,
     },
     InsufficientFunds {
         required: f64,
@@ -596,6 +692,7 @@ pub enum PaperTradingError {
 }
 
 impl PaperTradingError {
+    /// The reason in English, as stored with an order and given to MCP.
     pub fn message(&self) -> String {
         match self {
             Self::AccountNotFound => "Paper account not found.".to_owned(),
@@ -606,9 +703,16 @@ impl PaperTradingError {
                 "Order cannot be simulated reliably because market data is stale.".to_owned()
             }
             Self::NoMarketData => "No executable market price is available.".to_owned(),
-            Self::UnsupportedCurrencyConversion { from, to } => {
-                format!("FX conversion from {:?} to {:?} is unavailable.", from, to)
-            }
+            Self::CurrencyMismatch { quote, account } => match PaperCurrency::for_quote(quote) {
+                Some(needed) => format!(
+                    "This market is priced in {quote} and the paper account is in {}. Use a {} paper account to trade it.",
+                    account.code(),
+                    needed.code()
+                ),
+                None => format!(
+                    "This market is priced in {quote}. There is no {quote} paper account, so it cannot be traded."
+                ),
+            },
             Self::InsufficientFunds {
                 required,
                 available,
@@ -616,6 +720,44 @@ impl PaperTradingError {
                 "Order rejected: insufficient available funds. Required margin: {required:.2}; available funds: {available:.2}."
             ),
             Self::UnsupportedSymbol => "This symbol is not supported by Paper Trading.".to_owned(),
+        }
+    }
+
+    /// The reason in the language in use, for what the person reads. A message a check wrote
+    /// itself (a quantity or price that is not allowed) stays as it was written.
+    pub fn text(&self) -> String {
+        match self {
+            Self::AccountNotFound => tr!("Paper account not found.").to_owned(),
+            Self::OrderNotFound => tr!("Paper order not found.").to_owned(),
+            Self::InvalidTransition => tr!("The order can no longer be changed.").to_owned(),
+            Self::InvalidQuantity(message) | Self::InvalidPrice(message) => message.clone(),
+            Self::StaleMarketData => {
+                tr!("Order cannot be simulated reliably because market data is stale.").to_owned()
+            }
+            Self::NoMarketData => tr!("No executable market price is available.").to_owned(),
+            Self::CurrencyMismatch { quote, account } => match PaperCurrency::for_quote(quote) {
+                Some(needed) => tr!(
+                    "This market is priced in {quote} and the paper account is in {account}. Use a {needed} paper account to trade it.",
+                    quote = quote,
+                    account = account.code(),
+                    needed = needed.code()
+                ),
+                None => tr!(
+                    "This market is priced in {quote}. There is no {quote} paper account, so it cannot be traded.",
+                    quote = quote
+                ),
+            },
+            Self::InsufficientFunds {
+                required,
+                available,
+            } => tr!(
+                "Order rejected: insufficient available funds. Required margin: {required}; available funds: {available}.",
+                required = format!("{required:.2}"),
+                available = format!("{available:.2}")
+            ),
+            Self::UnsupportedSymbol => {
+                tr!("This symbol is not supported by Paper Trading.").to_owned()
+            }
         }
     }
 }
@@ -641,6 +783,50 @@ mod tests {
         let prediction = instrument(DataSource::Polymarket);
         assert_eq!(prediction.asset_class, PaperAssetClass::Prediction);
         assert_eq!(prediction.tick_size, 0.001);
+    }
+
+    #[test]
+    fn a_yahoo_future_is_counted_in_whole_contracts_and_a_currency_pair_in_any_amount() {
+        let chart = |symbol| PaperInstrument::chart(symbol, symbol, DataSource::Yahoo);
+        let gold = chart("GC=F");
+        assert_eq!(gold.asset_class, PaperAssetClass::Futures);
+        assert_eq!((gold.tick_size, gold.minimum_quantity), (0.01, 1.0));
+        let euro = chart("EURUSD=X");
+        assert_eq!(euro.asset_class, PaperAssetClass::Forex);
+        assert_eq!(
+            (euro.tick_size, euro.minimum_quantity),
+            (0.000_01, 0.000_000_01)
+        );
+        assert_eq!(chart("AAPL").asset_class, PaperAssetClass::Stock);
+    }
+
+    #[test]
+    fn an_option_is_whole_contracts_of_a_hundred_that_expire() {
+        let call = PaperInstrument::chart(
+            "AAPL261218C00200000",
+            "AAPL261218C00200000",
+            DataSource::Yahoo,
+        );
+        assert_eq!(call.asset_class, PaperAssetClass::Stock);
+        assert_eq!((call.tick_size, call.minimum_quantity), (0.01, 1.0));
+        assert_eq!((call.contract_multiplier, call.point_value), (100.0, 100.0));
+        // 16:00 in New York on 2026-12-18, which is 21:00 UTC.
+        assert_eq!(call.expiration, Some(1_797_627_600_000));
+        let share = PaperInstrument::chart("AAPL", "AAPL", DataSource::Yahoo);
+        assert_eq!((share.contract_multiplier, share.expiration), (1.0, None));
+    }
+
+    #[test]
+    fn a_biquote_share_trades_in_whole_shares_and_its_other_markets_do_not() {
+        let rules = |symbol| {
+            let market = PaperInstrument::chart(symbol, symbol, DataSource::Biquote);
+            (market.asset_class, market.quantity_increment)
+        };
+        assert_eq!(rules("AAPL"), (PaperAssetClass::Stock, 1.0));
+        for symbol in ["EURUSD", "BTCUSD", "AAPLUSDT", "US500"] {
+            assert_eq!(rules(symbol).0, PaperAssetClass::Crypto, "{symbol}");
+            assert!(rules(symbol).1 < 1.0, "{symbol}");
+        }
     }
 
     #[test]

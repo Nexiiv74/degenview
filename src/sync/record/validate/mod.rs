@@ -11,7 +11,8 @@ use serde_json::Value;
 
 /// Same bound the Pine lexer enforces on a source (`Limits::source_characters`).
 pub const MAX_SCRIPT_SOURCE_CHARS: usize = 500_000;
-pub const MAX_SCRIPT_NAME_CHARS: usize = 200;
+/// Older versions named scripts up to 250 bytes; the store shortens what is longer than its own.
+pub const MAX_SCRIPT_NAME_CHARS: usize = 250;
 /// Drawings keep their own anchor and text bounds (`model::drawings`).
 pub const MAX_DRAWING_ARRAY: usize = crate::model::drawings::MAX_POINTS;
 pub const MAX_DRAWING_STRING: usize = 10_000;
@@ -100,6 +101,18 @@ fn check(record: &SyncRecord, value: &Value) -> Result<(), String> {
             let object = object(value)?;
             if record.name.layout_drawing_parts().is_none() {
                 return Err("drawing record name is not layout.chart.drawing".into());
+            }
+            bound_collections(object.get("drawing").ok_or("drawing is missing")?)
+        }
+        EntityKind::SyncedDrawing => {
+            let object = object(value)?;
+            id_matches_number(object, id, kind)?;
+            let market = object
+                .get("market")
+                .and_then(Value::as_str)
+                .ok_or("a shared drawing names no market")?;
+            if market.is_empty() || market.chars().count() > MAX_NAME_CHARS {
+                return Err("a shared drawing's market is not one".into());
             }
             bound_collections(object.get("drawing").ok_or("drawing is missing")?)
         }

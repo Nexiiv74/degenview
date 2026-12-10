@@ -3,19 +3,19 @@
 use super::select::{Input, Selecting, Step};
 use super::*;
 use crate::host::paper::PaperHost;
-use crate::model::Kline;
 use crate::model::Tool;
 use crate::model::chart::snapshot::studio::{Area, Style};
 use crate::ui::ChartCard;
 use crate::ui::snapshot_studio::capture::{Capture, ChartCapture, LayoutCapture};
 use crate::workspace::test_support::empty_workspace;
 use crate::workspace::test_support::rectangle;
+use degenview_market_core::Kline;
 use eframe::egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2, pos2, vec2};
 
-pub(super) const HOUR: i64 = 3_600_000;
-pub(super) const SIZE: Vec2 = Vec2::new(1200.0, 800.0);
+pub(in crate::workspace) const HOUR: i64 = 3_600_000;
+pub(in crate::workspace) const SIZE: Vec2 = Vec2::new(1200.0, 800.0);
 
-pub(super) fn series(count: usize) -> Vec<Kline> {
+pub(in crate::workspace) fn series(count: usize) -> Vec<Kline> {
     (0..count)
         .map(|index| {
             let close = 100.0 + (index as f64 * 0.31).sin() * 20.0 + index as f64 * 0.2;
@@ -32,44 +32,28 @@ pub(super) fn series(count: usize) -> Vec<Kline> {
         .collect()
 }
 
-/// How long a test waits for a snapshot job before it calls it hung. A picture takes seconds in a
-/// debug build with the machine to itself, and these tests share one work queue with every other
-/// test running, so the wait is a time, not a number of frames: a loaded machine runs frames
-/// quickly while the job it waits for is still queued.
-pub(super) const JOB_DEADLINE: std::time::Duration = std::time::Duration::from_secs(180);
-
-/// Calls `step` until it says it is done, pausing a moment between calls, and fails the test with
-/// `what` if the job is still not done after [`JOB_DEADLINE`].
-pub(super) fn wait_until(what: &str, mut step: impl FnMut() -> bool) {
-    let started = std::time::Instant::now();
-    while !step() {
-        assert!(started.elapsed() < JOB_DEADLINE, "{what}");
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-}
-
 /// A workspace drawn on a window that takes pointer events, one chart per symbol.
-pub(super) struct Rig {
-    pub(super) ctx: egui::Context,
-    pub(super) workspace: ChartWorkspace,
-    pub(super) paper: PaperHost,
-    pub(super) ids: Vec<u64>,
-    pub(super) time: f64,
+pub(in crate::workspace) struct Rig {
+    pub(in crate::workspace) ctx: egui::Context,
+    pub(in crate::workspace) workspace: ChartWorkspace,
+    pub(in crate::workspace) paper: PaperHost,
+    pub(in crate::workspace) ids: Vec<u64>,
+    pub(in crate::workspace) time: f64,
     /// The window has the keyboard focus.
-    pub(super) focused: bool,
+    pub(in crate::workspace) focused: bool,
     /// Draws the Studio over the grid, and gives the workspace the keyboard, as a frame does.
-    pub(super) studio: bool,
-    pub(super) cursor: egui::CursorIcon,
+    pub(in crate::workspace) studio: bool,
+    pub(in crate::workspace) cursor: egui::CursorIcon,
     /// The textures the frames asked to free.
-    pub(super) freed: Vec<egui::TextureId>,
+    pub(in crate::workspace) freed: Vec<egui::TextureId>,
     /// Where the widgets a screen reader is told of were last drawn, by name (Studio frames).
-    pub(super) labels: std::collections::HashMap<String, Rect>,
+    pub(in crate::workspace) labels: std::collections::HashMap<String, Rect>,
     /// Every word of the last frame.
-    pub(super) words: Vec<String>,
+    pub(in crate::workspace) words: Vec<String>,
 }
 
 impl Rig {
-    pub(super) fn new(symbols: &[&str]) -> Self {
+    pub(in crate::workspace) fn new(symbols: &[&str]) -> Self {
         let mut workspace = empty_workspace(1);
         let ctx = egui::Context::default();
         let mut ids = Vec::new();
@@ -103,7 +87,7 @@ impl Rig {
         rig
     }
 
-    pub(super) fn frame(&mut self, events: Vec<Event>) {
+    pub(in crate::workspace) fn frame(&mut self, events: Vec<Event>) {
         self.time += 0.016;
         let input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SIZE)),
@@ -141,14 +125,28 @@ impl Rig {
         self.cursor = output.platform_output.cursor_icon;
     }
 
+    /// A frame with another tab on screen: this workspace is not drawn at all.
+    pub(in crate::workspace) fn away(&mut self, events: Vec<Event>) {
+        self.time += 0.016;
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SIZE)),
+            time: Some(self.time),
+            events,
+            focused: self.focused,
+            ..Default::default()
+        };
+        let mut output = self.ctx.run_ui(input, |_| {});
+        output.textures_delta.clear();
+    }
+
     /// One frame of the grid, in the central panel the app puts it in.
-    pub(super) fn paint(&mut self, ui: &mut egui::Ui) {
+    pub(in crate::workspace) fn paint(&mut self, ui: &mut egui::Ui) {
         let (workspace, paper) = (&mut self.workspace, &mut self.paper);
         if self.studio {
             workspace.handle_keyboard(ui);
         }
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().inner_margin(egui::Margin::same(10)))
+            .frame(egui::Frame::new())
             .show(ui, |ui| {
                 let window = ui.max_rect();
                 workspace.render_grid(ui, paper, window)
@@ -160,13 +158,18 @@ impl Rig {
         }
     }
 
-    pub(super) fn settle(&mut self) {
+    pub(in crate::workspace) fn settle(&mut self) {
         for _ in 0..4 {
             self.frame(Vec::new());
         }
     }
 
-    pub(super) fn button(&self, at: Pos2, button: PointerButton, pressed: bool) -> Event {
+    pub(in crate::workspace) fn button(
+        &self,
+        at: Pos2,
+        button: PointerButton,
+        pressed: bool,
+    ) -> Event {
         Event::PointerButton {
             pos: at,
             button,
@@ -175,31 +178,31 @@ impl Rig {
         }
     }
 
-    pub(super) fn press(&mut self, at: Pos2) {
+    pub(in crate::workspace) fn press(&mut self, at: Pos2) {
         self.frame(vec![Event::PointerMoved(at)]);
         self.frame(vec![self.button(at, PointerButton::Primary, true)]);
     }
 
     /// Moves the held pointer to `to` over a few frames, as a hand does.
-    pub(super) fn drag_to(&mut self, from: Pos2, to: Pos2) {
+    pub(in crate::workspace) fn drag_to(&mut self, from: Pos2, to: Pos2) {
         for step in 1..=6 {
             let at = from + (to - from) * (step as f32 / 6.0);
             self.frame(vec![Event::PointerMoved(at)]);
         }
     }
 
-    pub(super) fn release(&mut self, at: Pos2) {
+    pub(in crate::workspace) fn release(&mut self, at: Pos2) {
         self.frame(vec![self.button(at, PointerButton::Primary, false)]);
         self.frame(Vec::new());
     }
 
-    pub(super) fn drag(&mut self, from: Pos2, to: Pos2) {
+    pub(in crate::workspace) fn drag(&mut self, from: Pos2, to: Pos2) {
         self.press(from);
         self.drag_to(from, to);
         self.release(to);
     }
 
-    pub(super) fn escape(&mut self) {
+    pub(in crate::workspace) fn escape(&mut self) {
         let key = |pressed| Event::Key {
             key: Key::Escape,
             physical_key: None,
@@ -210,36 +213,36 @@ impl Rig {
         self.frame(vec![key(true), key(false)]);
     }
 
-    pub(super) fn card(&self, chart: usize) -> &ChartCard {
+    pub(in crate::workspace) fn card(&self, chart: usize) -> &ChartCard {
         let index = self.workspace.chart_index(self.ids[chart]).expect("chart");
         &self.workspace.charts[index].chart
     }
 
     /// What a snapshot of chart `chart` shows, on the window.
-    pub(super) fn frame_of(&self, chart: usize) -> Rect {
+    pub(in crate::workspace) fn frame_of(&self, chart: usize) -> Rect {
         self.card(chart).snapshot_frame()
     }
 
     /// Opens the workspace's frames to the Studio: drawn over the grid, the keyboard its own.
-    pub(super) fn with_studio(mut self) -> Self {
+    pub(in crate::workspace) fn with_studio(mut self) -> Self {
         self.studio = true;
         self.ctx.enable_accesskit();
         self
     }
 
     /// The centre of the widget a screen reader calls `label`.
-    pub(super) fn label_at(&self, label: &str) -> Pos2 {
+    pub(in crate::workspace) fn label_at(&self, label: &str) -> Pos2 {
         self.labels
             .get(label)
             .unwrap_or_else(|| panic!("no widget called {label:?} in {:?}", self.labels.keys()))
             .center()
     }
 
-    pub(super) fn selecting(&self) -> bool {
+    pub(in crate::workspace) fn selecting(&self) -> bool {
         self.workspace.is_selecting_portion()
     }
 
-    pub(super) fn captured(&self) -> Option<&Capture> {
+    pub(in crate::workspace) fn captured(&self) -> Option<&Capture> {
         self.workspace
             .snapshot
             .studio
@@ -247,22 +250,22 @@ impl Rig {
             .map(|session| &session.capture)
     }
 
-    pub(super) fn view_of(&self, chart: usize) -> crate::ui::ViewStep {
+    pub(in crate::workspace) fn view_of(&self, chart: usize) -> crate::ui::ViewStep {
         self.card(chart).view_step()
     }
 
-    pub(super) fn drawings_of(&self, chart: usize) -> usize {
+    pub(in crate::workspace) fn drawings_of(&self, chart: usize) -> usize {
         let index = self.workspace.chart_index(self.ids[chart]).expect("chart");
         self.workspace.charts[index].drawings.len()
     }
 
     /// A point `fraction` of the way across and down chart `chart`'s snapshot frame.
-    pub(super) fn at(&self, chart: usize, fraction: (f32, f32)) -> Pos2 {
+    pub(in crate::workspace) fn at(&self, chart: usize, fraction: (f32, f32)) -> Pos2 {
         let frame = self.frame_of(chart);
         frame.min + frame.size() * vec2(fraction.0, fraction.1)
     }
 
-    pub(super) fn begin(&mut self) {
+    pub(in crate::workspace) fn begin(&mut self) {
         self.workspace.begin_portion_selection();
         self.settle();
     }
@@ -281,7 +284,8 @@ fn the_charts_are_laid_out_side_by_side_with_room_for_a_selection() {
     let (a, b) = (rig.frame_of(0), rig.frame_of(1));
     assert!(a.width() > 200.0 && a.height() > 200.0, "{a:?}");
     assert!(b.width() > 200.0 && b.height() > 200.0, "{b:?}");
-    assert!(!a.intersects(b));
+    // Side by side: the two share an edge and nothing more.
+    assert!(a.right() <= b.left(), "{a:?} {b:?}");
 }
 
 fn layout(rig: &Rig) -> &LayoutCapture {
@@ -490,7 +494,7 @@ fn picking_select_portion_takes_the_pointer_from_the_tools_and_zoom() {
     assert_eq!(rig.workspace.tools.active_tool(), Tool::Cursor);
 
     let mut rig = Rig::new(&["BTCUSDT"]);
-    rig.workspace.toggle_zoom_in();
+    rig.workspace.arm_zoom_in();
     rig.workspace.begin_portion_selection();
     assert!(rig.selecting());
     assert!(!rig.workspace.tools.is_zoom_armed());
@@ -509,7 +513,7 @@ fn arming_a_tool_or_zoom_in_puts_the_selection_down() {
 
     let mut rig = Rig::new(&["BTCUSDT"]);
     rig.begin();
-    rig.workspace.toggle_zoom_in();
+    rig.workspace.arm_zoom_in();
     rig.frame(Vec::new());
     assert!(!rig.selecting(), "Zoom In");
     assert!(
@@ -561,7 +565,8 @@ fn the_portion_shows_the_bars_and_prices_under_the_selection() {
     let frame = rig.frame_of(0);
     let whole = {
         let index = rig.workspace.chart_index(rig.ids[0]).expect("chart");
-        let parts = rig.workspace.chart_parts(&rig.ctx, index, false);
+        let now = crate::clock::now_ms();
+        let parts = rig.workspace.chart_parts(&rig.ctx, index, false, now);
         ChartCapture::new(rig.card(0), parts, 2.0, None).expect("the whole chart")
     };
     rig.begin();
@@ -600,7 +605,7 @@ fn every_drag_direction_captures_the_same_portion() {
         rig.drag(start, end);
         let capture = single(&rig);
         sizes.push(capture.size());
-        bases.push(*capture.base());
+        bases.push(capture.base().clone());
     }
     assert!(sizes.iter().all(|size| *size == sizes[0]), "{sizes:?}");
     assert!(bases.iter().all(|base| *base == bases[0]));
@@ -649,7 +654,7 @@ fn the_replays_cut_candles_are_what_the_capture_shows() {
     let timeline: Vec<i64> = candles.iter().map(|candle| candle.open_time).collect();
     rig.workspace
         .replay
-        .start(candles[149].open_time, "BTCUSDT", timeline);
+        .start(candles[149].open_time, "BTCUSDT", timeline, None);
     rig.settle();
     rig.begin();
     rig.drag(rig.at(0, (0.2, 0.2)), rig.at(0, (0.8, 0.8)));
@@ -660,7 +665,7 @@ fn the_replays_cut_candles_are_what_the_capture_shows() {
 fn hidden_drawings_are_not_in_the_capture() {
     let mut rig = Rig::new(&["BTCUSDT"]);
     let index = rig.workspace.chart_index(rig.ids[0]).expect("chart");
-    rig.workspace.charts[index].drawings = vec![rectangle(1, 100 * HOUR)];
+    *rig.workspace.charts[index].drawings.shown_mut() = vec![rectangle(1, 100 * HOUR)];
     rig.settle();
     rig.begin();
     rig.drag(rig.at(0, (0.2, 0.2)), rig.at(0, (0.8, 0.8)));
@@ -681,7 +686,8 @@ fn a_drag_across_charts_captures_the_layout_cropped_to_the_selection() {
     rig.workspace.focus_chart(rig.ids[1]);
     rig.settle();
     rig.begin();
-    let (from, to) = (rig.at(0, (0.5, 0.3)), rig.at(1, (0.5, 0.7)));
+    // Keep the rectangle above the second row of the left column: it reaches two charts.
+    let (from, to) = (rig.at(0, (0.5, 0.2)), rig.at(1, (0.5, 0.4)));
     rig.drag(from, to);
     let layout = layout(&rig);
     // Only the charts the selection reaches are frozen, in the layout of all three.
@@ -720,7 +726,8 @@ fn the_focused_chart_is_the_first_reached_when_it_is_not_among_them() {
     rig.workspace.focus_chart(rig.ids[2]);
     rig.settle();
     rig.begin();
-    rig.drag(rig.at(0, (0.5, 0.3)), rig.at(1, (0.5, 0.7)));
+    // Above the second row of the left column, so the focused chart is not reached.
+    rig.drag(rig.at(0, (0.5, 0.2)), rig.at(1, (0.5, 0.4)));
     assert_eq!(layout(&rig).focused().unwrap().chart_id(), rig.ids[0]);
 }
 
@@ -807,7 +814,7 @@ fn a_skipped_frame_cancels() {
 fn escape_is_spent_on_the_selection_and_the_next_one_is_the_workspaces() {
     let mut rig = Rig::new(&["BTCUSDT"]);
     let index = rig.workspace.chart_index(rig.ids[0]).expect("chart");
-    rig.workspace.charts[index].drawings = vec![rectangle(1, 100 * HOUR)];
+    *rig.workspace.charts[index].drawings.shown_mut() = vec![rectangle(1, 100 * HOUR)];
     rig.workspace.tools.select(rig.ids[0], vec![1]);
     rig.begin();
     rig.escape();
@@ -829,7 +836,7 @@ fn escape_is_spent_on_the_selection_and_the_next_one_is_the_workspaces() {
 fn the_charts_stand_back_while_it_runs() {
     let mut rig = Rig::new(&["BTCUSDT"]);
     let index = rig.workspace.chart_index(rig.ids[0]).expect("chart");
-    rig.workspace.charts[index].drawings = vec![rectangle(1, 100 * HOUR)];
+    *rig.workspace.charts[index].drawings.shown_mut() = vec![rectangle(1, 100 * HOUR)];
     rig.workspace.toggle_tool(Tool::TrendLine);
     rig.settle();
     rig.begin();
@@ -846,6 +853,7 @@ fn the_charts_stand_back_while_it_runs() {
         delta: vec2(0.0, -5.0),
         phase: egui::TouchPhase::Move,
         modifiers: Modifiers::NONE,
+        source: egui::MouseWheelSource::Unknown,
     }]);
     assert_eq!(rig.view_of(0), view, "the wheel does not zoom");
     rig.release(rig.at(0, (0.8, 0.8)));
@@ -899,18 +907,18 @@ fn nothing_is_written_not_an_undo_step_not_a_save_not_a_drawing() {
 fn freezing_leaves_the_live_chart_as_it_was() {
     let mut rig = Rig::new(&["BTCUSDT"]);
     let index = rig.workspace.chart_index(rig.ids[0]).expect("chart");
-    rig.workspace.charts[index].drawings = vec![rectangle(1, 100 * HOUR)];
+    *rig.workspace.charts[index].drawings.shown_mut() = vec![rectangle(1, 100 * HOUR)];
     rig.settle();
     let (view, drawings, candles) = (
         rig.view_of(0),
-        rig.workspace.charts[index].drawings.clone(),
+        rig.workspace.charts[index].drawings.to_vec(),
         rig.workspace.charts[index].candles.clone(),
     );
     rig.begin();
     rig.drag(rig.at(0, (0.1, 0.1)), rig.at(0, (0.9, 0.9)));
     assert!(rig.captured().is_some());
     assert_eq!(rig.view_of(0), view);
-    assert_eq!(rig.workspace.charts[index].drawings, drawings);
+    assert_eq!(*rig.workspace.charts[index].drawings, drawings);
     assert_eq!(rig.workspace.charts[index].candles, candles);
     rig.settle();
     assert_eq!(rig.view_of(0), view);
@@ -971,5 +979,37 @@ fn gallery_of_the_portion_selection() {
         screen.run(vec![button(from, true)], |ui| rig.paint(ui));
         shoot(&mut rig, &mut screen, "3-across-two", vec![move_to(to)]);
         screen.run(vec![button(to, false)], |ui| rig.paint(ui));
+    }
+}
+
+#[test]
+fn a_snapshot_holds_the_measurement_on_screen_with_the_drawings_hidden_too() {
+    for hidden in [false, true] {
+        let mut rig = Rig::new(&["BTCUSDT"]);
+        if hidden {
+            rig.workspace.tools.toggle_hide_all();
+        }
+        for (at, modifiers) in [(0.3, Modifiers::SHIFT), (0.6, Modifiers::NONE)] {
+            let at = rig.at(0, (at, at));
+            rig.frame(vec![
+                Event::ModifiersChanged(modifiers),
+                Event::PointerMoved(at),
+            ]);
+            for pressed in [true, false] {
+                rig.frame(vec![Event::PointerButton {
+                    pos: at,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers,
+                }]);
+            }
+        }
+        rig.settle();
+        let measured = rig.card(0).measure_drawing().expect("a measurement");
+        let index = rig.workspace.chart_index(rig.ids[0]).expect("chart");
+        let parts = rig
+            .workspace
+            .chart_parts(&rig.ctx, index, false, crate::clock::now_ms());
+        assert_eq!(parts.drawings, vec![measured], "hidden: {hidden}");
     }
 }

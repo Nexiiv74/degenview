@@ -64,8 +64,8 @@ pub enum NoFit {
 
 pub enum Resolution {
     Selected(usize),
-    /// Several fit equally well on what is known; which one runs depends on the values.
-    Dynamic,
+    /// Several fit equally well on what is known; which of them runs depends on the values.
+    Dynamic(Vec<usize>),
     /// Several fit equally well and every argument is known.
     Ambiguous(Vec<usize>),
     /// The name is declared but no declaration takes this call.
@@ -138,9 +138,30 @@ impl Callables {
     /// Selects among the declarations of `name` for a call with these arguments. `method_syntax`
     /// (`x.name(…)`) only considers methods.
     pub fn resolve(&self, name: &str, given: &[Given], method_syntax: bool) -> Resolution {
+        self.resolve_among(self.declared(name), given, method_syntax)
+    }
+
+    /// The declarations of `name` a call at source offset `at` can mean, where `name` is also a
+    /// builtin function's: those written above the call, not counting `current`, whose body the
+    /// call is in. Until a declaration ends, the name is still the builtin's.
+    pub fn above(&self, name: &str, at: usize, current: Option<usize>) -> Vec<usize> {
+        let mut ids: Vec<usize> = self
+            .by_position
+            .iter()
+            .filter(|&(&start, &id)| {
+                start < at && Some(id) != current && self.items[id].name == name
+            })
+            .map(|(_, &id)| id)
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// `resolve` over these callables only.
+    pub fn resolve_among(&self, ids: &[usize], given: &[Given], method_syntax: bool) -> Resolution {
         let mut fitting: Vec<(usize, u32, bool)> = Vec::new();
         let mut refused = Vec::new();
-        for &id in self.declared(name) {
+        for &id in ids {
             let callable = &self.items[id];
             if method_syntax && callable.kind != FunctionKind::Method {
                 continue;
@@ -157,15 +178,39 @@ impl Callables {
             .iter()
             .filter(|(_, rank, _)| *rank == best)
             .collect();
+        let ids = || tied.iter().map(|(id, ..)| *id).collect();
         match tied.as_slice() {
             [(id, ..)] => Resolution::Selected(*id),
-            _ if tied.iter().any(|(.., loose)| *loose) => Resolution::Dynamic,
-            _ => Resolution::Ambiguous(tied.iter().map(|(id, ..)| *id).collect()),
+            _ if tied.iter().any(|(.., loose)| *loose) => Resolution::Dynamic(ids()),
+            _ => Resolution::Ambiguous(ids()),
         }
     }
 }
 
 impl Callable {
+    /// Whether the fit of these arguments rests on nothing unknown: no argument for a typed
+    /// parameter is of a type the checker could not tell.
+    pub fn proves(&self, given: &[Given]) -> bool {
+        let mut position = 0;
+        given.iter().all(|argument| {
+            let slot = match &argument.label {
+                Some(label) => self.params.iter().position(|p| &p.name == label),
+                None => {
+                    position += 1;
+                    Some(position - 1)
+                }
+            };
+            slot.and_then(|slot| self.params.get(slot))
+                .and_then(|parameter| parameter.ty.as_ref())
+                .is_none_or(|expected| {
+                    matches!(
+                        expected.accepts(&argument.ty),
+                        Some(Fit::Exact | Fit::Widened)
+                    )
+                })
+        })
+    }
+
     /// How well the arguments fit: a rank to compare overloads by (lower is better) and whether any
     /// part of the fit rests on something unknown.
     fn fit(&self, given: &[Given]) -> Result<(u32, bool), NoFit> {
@@ -317,7 +362,7 @@ mod tests {
         ]);
         assert!(matches!(
             overloads.resolve("f", &[given(Ty::Any)], true),
-            Resolution::Dynamic
+            Resolution::Dynamic(_)
         ));
     }
 

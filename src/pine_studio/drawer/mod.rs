@@ -15,6 +15,7 @@ pub(in crate::pine_studio) mod tabs_tests;
 mod trades;
 
 use super::library::prefs::DrawerTab;
+use super::preview::Coverage;
 use crate::i18n::{tr, tr_n};
 use crate::model::alert::pine::frequency_name;
 use crate::pine::compiler::program::VisualOutput;
@@ -23,6 +24,7 @@ use crate::pine::strategy::StrategyReport;
 use crate::pine::syntax::token::{Diagnostic, DiagnosticSeverity};
 use crate::ui::icons::{self, Icon};
 use crate::ui::kit::loading::LoadingIndicator;
+use crate::ui::kit::time_text::date_text;
 use crate::ui::pine::report::{self, PineReportFormat};
 use crate::ui::{kit, theme};
 use eframe::egui::{
@@ -129,7 +131,7 @@ pub fn bar(
         let tab_rect = Rect::from_min_size(pos2(x, rect.center().y - 11.0), vec2(width, 22.0));
         let response = ui.interact(
             tab_rect,
-            Id::new(("drawer-tab", candidate as u8)),
+            Id::unique(("drawer-tab", candidate as u8)),
             Sense::click(),
         );
         // Without its name the tab says it on pointing, and to a screen reader.
@@ -209,7 +211,7 @@ pub fn bar(
         Vec2::splat(22.0),
     );
     let response = ui
-        .interact(chevron, Id::new("drawer-chevron"), Sense::click())
+        .interact(chevron, Id::unique("drawer-chevron"), Sense::click())
         .on_hover_text(if open {
             tr!("Hide panel")
         } else {
@@ -584,7 +586,8 @@ const ALERT_LIMIT: usize = 100;
 pub fn alert_time(ms: i64) -> String {
     let local = ms + crate::service::system::timezone::local_utc_offset_secs(ms) * 1000;
     let secs = local.div_euclid(1000);
-    let (year, month, day) = crate::format::civil_from_days(secs.div_euclid(86_400));
+    let (year, month, day) =
+        degenview_market_core::calendar::civil_from_days(secs.div_euclid(86_400));
     let rem = secs.rem_euclid(86_400);
     crate::i18n::datetime::month_day_clock((year, month, day), (rem / 3600, rem % 3600 / 60))
 }
@@ -623,10 +626,26 @@ pub fn report_summary(strategy: Option<&StrategyReport>, alerts: usize) -> Strin
     }
 }
 
+/// "Jan 3, 2024 – Dec 8, 2026 · 5000 bars", the bars a strategy's figures are of.
+fn coverage_text(coverage: Coverage) -> String {
+    let mut parts = vec![
+        tr!(
+            "{from} – {to}",
+            from = date_text(coverage.from_ms),
+            to = date_text(coverage.to_ms)
+        ),
+        tr_n!(coverage.bars, "{count} bar", "{count} bars"),
+    ];
+    if coverage.loading {
+        parts.push(tr!("loading older bars…").to_owned());
+    }
+    parts.join(" \u{b7} ")
+}
+
 /// The Report tab: a toolbar with what the script reported, and under it the strategy's figures,
 /// equity curve, simulation and trades, and the alerts the script raised, as cards. Where the width
 /// allows, the trades stand beside the figures.
-pub fn report(ui: &mut Ui, visual: Option<&VisualOutput>) {
+pub(super) fn report(ui: &mut Ui, visual: Option<&VisualOutput>, coverage: Option<Coverage>) {
     let strategy = visual.and_then(|v| v.strategy.as_ref());
     let alerts: &[AlertEvent] = visual.map_or(&[], |v| v.alerts.as_slice());
     chrome::toolbar(ui, |ui, width| {
@@ -669,18 +688,19 @@ pub fn report(ui: &mut Ui, visual: Option<&VisualOutput>) {
                 alerts_card(ui, alerts);
             }
         };
+        let covered = coverage.map(coverage_text);
         if !report.trades.is_empty() && chrome::wide(ui) {
             chrome::columns(
                 ui,
                 0.5,
                 |ui| {
-                    figures::strategy(ui, report);
+                    figures::strategy(ui, report, covered.as_deref());
                     alerts_below(ui);
                 },
                 |ui| trades::trades_card(ui, report),
             );
         } else {
-            figures::strategy(ui, report);
+            figures::strategy(ui, report, covered.as_deref());
             ui.add_space(chrome::SECTION);
             trades::trades_card(ui, report);
             alerts_below(ui);
@@ -709,7 +729,7 @@ fn alerts_card(ui: &mut Ui, alerts: &[AlertEvent]) {
         if historical > 0 {
             chrome::chip(
                 ui,
-                &tr!("{count} historical", count = historical),
+                &tr_n!(historical, "{count} historical", "{count} historical"),
                 theme::text_secondary(),
             );
         }
@@ -795,7 +815,7 @@ fn alerts_section(ui: &mut Ui, alerts: &[AlertEvent]) {
                 if historical > 0 {
                     chrome::chip(
                         ui,
-                        &tr!("{count} historical", count = historical),
+                        &tr_n!(historical, "{count} historical", "{count} historical"),
                         theme::text_secondary(),
                     );
                 }

@@ -1,0 +1,120 @@
+name: Nex Windows release
+
+on:
+  push:
+    tags: ["nex-v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing signed Nex tag on the fork
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nex-release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  verify:
+    if: >-
+      github.repository == 'Nexiiv74/degenview' &&
+      github.triggering_actor == 'Nexiiv74' &&
+      (github.event_name == 'push' || github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.verify.outputs.tag }}
+      commit: ${{ steps.verify.outputs.commit }}
+      tag_object: ${{ steps.verify.outputs.tag_object }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: refs/heads/main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check signature, ancestry and version
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/nex_release.py verify-release "$TAG"
+
+  build:
+    needs: verify
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.verify.outputs.commit }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: "1.100.0"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: nex-windows
+      # Main CI runs the full library suite on Linux. Check the updater and saved
+      # chart behavior here on Windows, where the Nex release runs.
+      - name: Test Windows behavior and saved-profile compatibility
+        run: >-
+          cargo test --locked --features nex -p degenview --lib --
+          service::update host::update service::watchlist_quotes store::
+          model::forecast workspace::chart::fixed_profiles ui::drawing
+          ui::kit::timeframe_picker host::pine i18n
+      - name: Build the Nex Windows release
+        run: cargo build --locked --release --features nex -p degenview
+      - name: Launch with an isolated profile
+        run: ./tools/nex-smoke.ps1 -Executable target/release/degenview.exe
+      - name: Package the tested executable
+        env:
+          VERIFIED_TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          $prefix = "dist/DegenView-$env:VERIFIED_TAG"
+          Compress-Archive -LiteralPath 'target/release/degenview.exe' -DestinationPath "$prefix-windows-x64.zip"
+          Copy-Item -LiteralPath release-notes.json -Destination "$prefix-notes.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: nex-windows-x64
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    needs: [verify, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: nex-windows-x64
+          path: dist
+      - name: Publish the tested Nex assets as an immutable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERIFIED_TAG: ${{ needs.verify.outputs.tag }}
+          TAG_OBJECT: ${{ needs.verify.outputs.tag_object }}
+        run: |
+          set -euo pipefail
+          prefix="dist/DegenView-$VERIFIED_TAG"
+          prerelease=()
+          [[ "$VERIFIED_TAG" != *-rc.* ]] || prerelease=(--prerelease)
+          check_tag_and_immutability() {
+            gh api "repos/$GITHUB_REPOSITORY/immutable-releases" | jq -e '.enabled == true' >/dev/null
+            gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$VERIFIED_TAG" |
+              jq -e --arg sha "$TAG_OBJECT" '.object.type == "tag" and .object.sha == $sha' >/dev/null
+          }
+          check_tag_and_immutability
+          gh release create --repo "$GITHUB_REPOSITORY" "$VERIFIED_TAG" \
+            --verify-tag --draft --title "DegenView Nex ${VERIFIED_TAG#nex-v}" \
+            --notes "Windows x64 Nex build. See the attached release notes for changes." \
+            "${prerelease[@]}" "$prefix-windows-x64.zip" "$prefix-notes.json"
+          check_tag_and_immutability
+          gh release edit --repo "$GITHUB_REPOSITORY" "$VERIFIED_TAG" --draft=false
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$VERIFIED_TAG" |
+            jq -e '.immutable == true and .author.login == "github-actions[bot]"' >/dev/null

@@ -6,13 +6,14 @@
 //! tab contents (new tab, close with an unsaved-script prompt) is queued as a [`TabRequest`] for
 //! `DegenViewApp::process_commands`.
 
-use crate::lock::lock;
+use crate::model::tab::saved_window::{SavedWindow, WindowMode, WindowState};
 use crate::model::tab::window_frames::{Frame, FrameMemory, Layout, Sample};
 use crate::model::tab::windows::{
     LAST_WINDOW_QUITS, TabId, TabWindow, TabWindows, WindowClose, WindowId,
 };
 use crate::ui::window::chrome;
 use crate::ui::window::tab_bar::{self, TabBarEvent};
+use degenview_market_core::lock::lock;
 use eframe::egui::{self, Pos2, Rect, Vec2, ViewportCommand, ViewportId, vec2};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -23,6 +24,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 pub struct Placement {
     pub position: Option<Pos2>,
     pub size: Vec2,
+    /// Maximized or fullscreen once the window has drawn, with `size` the frame to leave it to.
+    pub mode: WindowMode,
 }
 
 impl Placement {
@@ -48,7 +51,36 @@ impl Placement {
         Self {
             position: Some(area.center() - wanted / 2.0),
             size: wanted,
+            mode: WindowMode::Normal,
         }
+    }
+
+    /// `builder` opened where and how big this placement says. A window to open maximized is
+    /// created maximized, so its first frame is drawn at the size it is shown at; it is still at
+    /// its saved place, so the OS puts it on the display it was left on. Fullscreen is not asked
+    /// for here: a window made fullscreen from the start opens on the main display, so it is
+    /// switched into it after it has drawn (see [`Opening`]). Where the OS ignores the maximized
+    /// window, the same switch maximizes it.
+    pub fn apply(self, builder: egui::ViewportBuilder) -> egui::ViewportBuilder {
+        let mut builder = builder.with_inner_size(self.size);
+        if let Some(position) = self.position {
+            builder = builder.with_position(position);
+        }
+        if self.mode == WindowMode::Maximized {
+            builder = builder.with_maximized(true);
+        }
+        builder
+    }
+
+    /// The first window as the user last left it, where that can be used on these displays.
+    pub fn from_saved(saved: &SavedWindow, screens: &Layout, area: Option<Rect>) -> Option<Self> {
+        let area = area.map(|area| [area.min.x, area.min.y, area.width(), area.height()]);
+        let restored = saved.restore(screens, area)?;
+        Some(Self {
+            position: restored.position.map(Pos2::from),
+            size: Vec2::from(restored.size),
+            mode: restored.mode,
+        })
     }
 }
 
@@ -57,6 +89,7 @@ impl Default for Placement {
         Self {
             position: None,
             size: Self::DEFAULT_SIZE,
+            mode: WindowMode::Normal,
         }
     }
 }
@@ -95,8 +128,8 @@ struct Geometry {
     /// How far the strip's tabs are scrolled: a point `x` in the strip is over content at
     /// `x + scroll`, where the tabs' slots are laid out.
     scroll: f32,
-    /// Minimized, maximized or fullscreen: not a frame to remember.
-    transient: bool,
+    /// Minimized, maximized or fullscreen: not a frame to move windows back to.
+    state: WindowState,
 }
 
 impl Geometry {
@@ -132,6 +165,9 @@ struct Drag {
 #[derive(Default)]
 struct State {
     geometry: HashMap<WindowId, Geometry>,
+    /// How each window is shown, for the next launch. Unlike `geometry` it exists where the
+    /// platform hides window positions.
+    views: HashMap<WindowId, View>,
     drag: Option<Drag>,
     windows: TabWindows,
     placement: HashMap<WindowId, Placement>,
@@ -142,13 +178,65 @@ struct State {
     /// Where the first window opens, and a window created when none is left.
     first: Placement,
     frames: FrameMemory,
+    /// The window the user last worked in, as it will be written for the next launch.
+    remembered: Option<SavedWindow>,
+    /// When `remembered` last changed, in wall-clock milliseconds.
+    remembered_at: u64,
+    /// What the store holds.
+    persisted: Option<SavedWindow>,
+    /// The last ordinary frame each window had, which the saved frame keeps while the window is
+    /// maximized or fullscreen: one window's frame must never stand in for another's.
+    ordinary: HashMap<WindowId, SavedWindow>,
+    /// The window that opens maximized or fullscreen, until it has gone through that.
+    opening: Option<Opening>,
+    /// A window a drag had hidden when the drag ended without bringing it back.
+    reveal: Option<WindowId>,
+}
+
+/// A window as the next launch needs it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct View {
+    /// The outer rect's top-left, where the platform says.
+    position: Option<Pos2>,
+    /// The content's size.
+    size: Vec2,
+    state: WindowState,
+}
+
+/// A window opened maximized or fullscreen, until it is seen in the mode. A maximized one is built
+/// maximized; a fullscreen one is built as an ordinary window at its saved place, so the OS puts
+/// it on the display it was left on (made fullscreen from the start it opens on the main display,
+/// whatever its position), and then switched into the mode. So is a maximized one the window
+/// manager showed ordinary. The OS keeps the frame to leave the mode to, so none is sent: a window
+/// the user snaps or drags out of it stays where it is put.
+#[derive(Clone, Copy, Debug)]
+struct Opening {
+    window: WindowId,
+    mode: WindowMode,
+    /// When it was first looked at, in wall-clock milliseconds.
+    since: Option<u64>,
+    /// The switch into the mode was sent.
+    entered: bool,
+}
+
+/// How long a window may take to reach the mode it opens in before it is taken as ordinary.
+const OPENING_MS: u64 = 5_000;
+
+impl Opening {
+    /// Whether a window showing `state` is done opening. A maximized one is not on its way to
+    /// fullscreen yet: a window manager may maximize a large new window by itself.
+    fn reached(&self, state: WindowState) -> bool {
+        match state {
+            WindowState::Fullscreen => true,
+            WindowState::Maximized => self.mode == WindowMode::Maximized,
+            WindowState::Normal | WindowState::Minimized => false,
+        }
+    }
 }
 
 impl State {
-    fn place(&mut self, window: WindowId, position: Option<Pos2>, size: Vec2) {
-        self.placement
-            .entry(window)
-            .or_insert(Placement { position, size });
+    fn place(&mut self, window: WindowId, placement: Placement) {
+        self.placement.entry(window).or_insert(placement);
     }
 
     /// Drops state of windows the model no longer has.
@@ -157,10 +245,15 @@ impl State {
         self.placement.retain(|id, _| windows.window(*id).is_some());
         self.focus.retain(|id| windows.window(*id).is_some());
         self.geometry.retain(|id, _| windows.window(*id).is_some());
-        if self
-            .drag
-            .is_some_and(|drag| windows.window(drag.source).is_none())
+        self.views.retain(|id, _| windows.window(*id).is_some());
+        self.ordinary.retain(|id, _| windows.window(*id).is_some());
+        // A drag ends with the window its press is in, and shows again what it had hidden.
+        if let Some(drag) = self.drag
+            && windows.window(drag.source).is_none()
         {
+            self.reveal = drag
+                .floating
+                .filter(|floating| drag.hidden && windows.window(*floating).is_some());
             self.drag = None;
         }
     }
@@ -184,6 +277,68 @@ impl State {
             })
             .collect();
         hover_slot(&candidates, &self.focus, cursor)
+    }
+
+    /// The window to switch into its mode now: it has drawn, is not there yet and was not sent
+    /// there yet.
+    fn entering(&mut self, now: u64) -> Option<(WindowId, WindowMode)> {
+        let opening = self.opening.as_mut()?;
+        opening.since.get_or_insert(now);
+        let view = self.views.get(&opening.window)?;
+        // One already there was cleared as it reported it (`publish_view`).
+        if opening.entered || view.state == WindowState::Minimized {
+            return None;
+        }
+        opening.entered = true;
+        Some((opening.window, opening.mode))
+    }
+
+    /// Whether the window is on its way into the mode it opened in, when what it shows says
+    /// nothing about what the user chose. Past `OPENING_MS` the mode is taken as refused.
+    fn settling(&mut self, now: u64) -> bool {
+        let Some(opening) = &self.opening else {
+            return false;
+        };
+        if self.windows.window(opening.window).is_none() {
+            self.opening = None;
+            return false;
+        }
+        let waited = opening.since.map_or(0, |since| now.saturating_sub(since));
+        if waited < OPENING_MS {
+            return true;
+        }
+        self.opening = None;
+        false
+    }
+
+    /// Notes how the focused window is shown, for the next launch. A window that is minimized,
+    /// or not reporting yet, leaves what was noted.
+    fn remember(&mut self, screens: &Layout, now: u64) {
+        if self.settling(now) {
+            return;
+        }
+        let Some(window) = self.focused() else {
+            return;
+        };
+        let Some(view) = self.views.get(&window) else {
+            return;
+        };
+        let frame = (
+            view.position.map(<[f32; 2]>::from),
+            <[f32; 2]>::from(view.size),
+        );
+        let Some(saved) =
+            SavedWindow::observe(self.ordinary.get(&window), view.state, frame, screens)
+        else {
+            return;
+        };
+        if saved.mode == WindowMode::Normal {
+            self.ordinary.insert(window, saved.clone());
+        }
+        if self.remembered.as_ref() != Some(&saved) {
+            self.remembered = Some(saved);
+            self.remembered_at = now;
+        }
     }
 
     fn size_of(&self, window: WindowId) -> Vec2 {
@@ -216,7 +371,15 @@ impl TabWindowHost {
             state.windows = TabWindows::from_tabs(tabs);
             let ids: Vec<WindowId> = state.windows.windows().iter().map(|w| w.id).collect();
             for id in ids {
-                state.place(id, first.position, first.size);
+                state.place(id, first);
+            }
+            if first.mode != WindowMode::Normal {
+                state.opening = state.windows.windows().first().map(|window| Opening {
+                    window: window.id,
+                    mode: first.mode,
+                    since: None,
+                    entered: false,
+                });
             }
         }
         host
@@ -233,14 +396,7 @@ impl TabWindowHost {
             .windows()
             .iter()
             .map(|window| {
-                let placement = state
-                    .placement
-                    .get(&window.id)
-                    .copied()
-                    .unwrap_or(Placement {
-                        position: None,
-                        size: Placement::DEFAULT_SIZE,
-                    });
+                let placement = state.placement.get(&window.id).copied().unwrap_or_default();
                 (window.clone(), placement)
             })
             .collect()
@@ -277,7 +433,14 @@ impl TabWindowHost {
         let target = state.focused();
         let window = state.windows.add_tab(target, tab);
         let first = state.first;
-        state.place(window, first.position, first.size);
+        // Only the launch's window opens maximized or fullscreen; one made later is ordinary.
+        state.place(
+            window,
+            Placement {
+                mode: WindowMode::Normal,
+                ..first
+            },
+        );
         window
     }
 
@@ -415,7 +578,14 @@ impl TabWindowHost {
         let source = state.windows.window_of(tab)?;
         let size = state.size_of(source);
         let window = state.windows.detach(tab)?;
-        state.place(window, position, size);
+        state.place(
+            window,
+            Placement {
+                position,
+                size,
+                mode: WindowMode::Normal,
+            },
+        );
         Some(window)
     }
 
@@ -455,6 +625,34 @@ impl TabWindowHost {
         ViewportId::from_hash_of(("degenview-window", window))
     }
 
+    /// What a window reports every frame for the next launch: where it is (not on Wayland), how
+    /// big its content is and how it is shown.
+    pub fn publish_view(
+        &self,
+        window: WindowId,
+        position: Option<Pos2>,
+        size: Vec2,
+        state: WindowState,
+    ) {
+        let mut host = self.lock();
+        // Seen in the mode, a window is done opening and what it shows next is the user's choice.
+        // Noted as it is reported: by the app's next tick they may have left the mode again.
+        if host
+            .opening
+            .is_some_and(|opening| opening.window == window && opening.reached(state))
+        {
+            host.opening = None;
+        }
+        host.views.insert(
+            window,
+            View {
+                position,
+                size,
+                state,
+            },
+        );
+    }
+
     /// What a window reports every frame: where it is and where its tab strip is.
     pub fn publish_geometry(
         &self,
@@ -463,7 +661,7 @@ impl TabWindowHost {
         inner: Option<Rect>,
         strip: Rect,
         scroll: f32,
-        transient: bool,
+        window_state: WindowState,
     ) {
         let mut state = self.lock();
         match (outer, inner) {
@@ -475,7 +673,7 @@ impl TabWindowHost {
                         inner,
                         strip,
                         scroll,
-                        transient,
+                        state: window_state,
                     },
                 );
             }
@@ -505,12 +703,31 @@ impl TabWindowHost {
                         position: geometry.outer.min.into(),
                         size: geometry.inner.size().into(),
                     },
-                    transient: geometry.transient,
+                    transient: geometry.state != WindowState::Normal,
                 })
             })
             .collect();
-        let moves = state.frames.observe(now, layout, &samples);
+        let moves = state.frames.observe(now, layout.clone(), &samples);
+        let reveal = state.reveal.take();
+        let entering = state.entering(now);
+        state.remember(&layout, now);
         drop(state);
+        if let Some(window) = reveal {
+            let viewport = Self::viewport_id(window);
+            ctx.send_viewport_cmd_to(viewport, ViewportCommand::Visible(true));
+            ctx.request_repaint_of(viewport);
+        }
+        if let Some((window, mode)) = entering {
+            let viewport = Self::viewport_id(window);
+            ctx.send_viewport_cmd_to(
+                viewport,
+                match mode {
+                    WindowMode::Fullscreen => ViewportCommand::Fullscreen(true),
+                    _ => ViewportCommand::Maximized(true),
+                },
+            );
+            ctx.request_repaint_of(viewport);
+        }
         for (window, frame) in moves {
             let viewport = Self::viewport_id(window);
             ctx.send_viewport_cmd_to(
@@ -521,6 +738,44 @@ impl TabWindowHost {
             // A window hidden through the sleep draws nothing until asked.
             ctx.request_repaint_of(viewport);
         }
+    }
+
+    /// The window frame to write for the next launch, once it has held still for `settle_ms`
+    /// (a window being dragged changes every tick). `mark_saved` follows a successful write.
+    pub fn unsaved_frame(&self, now: u64, settle_ms: u64) -> Option<SavedWindow> {
+        let state = self.lock();
+        let remembered = state.remembered.as_ref()?;
+        (state.persisted.as_ref() != Some(remembered)
+            && now.saturating_sub(state.remembered_at) >= settle_ms)
+            .then(|| remembered.clone())
+    }
+
+    /// What the store held at launch: the frame to keep while the window opens maximized or
+    /// fullscreen, which shows nothing of the one to return to.
+    pub fn seed_saved(&self, saved: SavedWindow) {
+        let mut state = self.lock();
+        if let Some(window) = state.windows.windows().first().map(|window| window.id) {
+            state.ordinary.insert(
+                window,
+                SavedWindow {
+                    mode: WindowMode::Normal,
+                    ..saved.clone()
+                },
+            );
+        }
+        state.remembered = Some(saved.clone());
+        state.persisted = Some(saved);
+    }
+
+    /// Takes what the windows show now. A window draws more often than the app's tick, so
+    /// before the app quits this is read again: a resize just before Quit must not be lost.
+    pub fn note_views(&self, screens: &Layout, now: u64) {
+        self.lock().remember(screens, now);
+    }
+
+    /// The store holds `saved`: it is not offered again until the window changes.
+    pub fn mark_saved(&self, saved: SavedWindow) {
+        self.lock().persisted = Some(saved);
     }
 
     /// What `window`'s strip shows of a drag: a tab of its own following the pointer, or a tab
@@ -684,7 +939,11 @@ impl TabWindowHost {
             }
         }
         for (viewport, command) in commands {
-            ctx.send_viewport_cmd_to(viewport, command);
+            if command == ViewportCommand::StartDrag {
+                chrome::start_window_drag(ctx, viewport);
+            } else {
+                ctx.send_viewport_cmd_to(viewport, command);
+            }
         }
         for viewport in repaint {
             ctx.request_repaint_of(viewport);
@@ -756,7 +1015,14 @@ impl TabWindowHost {
         size: Vec2,
     ) -> Option<WindowId> {
         let window = state.windows.detach(tab)?;
-        state.place(window, position, size);
+        state.place(
+            window,
+            Placement {
+                position,
+                size,
+                mode: WindowMode::Normal,
+            },
+        );
         Some(window)
     }
 
@@ -824,6 +1090,19 @@ mod tests {
         assert_eq!(windows.len(), 1);
         assert_eq!(windows[0].0.tabs, vec![4, 2, 7]);
         assert_eq!(windows[0].0.active, 4);
+    }
+
+    #[test]
+    fn a_new_tab_opens_a_window_when_the_last_one_closed() {
+        let host = TabWindowHost::restore([1], Placement::default());
+        let closed = host.focused_window().unwrap();
+        host.close_tab(1);
+        // The closed window's id lingers in the focus order; it must not count as focused.
+        assert_eq!(host.focused_window(), None);
+        host.add_tab(2);
+        let reopened = host.focused_window().expect("a window holds the new tab");
+        assert_ne!(reopened, closed);
+        assert_eq!(host.window_of(2), Some(reopened));
     }
 
     #[test]
@@ -993,7 +1272,14 @@ mod tests {
         let strip = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, tab_bar::HEIGHT));
         let inner = Rect::from_min_size(pos2(100.0, 128.0), vec2(800.0, 600.0));
         let outer = Rect::from_min_size(pos2(100.0, 100.0), vec2(800.0, 628.0));
-        host.publish_geometry(window, Some(outer), Some(inner), strip, 0.0, false);
+        host.publish_geometry(
+            window,
+            Some(outer),
+            Some(inner),
+            strip,
+            0.0,
+            WindowState::Normal,
+        );
         host.apply(
             window,
             vec![TabBarEvent::DragStarted {
@@ -1037,7 +1323,14 @@ mod tests {
         let outer = Rect::from_min_size(pos2(100.0, 100.0), vec2(400.0, 628.0));
         let scroll = tab_bar::max_scroll(12, 400.0);
         assert!(scroll > 0.0);
-        host.publish_geometry(window, Some(outer), Some(inner), strip, scroll, false);
+        host.publish_geometry(
+            window,
+            Some(outer),
+            Some(inner),
+            strip,
+            scroll,
+            WindowState::Normal,
+        );
         host.apply(
             window,
             vec![TabBarEvent::DragStarted {
@@ -1129,5 +1422,334 @@ mod tests {
         let host = TabWindowHost::restore([1], first);
         let (_, placement) = host.snapshot().remove(0);
         assert_eq!(placement, first);
+    }
+    fn show(host: &TabWindowHost, window: WindowId, outer_x: f32, state: WindowState) {
+        let strip = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, tab_bar::HEIGHT));
+        let inner = Rect::from_min_size(pos2(outer_x, 128.0), vec2(800.0, 600.0));
+        let outer = Rect::from_min_size(pos2(outer_x, 100.0), vec2(800.0, 628.0));
+        host.publish_geometry(window, Some(outer), Some(inner), strip, 0.0, state);
+        host.publish_view(window, Some(outer.min), inner.size(), state);
+    }
+
+    fn tick(host: &TabWindowHost, now: u64) {
+        host.restore_frames(&egui::Context::default(), vec![[0, 0, 1512, 982]], now);
+    }
+
+    #[test]
+    fn a_window_is_offered_for_saving_once_it_holds_still() {
+        let host = TabWindowHost::restore([1], Placement::default());
+        let window = host.focused_window().unwrap();
+        show(&host, window, 100.0, WindowState::Normal);
+        tick(&host, 10_000);
+        assert_eq!(host.unsaved_frame(10_500, 1_000), None);
+        // Dragged: the clock restarts.
+        show(&host, window, 140.0, WindowState::Normal);
+        tick(&host, 10_800);
+        assert_eq!(host.unsaved_frame(11_500, 1_000), None);
+        let saved = host.unsaved_frame(11_900, 1_000).expect("held still");
+        assert_eq!(saved.position, Some([140.0, 100.0]));
+        assert_eq!(saved.size, [800.0, 600.0]);
+        host.mark_saved(saved);
+        assert_eq!(host.unsaved_frame(20_000, 0), None);
+    }
+
+    #[test]
+    fn quitting_does_not_wait_for_the_window_to_settle() {
+        let host = TabWindowHost::restore([1], Placement::default());
+        let window = host.focused_window().unwrap();
+        show(&host, window, 100.0, WindowState::Normal);
+        tick(&host, 10_000);
+        assert!(host.unsaved_frame(10_000, 0).is_some());
+    }
+
+    #[test]
+    fn fullscreen_is_saved_as_a_mode_over_the_frame_it_leaves_to() {
+        let host = TabWindowHost::restore([1], Placement::default());
+        let window = host.focused_window().unwrap();
+        show(&host, window, 100.0, WindowState::Normal);
+        tick(&host, 10_000);
+        show(&host, window, 0.0, WindowState::Fullscreen);
+        tick(&host, 10_250);
+        let saved = host.unsaved_frame(10_250, 0).expect("changed");
+        assert_eq!(saved.mode, WindowMode::Fullscreen);
+        assert_eq!(saved.position, Some([100.0, 100.0]));
+    }
+
+    #[test]
+    fn a_window_that_hides_its_position_is_still_remembered() {
+        let host = TabWindowHost::restore([1], Placement::default());
+        let window = host.focused_window().unwrap();
+        host.publish_view(window, None, vec2(1100.0, 700.0), WindowState::Normal);
+        host.restore_frames(&egui::Context::default(), Vec::new(), 10_000);
+        let saved = host.unsaved_frame(10_000, 0).expect("noted");
+        assert_eq!(saved.position, None);
+        assert_eq!(saved.size, [1100.0, 700.0]);
+    }
+
+    #[test]
+    fn a_window_that_opens_in_a_mode_keeps_the_saved_frame_to_return_to() {
+        let saved = SavedWindow {
+            position: Some([120.0, 80.0]),
+            size: [1300.0, 800.0],
+            mode: WindowMode::Maximized,
+            screens: vec![[0, 0, 1512, 982]],
+        };
+        let host = TabWindowHost::restore([1], Placement::default());
+        host.seed_saved(saved.clone());
+        let window = host.focused_window().unwrap();
+        show(&host, window, 0.0, WindowState::Maximized);
+        tick(&host, 10_000);
+        assert_eq!(host.unsaved_frame(10_000, 0), None, "nothing new to write");
+        show(&host, window, 300.0, WindowState::Normal);
+        tick(&host, 10_250);
+        assert_eq!(
+            host.unsaved_frame(10_250, 0).unwrap().position,
+            Some([300.0, 100.0])
+        );
+    }
+
+    #[test]
+    fn a_minimized_window_leaves_the_saved_frame_alone() {
+        let host = TabWindowHost::restore([1], Placement::default());
+        let window = host.focused_window().unwrap();
+        show(&host, window, 100.0, WindowState::Normal);
+        tick(&host, 10_000);
+        let before = host.unsaved_frame(10_000, 0);
+        show(&host, window, -32_000.0, WindowState::Minimized);
+        tick(&host, 10_250);
+        assert_eq!(host.unsaved_frame(10_250, 0), before);
+    }
+
+    #[test]
+    fn the_first_window_opens_in_the_saved_mode_and_later_ones_do_not() {
+        let first = Placement {
+            mode: WindowMode::Fullscreen,
+            ..Placement::default()
+        };
+        let host = TabWindowHost::restore([1, 2], first);
+        let (home, placement) = host.snapshot().remove(0);
+        assert_eq!(placement.mode, WindowMode::Fullscreen);
+        host.apply(home.id, vec![TabBarEvent::MoveToNewWindow(2)]);
+        let detached = host.window_of(2).unwrap();
+        let (_, placement) = host
+            .snapshot()
+            .into_iter()
+            .find(|(window, _)| window.id == detached)
+            .unwrap();
+        assert_eq!(placement.mode, WindowMode::Normal);
+    }
+
+    #[test]
+    fn only_a_maximized_placement_builds_a_maximized_window() {
+        let at = |mode| Placement {
+            position: Some(pos2(120.0, 80.0)),
+            size: vec2(1300.0, 800.0),
+            mode,
+        };
+        let build = |mode| at(mode).apply(egui::ViewportBuilder::default());
+        let maximized = build(WindowMode::Maximized);
+        assert_eq!(maximized.maximized, Some(true));
+        assert_eq!(maximized.position, Some(pos2(120.0, 80.0)));
+        assert_eq!(maximized.inner_size, Some(vec2(1300.0, 800.0)));
+        assert_eq!(build(WindowMode::Normal).maximized, None);
+        assert_eq!(build(WindowMode::Fullscreen).maximized, None);
+        assert_eq!(build(WindowMode::Fullscreen).fullscreen, None);
+    }
+
+    #[test]
+    fn the_saved_window_becomes_the_first_placement() {
+        let saved = SavedWindow {
+            position: Some([120.0, 80.0]),
+            size: [1300.0, 800.0],
+            mode: WindowMode::Maximized,
+            screens: vec![[0, 0, 1512, 982]],
+        };
+        let placement = Placement::from_saved(
+            &saved,
+            &vec![[0, 0, 1512, 982]],
+            Some(area(0.0, 38.0, 1512.0, 944.0)),
+        )
+        .expect("usable");
+        assert_eq!(placement.position, Some(pos2(120.0, 80.0)));
+        assert_eq!(placement.size, vec2(1300.0, 800.0));
+        assert_eq!(placement.mode, WindowMode::Maximized);
+    }
+
+    fn opening_host(mode: WindowMode) -> (TabWindowHost, WindowId) {
+        let first = Placement {
+            position: Some(pos2(120.0, 80.0)),
+            size: vec2(1300.0, 800.0),
+            mode,
+        };
+        let host = TabWindowHost::restore([1], first);
+        let window = host.focused_window().unwrap();
+        (host, window)
+    }
+
+    #[test]
+    fn a_window_is_switched_into_its_mode_once_it_has_drawn_in_its_place() {
+        let (host, window) = opening_host(WindowMode::Fullscreen);
+        assert_eq!(host.lock().entering(1_000), None, "not drawn yet");
+        show(&host, window, 120.0, WindowState::Normal);
+        assert_eq!(
+            host.lock().entering(1_250),
+            Some((window, WindowMode::Fullscreen))
+        );
+        assert_eq!(host.lock().entering(1_500), None, "only once");
+    }
+
+    #[test]
+    fn a_window_created_in_its_mode_is_not_switched_back_when_the_user_leaves_it() {
+        let (host, window) = opening_host(WindowMode::Maximized);
+        // Built maximized, so it is never seen as an ordinary window before the user's choice.
+        show(&host, window, 0.0, WindowState::Maximized);
+        assert_eq!(host.lock().entering(1_000), None);
+        show(&host, window, 0.0, WindowState::Normal);
+        assert_eq!(host.lock().entering(9_000), None, "the user left the mode");
+    }
+
+    #[test]
+    fn a_mode_is_entered_where_window_positions_are_unknown() {
+        let (host, window) = opening_host(WindowMode::Fullscreen);
+        host.publish_view(window, None, vec2(1300.0, 800.0), WindowState::Normal);
+        assert_eq!(
+            host.lock().entering(1_000),
+            Some((window, WindowMode::Fullscreen))
+        );
+    }
+
+    #[test]
+    fn a_window_a_drag_hid_comes_back_when_the_drag_dies_with_its_source() {
+        let host = TabWindowHost::restore([1, 2], Placement::default());
+        let source = host.focused_window().unwrap();
+        host.apply(
+            source,
+            vec![TabBarEvent::DragStarted {
+                tab: 2,
+                grab: vec2(10.0, 10.0),
+            }],
+        );
+        // Torn off, then held over the source's strip again: its own window is hidden.
+        let floating = {
+            let mut state = host.lock();
+            let floating = TabWindowHost::detach(&mut state, 2, None).unwrap();
+            let drag = state.drag.as_mut().unwrap();
+            drag.floating = Some(floating);
+            drag.hidden = true;
+            floating
+        };
+        host.close_tab(1);
+        assert!(host.lock().drag.is_none());
+        assert_eq!(host.lock().reveal, Some(floating));
+        tick(&host, 1_000);
+        assert_eq!(host.lock().reveal, None, "asked to show");
+    }
+
+    #[test]
+    fn leaving_the_mode_before_the_first_tick_is_the_users_choice_too() {
+        let (host, window) = opening_host(WindowMode::Maximized);
+        // Both reported by the window's own frames, with no tick of the app in between.
+        show(&host, window, 0.0, WindowState::Maximized);
+        show(&host, window, 120.0, WindowState::Normal);
+        assert_eq!(host.lock().entering(1_000), None);
+    }
+
+    #[test]
+    fn a_window_the_wm_maximized_still_goes_fullscreen() {
+        let (host, window) = opening_host(WindowMode::Fullscreen);
+        host.seed_saved(SavedWindow {
+            position: Some([120.0, 80.0]),
+            size: [1300.0, 800.0],
+            mode: WindowMode::Fullscreen,
+            screens: vec![[0, 0, 1512, 982]],
+        });
+        // A window manager that maximizes a large new window, before the app has looked.
+        show(&host, window, 0.0, WindowState::Maximized);
+        assert_eq!(
+            host.lock().entering(1_000),
+            Some((window, WindowMode::Fullscreen))
+        );
+        tick(&host, 1_250);
+        assert_eq!(host.unsaved_frame(1_250, 0), None, "still on its way");
+        show(&host, window, 0.0, WindowState::Fullscreen);
+        show(&host, window, 0.0, WindowState::Maximized);
+        assert_eq!(host.lock().entering(2_000), None, "the user left it");
+    }
+
+    #[test]
+    fn the_way_into_a_mode_is_not_saved_as_a_choice() {
+        let (host, window) = opening_host(WindowMode::Fullscreen);
+        host.seed_saved(SavedWindow {
+            position: Some([120.0, 80.0]),
+            size: [1300.0, 800.0],
+            mode: WindowMode::Fullscreen,
+            screens: vec![[0, 0, 1512, 982]],
+        });
+        show(&host, window, 120.0, WindowState::Normal);
+        tick(&host, 1_000);
+        // Still ordinary for a moment before the OS makes it fullscreen: nothing to write.
+        show(&host, window, 120.0, WindowState::Normal);
+        tick(&host, 1_250);
+        assert_eq!(host.unsaved_frame(9_000, 0), None);
+        // The mode never arrived: after a while what the window shows is what the user has.
+        show(&host, window, 120.0, WindowState::Normal);
+        tick(&host, 7_000);
+        assert_eq!(
+            host.unsaved_frame(7_000, 0).map(|saved| saved.mode),
+            Some(WindowMode::Normal)
+        );
+    }
+
+    #[test]
+    fn a_maximized_window_keeps_its_own_frame_not_another_windows() {
+        let host = TabWindowHost::restore([1, 2], Placement::default());
+        let a = host.focused_window().unwrap();
+        host.apply(a, vec![TabBarEvent::MoveToNewWindow(2)]);
+        let b = host.window_of(2).unwrap();
+        host.note_focused(a);
+        show(&host, a, 100.0, WindowState::Normal);
+        show(&host, b, 400.0, WindowState::Normal);
+        tick(&host, 10_000);
+        assert_eq!(
+            host.unsaved_frame(10_000, 0).unwrap().position,
+            Some([100.0, 100.0])
+        );
+        // B, last seen ordinary at 400, is maximized and takes the focus before the next tick
+        // sees it ordinary again: it must return to its own frame, not A's.
+        show(&host, a, 100.0, WindowState::Normal);
+        show(&host, b, 0.0, WindowState::Maximized);
+        host.note_focused(b);
+        tick(&host, 10_250);
+        let saved = host.unsaved_frame(10_250, 0).unwrap();
+        assert_eq!(saved.mode, WindowMode::Maximized);
+        // B was never sampled ordinary while focused, so it has no frame of its own yet: its own
+        // (maximized) frame stands in, never A's.
+        assert_ne!(saved.position, Some([100.0, 100.0]));
+    }
+
+    #[test]
+    fn a_change_just_before_quit_is_taken_from_the_windows_not_the_last_tick() {
+        let host = TabWindowHost::restore([1], Placement::default());
+        let window = host.focused_window().unwrap();
+        show(&host, window, 100.0, WindowState::Normal);
+        tick(&host, 10_000);
+        host.mark_saved(host.unsaved_frame(10_000, 0).unwrap());
+        // The window is resized after the tick and Quit comes before the next one.
+        host.publish_view(
+            window,
+            Some(pos2(100.0, 100.0)),
+            vec2(1200.0, 750.0),
+            WindowState::Normal,
+        );
+        assert_eq!(
+            host.unsaved_frame(10_100, 0),
+            None,
+            "the tick has not seen it"
+        );
+        host.note_views(&vec![[0, 0, 1512, 982]], 10_100);
+        assert_eq!(
+            host.unsaved_frame(10_100, 0).map(|saved| saved.size),
+            Some([1200.0, 750.0])
+        );
     }
 }

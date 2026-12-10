@@ -3,7 +3,7 @@
 
 use super::DrawingProperties;
 use super::rows::{Page, color_card, color_well, dash_card, toggle_row};
-use crate::i18n::tr;
+use crate::i18n::{tr, tr_c};
 use crate::model::drawings::style::{DrawingStyle, Emoji, LineEnd, StatsPosition};
 use crate::model::{Caps, Geometry, PitchforkVariant, Tool};
 use crate::ui::chart::settings::style::{number_field, picker_row};
@@ -14,6 +14,10 @@ use eframe::egui::{Id, Ui};
 impl DrawingProperties {
     pub(super) fn style_page(&mut self, ui: &mut Ui) {
         let caps = self.tool.caps();
+        if caps.has(Caps::PROFILE) {
+            self.profile_style_page(ui);
+            return;
+        }
         let mut style = self.style();
         let before = style;
         let line = caps.has(Caps::COLOR) || caps.has(Caps::WIDTH) || caps.has(Caps::DASH);
@@ -93,7 +97,7 @@ impl DrawingProperties {
             if let Some(width) = card::card(ui, Icon::Sliders, tr!("Thickness"), None, |ui| {
                 number_field(
                     ui,
-                    Id::new("drawing-width"),
+                    Id::unique("drawing-width"),
                     f64::from(style.stroke.width),
                     1.0,
                     1.0..=max,
@@ -155,7 +159,7 @@ impl DrawingProperties {
                     card::card(ui, Icon::Sliders, tr!("Border thickness"), None, |ui| {
                         number_field(
                             ui,
-                            Id::new("drawing-border-width"),
+                            Id::unique("drawing-border-width"),
                             f64::from(style.border.width),
                             1.0,
                             1.0..=max,
@@ -310,7 +314,7 @@ impl DrawingProperties {
         toggle_row(
             ui,
             Icon::ChartLine,
-            tr!("Bars"),
+            tr_c!("number of bars", "Bars"),
             tr!("How many bars the arrow spans."),
             &mut stats.bars,
         );

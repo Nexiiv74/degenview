@@ -1,0 +1,22 @@
+[package]
+name = "degenview-chart-core"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "Chart logic as pure arithmetic: the axes labels, and the grid a tab arranges its charts in"
+license.workspace = true
+publish = false
+
+# No I/O, no drawing, no words for a person and no clock: text widths, month names and the time zone
+# come in from the caller, so the crate builds for any target, a browser's included.
+[dependencies]
+degenview-market-core.workspace = true
+# The grid is saved with a layout, in the one format every build reads.
+serde.workspace = true
+
+# Only its tests read and write the saved JSON.
+[dev-dependencies]
+serde_json.workspace = true
+
+[lib]
+doctest = false

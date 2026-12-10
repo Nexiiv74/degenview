@@ -9,13 +9,15 @@ mod flow;
 #[cfg(test)]
 mod tests;
 
+use crate::format::in_currency;
 use crate::i18n::tr;
-use crate::model::liquidation::{Liquidation, MinSize, Side, Snapshot, Totals};
-use crate::model::taker_flow;
+use crate::model::labels;
 use crate::ui::icons::{self, Icon};
 use crate::ui::kit::{self, MEDIUM, REGULAR, SEMIBOLD, size};
 use crate::ui::theme;
 pub use book::{BookBody, BookFeed, BookViewState};
+use degenview_market_core::liquidation::{Liquidation, MinSize, Side, Snapshot, Totals};
+use degenview_market_core::taker_flow;
 use eframe::egui::{self, Align, Color32, Layout, Rect, Sense, Ui, pos2, vec2};
 
 const HEADER_HEIGHT: f32 = 44.0;
@@ -84,17 +86,27 @@ fn side_name(side: Side) -> &'static str {
 
 /// `$1.2M`, `$340K`, `$850`: a liquidation's worth in as few characters as keep it exact enough.
 pub fn usd(value: f64) -> String {
+    in_currency(&compact(value), Some("USD"))
+}
+
+/// [`usd`] for what a market priced in `quote` trades: `€340K`, `12.3K BTC`.
+pub fn money(value: f64, quote: Option<&str>) -> String {
+    in_currency(&compact(value), quote)
+}
+
+/// `1.2M`, `340K`, `850`: the size of a sum, without its sign or currency.
+fn compact(value: f64) -> String {
     let value = value.abs();
     if value >= 1_000_000_000.0 {
-        format!("${:.2}B", value / 1_000_000_000.0)
+        format!("{:.2}B", value / 1_000_000_000.0)
     } else if value >= 1_000_000.0 {
-        format!("${:.2}M", value / 1_000_000.0)
+        format!("{:.2}M", value / 1_000_000.0)
     } else if value >= 10_000.0 {
-        format!("${:.0}K", value / 1_000.0)
+        format!("{:.0}K", value / 1_000.0)
     } else if value >= 1_000.0 {
-        format!("${:.1}K", value / 1_000.0)
+        format!("{:.1}K", value / 1_000.0)
     } else {
-        format!("${value:.0}")
+        format!("{value:.0}")
     }
 }
 
@@ -145,7 +157,7 @@ fn header(ui: &mut Ui, state: &mut MarketFlowState, action: &mut Option<Action>)
         kit::Segment::new(Mode::TakerFlow, tr!("Taker flow")),
         kit::Segment::new(Mode::Book, tr!("Book")),
     ];
-    let id = egui::Id::new("market-flow-mode");
+    let id = egui::Id::unique("market-flow-mode");
     if tabs_fit_beside_close(kit::segments_width(ui, &modes), width) {
         ui.allocate_ui_with_layout(
             vec2(width, HEADER_HEIGHT),
@@ -321,7 +333,7 @@ fn filter_row(ui: &mut Ui, state: &mut MarketFlowState) {
                 ui.add_space(MARGIN);
                 let labels: Vec<String> = MinSize::ALL
                     .iter()
-                    .map(|size| size.label().to_owned())
+                    .map(|size| labels::min_size(*size).to_owned())
                     .collect();
                 let selected = MinSize::ALL
                     .iter()

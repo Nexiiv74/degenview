@@ -3,10 +3,11 @@
 //! the bars behind it. Each is a card; none reads anything but the `Stats` it is given.
 
 use super::parts::{
-    callout, interval_bar, key_value, link, paragraph, section_header, share_row, text_width,
+    TEXT_SIZE, callout, interval_bar, key_value, label_column, link, paragraph, section_header,
+    share_row, text_width,
 };
 use super::text;
-use crate::i18n::tr;
+use crate::i18n::{tr, tr_n};
 use crate::model::session_stats::{MarketHours, Note, Stats, Unavailable};
 use crate::ui::icons::{self, Icon};
 use crate::ui::{kit, theme};
@@ -16,7 +17,6 @@ use eframe::egui::{Sense, Ui, pos2, vec2};
 pub const SMALL_SAMPLE: usize = 30;
 const HERO_SIZE: f32 = 34.0;
 const HERO_HEIGHT: f32 = 44.0;
-const HALF_LABEL: f32 = 44.0;
 const YEAR_LABEL: f32 = 36.0;
 
 /// What the answer asks the panel to do.
@@ -63,6 +63,7 @@ pub fn show(
         Some(Err(reason)) => {
             let (icon, title) = match reason {
                 Unavailable::NoBars => (Icon::Clock, tr!("Nothing to count yet")),
+                Unavailable::ExtendedBars => (Icon::Calendar, tr!("Not with these hours")),
                 Unavailable::TooCoarse | Unavailable::NeedsIntraday => {
                     (Icon::Calendar, tr!("Not on this timeframe"))
                 }
@@ -150,7 +151,7 @@ fn estimate_card(ui: &mut Ui, stats: &Stats) {
                 tr!("Small sample"),
                 kit::Tone::Warning,
             );
-            ui.interact(badge, ui.id().with("small-sample"), Sense::hover())
+            ui.interact(badge, ui.scope_id().with("small-sample"), Sense::hover())
                 .on_hover_text(tr!(
                     "Fewer than {limit} qualifying days: the interval is wide, and one more day would move the number.",
                     limit = SMALL_SAMPLE
@@ -195,27 +196,16 @@ fn stability_card(ui: &mut Ui, halves: &crate::model::session_stats::Stability) 
             let (rect, _) =
                 ui.allocate_exact_size(kit::status_badge_size(ui, label), Sense::hover());
             let badge = kit::paint_status_badge(ui, rect.right(), rect.center().y, label, tone);
-            ui.interact(badge, ui.id().with("halves"), Sense::hover())
+            ui.interact(badge, ui.scope_id().with("halves"), Sense::hover())
                 .on_hover_text(tip);
         });
         let texts = [text::share(&halves.older), text::share(&halves.newer)];
+        let older = tr!("Older");
+        let newer = tr!("Newer");
+        let half_label = label_column(ui, &[older, newer], TEXT_SIZE);
         let column = text_width(ui, &texts);
-        share_row(
-            ui,
-            tr!("Older"),
-            HALF_LABEL,
-            column,
-            &halves.older,
-            &texts[0],
-        );
-        share_row(
-            ui,
-            tr!("Newer"),
-            HALF_LABEL,
-            column,
-            &halves.newer,
-            &texts[1],
-        );
+        share_row(ui, older, half_label, column, &halves.older, &texts[0]);
+        share_row(ui, newer, half_label, column, &halves.newer, &texts[1]);
     });
 }
 
@@ -223,7 +213,12 @@ fn timing_card(ui: &mut Ui, timing: &crate::model::session_stats::Timing, bar_ms
     card(ui, |ui| {
         section_header(ui, tr!("When it happens"), |ui| {
             ui.label(kit::text(
-                tr!("{count} days", count = text::count(timing.n)),
+                tr_n!(
+                    timing.n,
+                    "{amount} day",
+                    "{amount} days",
+                    amount = text::count(timing.n)
+                ),
                 kit::size::SUBHEADLINE,
                 kit::REGULAR,
                 theme::text_tertiary(),
@@ -317,6 +312,13 @@ fn footer(ui: &mut Ui, stats: &Stats, setting: &Setting) {
         MarketHours::UsStock => tr!("A day is the regular session in New York.").to_owned(),
         MarketHours::Continuous => {
             tr!("A day is a UTC date: this market trades round the clock.").to_owned()
+        }
+        MarketHours::TradingDay => {
+            tr!("A day is the trading day, from 17:00 to 17:00 in New York.").to_owned()
+        }
+        MarketHours::ExchangeDays => {
+            tr!("A day is a UTC date: this exchange trades from 09:00 to 17:30 in Central European time.")
+                .to_owned()
         }
     });
     if setting.replay {

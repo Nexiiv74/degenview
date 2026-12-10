@@ -140,8 +140,9 @@ pub fn watches(
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         ui.add_space(8.0);
-        let width = ui.available_width() - ADD_BUTTON - 6.0 - 8.0;
-        let id = ui.id().with("add-watch");
+        let button = kit::push_button_width(ui, None, tr!("Add"));
+        let width = ui.available_width() - button - 6.0 - 8.0;
+        let id = ui.scope_id().with("add-watch");
         let response = text_field(
             ui,
             id,
@@ -166,9 +167,6 @@ pub fn watches(
     ui.add_space(6.0);
 }
 
-/// The width kept beside the add-expression field for its button.
-const ADD_BUTTON: f32 = 50.0;
-
 fn watch_editor(ui: &mut Ui, index: usize, state: &mut PanelUi, actions: &mut Vec<PanelAction>) {
     let Some((_, text)) = state.editing_watch.as_mut() else {
         return;
@@ -177,7 +175,7 @@ fn watch_editor(ui: &mut Ui, index: usize, state: &mut PanelUi, actions: &mut Ve
     ui.horizontal(|ui| {
         ui.add_space(8.0);
         let width = ui.available_width() - 8.0;
-        let id = ui.id().with(("edit-watch", index));
+        let id = ui.scope_id().with(("edit-watch", index));
         let response = text_field(ui, id, text, tr!("Expression"), width, true);
         if !response.has_focus() && !response.lost_focus() {
             response.request_focus();
@@ -468,7 +466,7 @@ fn breakpoint_row(
     let dot_hit = Rect::from_center_size(dot, vec2(20.0, 20.0));
     let toggle = ui.interact(
         dot_hit,
-        ui.id().with(("bp-toggle", spec.id)),
+        ui.scope_id().with(("bp-toggle", spec.id)),
         Sense::click(),
     );
     let live = spec.enabled && problem.is_none();
@@ -682,7 +680,7 @@ fn breakpoint_editor(ui: &mut Ui, state: &mut PanelUi, actions: &mut Vec<PanelAc
             hint(ui, tr!("Stops only when this Pine expression is true."));
             text_field(
                 ui,
-                ui.id().with(("bp-condition", id)),
+                ui.scope_id().with(("bp-condition", id)),
                 &mut editor.condition,
                 tr!("e.g. bar_index > 100 and close > open"),
                 width,
@@ -711,13 +709,13 @@ fn breakpoint_editor(ui: &mut Ui, state: &mut PanelUi, actions: &mut Vec<PanelAc
                     .iter()
                     .position(|kind| *kind == editor.hit)
                     .unwrap_or(0);
-                if let Some(index) = kit::menu_picker(ui, 168.0, &titles, selected, true) {
+                if let Some(index) = kit::menu_picker_fitted(ui, 168.0, &titles, selected, true) {
                     editor.hit = HitKind::ALL[index];
                 }
                 if editor.hit != HitKind::Always {
                     text_field(
                         ui,
-                        ui.id().with(("bp-count", id)),
+                        ui.scope_id().with(("bp-count", id)),
                         &mut editor.count,
                         tr_c!("hit count field", "n"),
                         56.0,
@@ -758,7 +756,7 @@ fn breakpoint_editor(ui: &mut Ui, state: &mut PanelUi, actions: &mut Vec<PanelAc
                 );
                 text_field(
                     ui,
-                    ui.id().with(("bp-message", id)),
+                    ui.scope_id().with(("bp-message", id)),
                     &mut editor.message,
                     "Bar {bar_index}: close={close}",
                     width,
@@ -804,24 +802,12 @@ fn hit_sentence(kind: HitKind, n: &str) -> String {
     match kind {
         HitKind::Always => tr!("Stops every time the condition holds.").to_owned(),
         HitKind::Equals => tr!("Stops on hit number {n} only.", n = n),
-        HitKind::EveryNth => tr!("Stops on every {ordinal} hit.", ordinal = ordinal(n)),
-        HitKind::GreaterThan => tr!(
-            "Stops on every hit after the {ordinal}.",
-            ordinal = ordinal(n)
+        HitKind::EveryNth => tr!(
+            "Stops on every hit whose number is a multiple of {n}.",
+            n = n
         ),
+        HitKind::GreaterThan => tr!("Stops on every hit after hit number {n}.", n = n),
     }
-}
-
-/// "1st", "2nd", "3rd", "4th", "11th", "22nd" for a number typed as digits.
-fn ordinal(n: &str) -> String {
-    let suffix = match (n.chars().last(), n.chars().rev().nth(1)) {
-        (_, Some('1')) => "th",
-        (Some('1'), _) => "st",
-        (Some('2'), _) => "nd",
-        (Some('3'), _) => "rd",
-        _ => "th",
-    };
-    format!("{n}{suffix}")
 }
 
 fn label(ui: &mut Ui, title: &str) {
@@ -926,7 +912,7 @@ pub fn console(
     ui.horizontal(|ui| {
         ui.add_space(8.0);
         let width = ui.available_width() - 8.0 - 24.0;
-        let id = ui.id().with("console-input");
+        let id = ui.scope_id().with("console-input");
         let response = text_field(
             ui,
             id,

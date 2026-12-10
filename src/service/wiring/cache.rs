@@ -1,0 +1,38 @@
+use crate::service::cache::{disk, lookup};
+use degenview_market::ports::cache::{CacheStore, Cached};
+use serde_json::Value;
+use std::time::Duration;
+
+/// The app's lookup cache, which icons and the coin index share.
+pub struct SharedLookups;
+
+impl CacheStore for SharedLookups {
+    fn get_value(&self, namespace: &str, key: &str, ttl: Duration) -> Option<Cached<Value>> {
+        let hit = lookup::shared().get_value(namespace, key, ttl)?;
+        Some(Cached {
+            value: hit.value,
+            age: hit.age,
+            fresh: hit.fresh,
+        })
+    }
+
+    fn put_value(&self, namespace: &str, key: &str, value: Value) {
+        lookup::shared().put_value(namespace, key, value);
+    }
+
+    fn snapshot_generation(&self) -> u64 {
+        disk::global().generation()
+    }
+
+    fn snapshots_enabled(&self) -> bool {
+        disk::global().is_enabled()
+    }
+
+    fn read_snapshot(&self, name: &str) -> Option<Vec<u8>> {
+        Some(disk::global().read(disk::Kind::Lookups, name)?.bytes)
+    }
+
+    fn write_snapshot(&self, name: &str, bytes: &[u8], generation: u64) {
+        disk::global().write(disk::Kind::Lookups, name, bytes, generation);
+    }
+}

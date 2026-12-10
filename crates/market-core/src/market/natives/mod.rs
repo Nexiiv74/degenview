@@ -1,0 +1,692 @@
+//! The candle lengths each source serves itself, and from them which timeframes it can chart.
+//!
+//! Every provider plans its requests from these lists (`bucket::FoldPlan`), and the symbol picker
+//! asks `DataSource::serves` before offering a timeframe, so the two agree by construction. A
+//! source folds the coarsest finer native candle for a timeframe it lacks and never substitutes a
+//! nearby length (`Grid::fold_base` says what nests).
+
+use super::bucket::{FoldPlan, Grid};
+use super::crypto_cap;
+use super::samples;
+use super::source::DataSource;
+use crate::market::index::IndexHours;
+use crate::market::option;
+use crate::market::session::SessionMode;
+use crate::{TimeUnit, Timeframe};
+use std::time::Duration;
+
+const fn seconds(count: u16) -> Timeframe {
+    native(count, TimeUnit::Second)
+}
+
+const fn minutes(count: u16) -> Timeframe {
+    native(count, TimeUnit::Minute)
+}
+
+const fn hours(count: u16) -> Timeframe {
+    native(count, TimeUnit::Hour)
+}
+
+const fn days(count: u16) -> Timeframe {
+    native(count, TimeUnit::Day)
+}
+
+/// A native length, checked when the list is built.
+const fn native(count: u16, unit: TimeUnit) -> Timeframe {
+    match Timeframe::new(count, unit) {
+        Ok(timeframe) => timeframe,
+        Err(_) => panic!("a native timeframe is out of range"),
+    }
+}
+
+/// Binance's spot kline intervals, its `1s` among them. Its `3d` is left out: Binance counts those from a day of its own
+/// (not a multiple of three since 1970-01-01), so they would not match every other source's.
+/// Weeks start on Monday, as here.
+const BINANCE: [Timeframe; 15] = [
+    seconds(1),
+    minutes(1),
+    minutes(3),
+    minutes(5),
+    minutes(15),
+    minutes(30),
+    hours(1),
+    hours(2),
+    hours(4),
+    hours(6),
+    hours(8),
+    hours(12),
+    Timeframe::DAY_1,
+    Timeframe::WEEK_1,
+    Timeframe::MONTH_1,
+];
+
+/// Binance's USDⓈ-M futures kline intervals: the spot ones without `1s`, which it refuses.
+pub(super) const BINANCE_PERPETUAL: [Timeframe; 14] = {
+    let mut natives = [Timeframe::MINUTE_1; 14];
+    let mut index = 0;
+    while index < natives.len() {
+        natives[index] = BINANCE[index + 1];
+        index += 1;
+    }
+    natives
+};
+
+/// OKX's candle bars, `1s` among them. Its plain `6H`, `12H`, `1D`, `1W`, `1M` and `3M` are cut at UTC+8
+/// midnight, so the `utc` bars are the ones used: they are cut as everything else is. Left out:
+/// `8H` (OKX has no such bar), `2D` and `3D` (counted from a day that is not a multiple of the
+/// length since 1970-01-01, as Binance's `3d` is: they fold from days) and the year (it folds from
+/// the quarter).
+const OKX: [Timeframe; 15] = [
+    seconds(1),
+    minutes(1),
+    minutes(3),
+    minutes(5),
+    minutes(15),
+    minutes(30),
+    hours(1),
+    hours(2),
+    hours(4),
+    hours(6),
+    hours(12),
+    Timeframe::DAY_1,
+    Timeframe::WEEK_1,
+    Timeframe::MONTH_1,
+    Timeframe::MONTH_3,
+];
+
+/// Gate.io's documented candlestick intervals (it also answers `3m`, `2h`, `6h` and `12h`, which
+/// its docs do not list, so they fold): 10 seconds, 1, 5, 15, 30 minutes, 1, 4 and 8 hours, `1d`, `7d` and
+/// `30d`. Its days are cut at UTC midnight, its `7d` weeks start on Monday and its `30d` is the
+/// calendar month, so all of them are cut where this app cuts.
+const GATE: [Timeframe; 11] = [
+    seconds(10),
+    minutes(1),
+    minutes(5),
+    minutes(15),
+    minutes(30),
+    hours(1),
+    hours(4),
+    hours(8),
+    Timeframe::DAY_1,
+    Timeframe::WEEK_1,
+    Timeframe::MONTH_1,
+];
+
+/// MEXC's kline intervals: 1, 5, 15, 30 and 60 minutes, 4 and 8 hours, `1d`, `1W` and `1M`. They
+/// are cut where this app cuts, except in the oldest part of its history: the days, weeks and
+/// months before about 2018-12 are cut at UTC+8 midnight, and those candles are left out.
+const MEXC: [Timeframe; 10] = [
+    minutes(1),
+    minutes(5),
+    minutes(15),
+    minutes(30),
+    hours(1),
+    hours(4),
+    hours(8),
+    Timeframe::DAY_1,
+    Timeframe::WEEK_1,
+    Timeframe::MONTH_1,
+];
+
+/// KuCoin's candle `type`s: 1, 3, 5, 15 and 30 minutes, 1, 2, 4, 6, 8 and 12 hours, `1day` and
+/// `1month`, which is the calendar month. Left out: its `1week` starts on a Thursday (weeks counted
+/// from 1970-01-01), so weeks fold from days.
+const KUCOIN: [Timeframe; 13] = [
+    minutes(1),
+    minutes(3),
+    minutes(5),
+    minutes(15),
+    minutes(30),
+    hours(1),
+    hours(2),
+    hours(4),
+    hours(6),
+    hours(8),
+    hours(12),
+    Timeframe::DAY_1,
+    Timeframe::MONTH_1,
+];
+
+/// Bitget's candle lengths: `1min` to `30min`, `1h`, `4h`, and from six hours up the `utc` bars.
+/// Spot has no two-hour candle, so that folds from hours on both markets.
+const BITGET: [Timeframe; 12] = [
+    minutes(1),
+    minutes(3),
+    minutes(5),
+    minutes(15),
+    minutes(30),
+    hours(1),
+    hours(4),
+    hours(6),
+    hours(12),
+    Timeframe::DAY_1,
+    Timeframe::WEEK_1,
+    Timeframe::MONTH_1,
+];
+
+/// Bybit's kline intervals: 1, 3, 5, 15, 30, 60, 120, 240, 360 and 720 minutes, `D`, `W` and `M`.
+/// All of them are cut where this app cuts: days at UTC midnight, weeks on Monday and months on
+/// the calendar, so the quarter and the year fold from months.
+const BYBIT: [Timeframe; 13] = [
+    minutes(1),
+    minutes(3),
+    minutes(5),
+    minutes(15),
+    minutes(30),
+    hours(1),
+    hours(2),
+    hours(4),
+    hours(6),
+    hours(12),
+    Timeframe::DAY_1,
+    Timeframe::WEEK_1,
+    Timeframe::MONTH_1,
+];
+
+/// Bitvavo's candle intervals: 1, 5, 15 and 30 minutes, 1, 2, 4, 6, 8 and 12 hours, `1d`, `1W`
+/// (from Monday) and `1M` (the calendar month).
+const BITVAVO: [Timeframe; 13] = [
+    minutes(1),
+    minutes(5),
+    minutes(15),
+    minutes(30),
+    hours(1),
+    hours(2),
+    hours(4),
+    hours(6),
+    hours(8),
+    hours(12),
+    Timeframe::DAY_1,
+    Timeframe::WEEK_1,
+    Timeframe::MONTH_1,
+];
+
+/// Bitstamp's candle steps: 1, 3, 5, 15 and 30 minutes, 1, 2, 4, 6 and 12 hours, one day and
+/// three. All are cut where this app cuts, checked against the API (a three-day bar opens on a
+/// multiple of three days since 1970-01-01); it has no week or month, which fold from days.
+const BITSTAMP: [Timeframe; 12] = [
+    minutes(1),
+    minutes(3),
+    minutes(5),
+    minutes(15),
+    minutes(30),
+    hours(1),
+    hours(2),
+    hours(4),
+    hours(6),
+    hours(12),
+    Timeframe::DAY_1,
+    days(3),
+];
+
+/// Hyperliquid's candle intervals: 1, 3, 5, 15 and 30 minutes, 1, 2, 4, 8 and 12 hours, `1d` and
+/// `3d`. All are cut where this app cuts, checked against the API: minutes and hours from UTC
+/// midnight, days at midnight and a `3d` on a multiple of three days since 1970-01-01. Left out:
+/// its `1w` opens on a Thursday (weeks counted from 1970-01-01) and its `1M` is thirty days counted
+/// from 1970-01-01, not the calendar month, so weeks, months and years fold from days.
+const HYPERLIQUID: [Timeframe; 12] = [
+    minutes(1),
+    minutes(3),
+    minutes(5),
+    minutes(15),
+    minutes(30),
+    hours(1),
+    hours(2),
+    hours(4),
+    hours(8),
+    hours(12),
+    Timeframe::DAY_1,
+    days(3),
+];
+
+/// Kraken's OHLC intervals in minutes: 1, 5, 15, 30, 60, 240 and 1440. Left out: its week
+/// (`10080`) starts on a Thursday and its `21600` is a 15-day length counted from 1970-01-01, so
+/// weeks, months and years fold from days.
+const KRAKEN: [Timeframe; 7] = [
+    minutes(1),
+    minutes(5),
+    minutes(15),
+    minutes(30),
+    hours(1),
+    hours(4),
+    Timeframe::DAY_1,
+];
+
+/// The candles Kraken's OHLC answers with: always the newest 720, whatever `since` says, so a
+/// chart reaches back 12 hours of 1-minute bars, 30 days of hours and 2 years of days.
+pub const KRAKEN_BARS: usize = 720;
+
+/// Coinbase's granularities: 60, 300, 900, 3600, 21600 and 86400 seconds.
+const COINBASE: [Timeframe; 6] = [
+    minutes(1),
+    minutes(5),
+    minutes(15),
+    hours(1),
+    hours(6),
+    Timeframe::DAY_1,
+];
+
+/// Alpaca serves any minute count to 59 and hour count to 23, but only the lengths that divide
+/// the hour are used: it is not documented where its other bars start. Its `1Hour` bars are cut on
+/// the clock hour (09:00 to 10:00 New York), which is not where a stock's session grid cuts
+/// (09:30), so a stock's hours fold from the 30 minute bars (`Grid::UsEquities`) and the native
+/// hour is never the base. Days, weeks and months are as it stamps them (at New York midnight).
+const ALPACA: [Timeframe; 8] = [
+    minutes(1),
+    minutes(5),
+    minutes(15),
+    minutes(30),
+    hours(1),
+    Timeframe::DAY_1,
+    Timeframe::WEEK_1,
+    Timeframe::MONTH_1,
+];
+
+/// Yahoo Finance's chart API (`interval=`) also serves 2m, 90m, 1h, 5d, 1wk, 1mo and 3mo. Only the
+/// lengths that nest in a stock's session are native here, and the rest fold: its hours and
+/// multi-minute bars fold from the 30 minute ones (so their cut is this app's, not Yahoo's), and
+/// weeks, months, quarters and years from days, whose stamps (09:30 New York) are put on the trading
+/// day's UTC midnight when read. The 1m bars reach back 30 days, 5m to 30m 60 days.
+const YAHOO: [Timeframe; 5] = [
+    minutes(1),
+    minutes(5),
+    minutes(15),
+    minutes(30),
+    Timeframe::DAY_1,
+];
+
+/// What Yahoo has of an option contract: it answers its 5 to 60 minute candles with no row at all,
+/// so everything intraday folds from the minute (measured 2026-12-08).
+const YAHOO_OPTION: [Timeframe; 2] = [minutes(1), Timeframe::DAY_1];
+
+/// Oanda's granularities: S5, S10, S15, S30, M1, M2, M4, M5, M10, M15, M30, H1, H2, H4, H6, H8,
+/// H12, D and W. Every request asks Oanda for UTC alignment (`alignmentTimezone=UTC`,
+/// `dailyAlignment=0`, `weeklyAlignment=Monday`), so these bars open on the UTC grid like every
+/// bucket here. The monthly candle is left out: even at UTC midnight Oanda stamps it on the
+/// last day of the previous month, off the grid, so months fold from days.
+const OANDA: [Timeframe; 19] = [
+    seconds(5),
+    seconds(10),
+    seconds(15),
+    seconds(30),
+    minutes(1),
+    minutes(2),
+    minutes(4),
+    minutes(5),
+    minutes(10),
+    minutes(15),
+    minutes(30),
+    hours(1),
+    hours(2),
+    hours(4),
+    hours(6),
+    hours(8),
+    hours(12),
+    Timeframe::DAY_1,
+    Timeframe::WEEK_1,
+];
+
+/// Tiingo's forex bars are kept on disk as half hours, the one length every chart of a currency
+/// pair folds from: Tiingo cuts its own hours, days and weeks on the UTC clock, and a pair's 4h,
+/// days, weeks and months are cut on the forex trading day (`Grid::Forex`), which rolls over at
+/// 17:00 New York.
+const TIINGO: [Timeframe; 1] = [minutes(30)];
+
+/// biquote's `interval`s. Its bars are cut on the UTC clock; longer lengths fold from days, and it
+/// keeps only a few hundred bars of each.
+const BIQUOTE: [Timeframe; 7] = [
+    minutes(1),
+    minutes(5),
+    minutes(15),
+    minutes(30),
+    hours(1),
+    hours(4),
+    Timeframe::DAY_1,
+];
+
+/// GeckoTerminal's OHLCV aggregates (it indexes DEXScreener's pools): minute 1, 5 and 15, hour 1,
+/// 4 and 12, and the day.
+const GECKOTERMINAL: [Timeframe; 7] = [
+    minutes(1),
+    minutes(5),
+    minutes(15),
+    hours(1),
+    hours(4),
+    hours(12),
+    Timeframe::DAY_1,
+];
+
+/// The most candles one GeckoTerminal request returns.
+pub const GECKOTERMINAL_PAGE: usize = 1_000;
+/// How far back GeckoTerminal's free API reaches, in days.
+pub const GECKOTERMINAL_HISTORY_DAYS: i64 = 180;
+
+impl DataSource {
+    /// The candle lengths the source serves itself, shortest first. Empty for a source that has no
+    /// candles to ask for (CoinGecko and the crypto market caps build them from readings, the line charts are not candles).
+    pub fn natives(self) -> &'static [Timeframe] {
+        match self {
+            Self::Binance => &BINANCE,
+            Self::Coinbase => &COINBASE,
+            Self::Okx => &OKX,
+            Self::Kraken => &KRAKEN,
+            Self::Bybit => &BYBIT,
+            Self::Bitget => &BITGET,
+            Self::KuCoin => &KUCOIN,
+            Self::Gate => &GATE,
+            Self::Mexc => &MEXC,
+            Self::Bitvavo => &BITVAVO,
+            Self::Bitstamp => &BITSTAMP,
+            Self::Hyperliquid => &HYPERLIQUID,
+            Self::Alpaca => &ALPACA,
+            Self::Yahoo => &YAHOO,
+            Self::Oanda => &OANDA,
+            Self::Tiingo => &TIINGO,
+            Self::Biquote => &BIQUOTE,
+            Self::DexScreener => &GECKOTERMINAL,
+            Self::CoinGecko
+            | Self::CryptoCap
+            | Self::Polymarket
+            | Self::Kalshi
+            | Self::CoinMarketCap => &[],
+        }
+    }
+
+    /// The candle lengths of the market `symbol` names that are fewer than its listing's
+    /// ([`Self::natives`]); `None` where the listing's are the market's.
+    pub(crate) fn own_natives(self, symbol: &str) -> Option<&'static [Timeframe]> {
+        // Alpaca serves a contract every length it serves a share.
+        (self == Self::Yahoo && self.option(symbol).is_some()).then_some(YAHOO_OPTION.as_slice())
+    }
+
+    /// Where the market `symbol` names cuts its buckets. Hours belong to a market, not to its
+    /// provider, so this is what everything outside this crate asks. Yahoo's currency pairs keep
+    /// the forex grid, its futures the grid of their session, and `^VIX` hours of its own.
+    pub fn market_grid(self, symbol: &str) -> Grid {
+        if self == Self::Yahoo && crate::market::yahoo_listing::currency(symbol).is_some() {
+            return Grid::WeekdayUtc;
+        }
+        if let Some(contract) = self.contract(symbol) {
+            return contract.grid;
+        }
+        match self.index(symbol).map(|index| index.hours) {
+            Some(IndexHours::CboeFull) => Grid::CboeFull,
+            Some(IndexHours::Stocks) | None => self.grid(),
+        }
+    }
+
+    /// How late the prices of `symbol` are published; `None` where they are current. A provider
+    /// has a default and a market may say otherwise (the entry of a listed index, future or
+    /// currency pair is authoritative, as for its hours). Not what [`Self::bars_are_real_time`] answers: that is whether a chart's
+    /// last close can price an order, which Alpaca's daily bars cannot on a free plan. The app
+    /// marks no delay for those, not knowing the plan.
+    pub fn data_delay(self, symbol: &str) -> Option<Duration> {
+        if let Some(contract) = self.contract(symbol) {
+            return contract.delay;
+        }
+        if self.option(symbol).is_some() {
+            return Some(option::DELAY);
+        }
+        match self.index(symbol) {
+            Some(index) => index.delay,
+            None => self.default_delay(),
+        }
+    }
+
+    /// How far behind the clock the candles of `symbol` over `session` may arrive: the market's own
+    /// delay, and for Alpaca's hours outside the regular session, which come from SIP and Blue
+    /// Ocean, the quarter hour a Basic account gets them late. The plan is not known here, and
+    /// whatever asks "has this bar closed?" must not call a bar finished before it has arrived.
+    /// Nothing on screen marks it as [`Self::data_delay`] is marked.
+    pub fn bars_delay(self, symbol: &str, session: SessionMode) -> Option<Duration> {
+        if self == Self::Alpaca && !session.is_regular() {
+            return Some(Duration::from_secs(15 * 60));
+        }
+        self.data_delay(symbol)
+    }
+
+    /// The market time the data of `symbol` arriving at `now_ms` has reached: what "has this bar
+    /// closed?" is asked of, since the last bar of a late market is still filling after the clock
+    /// passes its close.
+    pub fn market_time_ms(self, symbol: &str, session: SessionMode, now_ms: i64) -> i64 {
+        self.bars_delay(symbol, session)
+            .map_or(now_ms, |delay| now_ms - delay.as_millis() as i64)
+    }
+
+    /// The delay of a provider's markets unless one has its own. Every provider has to say, so a
+    /// new one decides.
+    const fn default_delay(self) -> Option<Duration> {
+        match self {
+            Self::Binance
+            | Self::Coinbase
+            | Self::Okx
+            | Self::Kraken
+            | Self::Bybit
+            | Self::Bitget
+            | Self::KuCoin
+            | Self::Gate
+            | Self::Mexc
+            | Self::Bitvavo
+            | Self::Bitstamp
+            | Self::Hyperliquid
+            | Self::CoinGecko
+            | Self::DexScreener
+            | Self::Alpaca
+            | Self::Yahoo
+            | Self::Oanda
+            | Self::Tiingo
+            | Self::Biquote
+            | Self::CryptoCap
+            | Self::Polymarket
+            | Self::Kalshi
+            | Self::CoinMarketCap => None,
+        }
+    }
+
+    /// Where the source's markets cut their buckets unless one has hours of its own: a stock's
+    /// intraday candles follow the US session, a currency pair's the forex trading day,
+    /// everything else the UTC day.
+    pub(crate) const fn grid(self) -> Grid {
+        match self {
+            Self::Alpaca | Self::Yahoo => Grid::UsEquities,
+            Self::Tiingo => Grid::Forex,
+            _ => Grid::Utc,
+        }
+    }
+
+    /// Whether `symbol` has a pre and post market beside its regular session. An index is only
+    /// calculated in the session, and an option trades in it.
+    pub fn has_extended_hours(self, symbol: &str) -> bool {
+        self.market_grid(symbol) == Grid::UsEquities
+            && self.index(symbol).is_none()
+            && self.option(symbol).is_none()
+    }
+
+    /// The hours an intraday chart of `symbol` can be switched between, TradingView's order. None
+    /// where there is no choice: no stock, or a provider with the regular session alone. Yahoo
+    /// has no night.
+    pub fn sessions(self, symbol: &str) -> &'static [SessionMode] {
+        use SessionMode::{Extended, Hours23, Hours24, Regular};
+        if !self.has_extended_hours(symbol) {
+            return &[];
+        }
+        match self {
+            Self::Alpaca => &[Regular, Extended, Hours24, Hours23],
+            Self::Yahoo => &[Regular, Extended],
+            _ => &[],
+        }
+    }
+
+    /// The hours a stock's menu lists: all of them where its provider has a choice and Alpaca
+    /// can show the ones it lacks ([`Self::session_market`]).
+    pub fn session_choices(self, symbol: &str) -> &'static [SessionMode] {
+        use SessionMode::{Extended, Hours23, Hours24, Regular};
+        let own = self.sessions(symbol);
+        if own.is_empty() || (self != Self::Alpaca && alpaca_name(symbol).is_none()) {
+            own
+        } else {
+            &[Regular, Extended, Hours24, Hours23]
+        }
+    }
+
+    /// Where the candles of `symbol` over `session` come from, and the name they go by there:
+    /// the chart's own provider where it has those hours, else Alpaca, the one with a night.
+    pub fn session_market(self, symbol: &str, session: SessionMode) -> Option<(Self, String)> {
+        if self.sessions(symbol).contains(&session) {
+            Some((self, symbol.to_owned()))
+        } else if self.session_choices(symbol).contains(&session) {
+            Some((Self::Alpaca, alpaca_name(symbol)?))
+        } else {
+            None
+        }
+    }
+
+    /// The hours a chart of `symbol` at `timeframe` shows when `wanted` is chosen for it: the
+    /// regular session from a day up, else [`Self::session_held`].
+    pub fn session_shown(
+        self,
+        symbol: &str,
+        timeframe: Timeframe,
+        wanted: SessionMode,
+    ) -> SessionMode {
+        if timeframe.is_intraday() {
+            self.session_held(symbol, wanted)
+        } else {
+            SessionMode::Regular
+        }
+    }
+
+    /// The most of `wanted` that `symbol`'s provider has: those hours; else, for a night asked
+    /// of one that has none, its pre-market and after-hours; else the regular session.
+    pub fn session_held(self, symbol: &str, wanted: SessionMode) -> SessionMode {
+        let held = self.sessions(symbol);
+        if held.contains(&wanted) {
+            wanted
+        } else if !wanted.is_regular() && held.contains(&SessionMode::Extended) {
+            SessionMode::Extended
+        } else {
+            SessionMode::Regular
+        }
+    }
+
+    /// [`Self::market_grid`] for a series that shows `session`.
+    pub fn session_grid(self, symbol: &str, session: SessionMode) -> Grid {
+        if !session.is_regular() && self.sessions(symbol).contains(&session) {
+            session.grid()
+        } else {
+            self.market_grid(symbol)
+        }
+    }
+
+    /// The grid the opening times of the bars of `symbol` can be counted on past the data held.
+    /// None where they follow no clock known here: a line's points are as far apart as the
+    /// provider spaces them, and a currency market shuts at weekends, which no grid says.
+    pub fn bar_clock(self, symbol: &str) -> Option<Grid> {
+        let shuts = self == Self::Oanda || self.is_shutting_biquote_market(symbol);
+        (!self.is_line_chart() && !shuts).then(|| self.market_grid(symbol))
+    }
+
+    /// Whether the source's bars close on the UTC clock, which a countdown to a bar's close needs.
+    /// Not a source without candles of its own (CoinGecko's are cut from price samples that come
+    /// minutes late, the rest draw lines), and not a stock's: its bars follow a session with
+    /// holidays that nothing here knows, so a countdown would run through a closed market.
+    pub fn counts_down_bars(self) -> bool {
+        !self.natives().is_empty() && self.grid() == Grid::Utc
+    }
+
+    /// Whether the bars of the market `symbol` names close on a clock a countdown can follow: the
+    /// source's ([`Self::counts_down_bars`]), or a Yahoo future or currency pair, whose day is the
+    /// forex trading day and whose hours are known ([`Self::trades_at`]), so the count stops where
+    /// the market shuts.
+    pub fn counts_down_bars_of(self, symbol: &str) -> bool {
+        self.counts_down_bars() || self.contract(symbol).is_some()
+    }
+
+    /// Whether the market `symbol` names trades at `t_ms`, where its hours are known: a Yahoo
+    /// future or currency pair's. Any other market is taken to, as a source's candles say.
+    pub fn trades_at(self, symbol: &str, t_ms: i64) -> bool {
+        self.contract(symbol)
+            .is_none_or(|contract| contract.trades_at(t_ms))
+    }
+
+    /// Where trading stops in the bar of the market `symbol` names that opens at `opened_ms` and is
+    /// followed by the one that opens at `next_ms`: where the market shuts, when it does within the
+    /// bar (a future's week ends on Friday and a grain's hour at 14:20), else `next_ms`.
+    pub fn bar_end_ms(self, symbol: &str, opened_ms: i64, next_ms: i64) -> i64 {
+        self.contract(symbol)
+            .map_or(next_ms, |contract| contract.bar_end_ms(opened_ms, next_ms))
+    }
+
+    /// Whether a countdown needs the provider to answer that the market is trading: biquote
+    /// publishes no hours, and shuts its currencies, indices, shares and some of its tokens at
+    /// times neither the clock nor its candles tell (a bar's bucket outlasts the shut).
+    pub fn counts_down_only_while_said_open(self) -> bool {
+        self == Self::Biquote
+    }
+
+    /// How `timeframe` is made from the source's own candles; `None` for a source that has none
+    /// or whose candles no fold of reaches it.
+    pub fn plan(self, timeframe: Timeframe) -> Option<FoldPlan> {
+        FoldPlan::in_grid(self.grid(), timeframe, self.natives())
+    }
+
+    /// Whether the source can chart `timeframe`: its candles fold to it, CoinGecko's price
+    /// samples are fine enough, or the source draws a line that follows any timeframe.
+    pub fn serves(self, timeframe: Timeframe) -> bool {
+        match self {
+            Self::Binance
+            | Self::Coinbase
+            | Self::Okx
+            | Self::Kraken
+            | Self::Bybit
+            | Self::Bitget
+            | Self::KuCoin
+            | Self::Gate
+            | Self::Mexc
+            | Self::Bitvavo
+            | Self::Bitstamp
+            | Self::Hyperliquid
+            | Self::Alpaca
+            | Self::Yahoo
+            | Self::Oanda
+            | Self::Tiingo
+            | Self::Biquote
+            | Self::DexScreener => self.plan(timeframe).is_some(),
+            Self::CoinGecko => samples::chart_days(timeframe, 1).is_some(),
+            // Its readings are five minutes apart, or coarser where a longer candle is built.
+            Self::CryptoCap => samples::divides(timeframe, crypto_cap::FINEST_SPACING_MS),
+            // Their lines are drawn from points a minute or more apart.
+            Self::Polymarket | Self::Kalshi => !timeframe.is_subminute(),
+            Self::CoinMarketCap => true,
+        }
+    }
+
+    /// Whether the source's history goes on past one page of its base candles at `timeframe`.
+    /// GeckoTerminal's free API (DexScreener's candles) reaches back only 180 days: a page of its
+    /// base candles that already spans that has no older one. Whether the source serves older
+    /// pages at all is its venue's say (`service::pages_back`).
+    pub fn history_outlasts_a_page(self, timeframe: Timeframe) -> bool {
+        match self {
+            Self::DexScreener => self.plan(timeframe).is_some_and(|plan| {
+                let page_days = plan.base().nominal_ms() * GECKOTERMINAL_PAGE as i64 / 86_400_000;
+                page_days < GECKOTERMINAL_HISTORY_DAYS
+            }),
+            // It keeps fewer bars of every length than one request brings.
+            Self::Biquote => false,
+            _ => true,
+        }
+    }
+}
+
+/// What Alpaca calls a stock Yahoo calls `symbol`. A share class is `BRK-B` there and `BRK.B`
+/// here; preferred shares and warrants (`BAC-PL`, `-WT`) are spelled by other rules, so none.
+fn alpaca_name(symbol: &str) -> Option<String> {
+    match symbol.split_once('-') {
+        None => Some(symbol.to_owned()),
+        Some((root, class)) if class.len() == 1 => Some(format!("{root}.{class}")),
+        Some(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests;

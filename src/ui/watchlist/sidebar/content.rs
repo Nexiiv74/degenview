@@ -4,6 +4,7 @@ use super::menus::{instrument_menu, menu_width, section_menu, submenu_width};
 use super::{
     Drag, WatchlistAction, WatchlistSidebarInput, WatchlistSidebarState, centered_message,
 };
+use crate::ui::kit::focus::keys_reach;
 
 use crate::i18n::tr;
 use crate::model::watchlist;
@@ -13,7 +14,7 @@ use crate::ui::icons::{self, Icon};
 use crate::ui::kit;
 use crate::ui::theme;
 use crate::ui::watchlist::rows::{self, RowStyle};
-use crate::ui::watchlist::style::{LEADING_INSET, TRAILING_INSET};
+use crate::ui::watchlist::style::{self, LEADING_INSET, TRAILING_INSET};
 use eframe::egui::{self, Id, Pos2, Rect, Sense, Stroke, Vec2};
 
 pub(super) fn content(
@@ -47,8 +48,10 @@ pub(super) fn content(
     // row's rounded fill never sits against a line.
     let mut previous_symbol_unlit = false;
 
+    style::scroll_bars(ui);
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             for (index, row) in rows.iter().enumerate() {
@@ -100,12 +103,12 @@ pub(super) fn content(
                         );
                         let more = ui.interact(
                             more_rect,
-                            Id::new(("watchlist-row-more", item.id)),
+                            Id::unique(("watchlist-row-more", item.id)),
                             Sense::click(),
                         );
                         let more = crate::ui::accessibility::label(
                             more,
-                            tr!("Actions for {name}", name = item.name),
+                            tr!("Actions for {name}", name = item.shown_name()),
                         );
                         let popup = kit::menu_popup(&more).width(menu_width(ui, &more));
                         let open = popup.is_open();
@@ -125,7 +128,7 @@ pub(super) fn content(
                             );
                         }
                         if response.clicked() && !more.clicked() {
-                            state.selected_entry = Some(item.id);
+                            state.select_entry(item.id);
                             actions.push(WatchlistAction::Open(item.clone()));
                         }
                         popup.show(|ui| instrument_menu(ui, state, input, list, item, actions));
@@ -179,9 +182,11 @@ pub(super) fn content(
             state.drag = None;
         }
     }
-    // Only a row that is drawn can be opened or removed from the keyboard, and not on the
-    // frame the filter box lets go of focus (its Enter confirms the filter, not a row).
-    if !ui.ctx().egui_wants_keyboard_input()
+    // Only a row the person picked and that is drawn can be opened or removed from the keyboard,
+    // and not on the frame the filter box lets go of focus (its Enter confirms the filter, not a
+    // row).
+    if keys_reach(ui)
+        && state.keys_armed
         && !state.filter_blurred
         && let Some(item) = state.selected_entry.and_then(|id| {
             rows.iter().find_map(|row| match row {

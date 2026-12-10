@@ -1,13 +1,19 @@
 //! What the search box asks for: the text, or a `VENUE:SYMBOL` read as a venue and a symbol.
 //!
 //! `BINANCE:BTCUSDT` and `NASDAQ:AAPL` (the watchlist import's own format,
-//! [`crate::model::market::venue`]) search the symbol on that venue alone, whatever the pull-down
-//! says. A prefix no provider serves (`KUCOIN:BTCUSDT`) is never dropped silently: the symbol is
+//! [`degenview_market_core::market::venue`]) search the symbol on that venue alone, whatever the pull-down
+//! says. A prefix no provider serves (`POLONIEX:BTCUSDT`) is never dropped silently: the symbol is
 //! searched on every venue of the tab, and the list says the prefix was not understood.
+//!
+//! Except that a Hyperliquid builder's market is written `dex:TICKER` (`io:AAPL`), and its dexes
+//! are not a fixed list: Hyperliquid is asked for the whole of such a text, and when it lists that
+//! market the list holds it alone.
 
 use super::search::{PREDICTION_PROVIDERS, PROVIDERS, Scope};
-use crate::model::DataSource;
-use crate::model::market::venue::{self, VenueQuery};
+use degenview_market::venue::search::SearchResult;
+use degenview_market_core::DataSource;
+use degenview_market_core::market::venue::{self, VenueQuery};
+use std::borrow::Cow;
 
 /// A prefix this long or longer is a phrase with a colon in it, not a venue.
 const MAX_PREFIX_CHARS: usize = 12;
@@ -39,7 +45,7 @@ impl Lookup {
             prefix,
             source,
             symbol,
-        }) = venue::parse(text)
+        }) = venue::parse(text, crate::service::keychain::api_keys::stock_source())
         else {
             return plain;
         };
@@ -60,6 +66,34 @@ impl Lookup {
                 unsupported: Some(prefix),
             },
         }
+    }
+
+    /// What `source` is asked: the symbol, but for Hyperliquid the whole text when its prefix
+    /// may be a builder's dex.
+    pub fn query_for(&self, source: DataSource) -> Cow<'_, str> {
+        match &self.unsupported {
+            Some(prefix) if source == DataSource::Hyperliquid => {
+                format!("{prefix}:{}", self.query).into()
+            }
+            _ => self.query.as_str().into(),
+        }
+    }
+
+    /// Whether `result` is a market of the builder's dex the prefix names, in any case.
+    pub fn names_dex_of(&self, result: &SearchResult) -> bool {
+        self.unsupported.as_deref().is_some_and(|prefix| {
+            result.source == DataSource::Hyperliquid
+                && result
+                    .full_symbol
+                    .split_once(':')
+                    .is_some_and(|(dex, _)| dex.eq_ignore_ascii_case(prefix))
+        })
+    }
+
+    /// The prefix to report as not understood, given what was found.
+    pub fn unread_prefix(&self, results: &[SearchResult]) -> Option<&str> {
+        let read = results.iter().any(|result| self.names_dex_of(result));
+        self.unsupported.as_deref().filter(|_| !read)
     }
 
     /// Whether the text has nothing to search for yet.
@@ -92,7 +126,7 @@ fn is_symbol(symbol: &str) -> bool {
     !symbol.is_empty() && !symbol.contains(char::is_whitespace)
 }
 
-/// A venue's name is one short word: letters and digits, like `KUCOIN` or `HKEX`.
+/// A venue's name is one short word: letters and digits, like `POLONIEX` or `HKEX`.
 fn looks_like_venue(prefix: &str) -> bool {
     (2..=MAX_PREFIX_CHARS).contains(&prefix.chars().count())
         && prefix
@@ -108,6 +142,8 @@ pub fn short_name(source: DataSource) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::service::keychain::api_keys::AlpacaCredentials;
+    use crate::service::keychain::shared_stores::SharedStores;
 
     fn of(text: &str, scope: Scope) -> Lookup {
         Lookup::of(text, scope, None)
@@ -127,10 +163,81 @@ mod tests {
         assert_eq!(lookup.query, "BTCUSDT");
         assert_eq!(lookup.venue, Some(DataSource::Binance));
         assert_eq!(lookup.unsupported, None);
-        let stock = of("NASDAQ:AAPL", Scope::Stocks);
+    }
+
+    #[test]
+    fn a_us_exchange_searches_alpaca_with_a_key_and_yahoo_without() {
+        let stores = SharedStores::take();
+        let stock = of("NYSE:BRK.B", Scope::Stocks);
         assert_eq!(
             (stock.query.as_str(), stock.venue),
-            ("AAPL", Some(DataSource::Alpaca))
+            ("BRK-B", Some(DataSource::Yahoo))
+        );
+        stores
+            .alpaca()
+            .save(&AlpacaCredentials {
+                key_id: "id".into(),
+                secret_key: "secret".into(),
+            })
+            .unwrap();
+        let stock = of("NYSE:BRK.B", Scope::Stocks);
+        assert_eq!(
+            (stock.query.as_str(), stock.venue),
+            ("BRK.B", Some(DataSource::Alpaca))
+        );
+    }
+
+    #[test]
+    fn tradingviews_exchange_for_the_market_caps_searches_them_where_they_are_listed() {
+        for (text, scope) in [
+            ("CRYPTOCAP:TOTAL", Scope::All),
+            ("cryptocap: btc.d", Scope::Indices),
+        ] {
+            let lookup = of(text, scope);
+            assert_eq!(lookup.venue, Some(DataSource::CryptoCap), "{text}");
+            assert_eq!(lookup.unsupported, None, "{text}");
+            assert!(lookup.outside(scope).is_none(), "{text}");
+        }
+        assert_eq!(of("CRYPTOCAP:TOTAL", Scope::All).query, "TOTAL");
+        // The crypto tab lists them, the stock tab does not.
+        assert_eq!(
+            of("CRYPTOCAP:TOTAL", Scope::Crypto).outside(Scope::Crypto),
+            None
+        );
+        assert_eq!(
+            of("CRYPTOCAP:TOTAL", Scope::Stocks).outside(Scope::Stocks),
+            Some(DataSource::CryptoCap)
+        );
+    }
+
+    #[test]
+    fn a_builders_market_keeps_its_own_colon_after_the_venue() {
+        let lookup = of("HYPERLIQUID:xyz:SP500", Scope::All);
+        assert_eq!(
+            (lookup.query.as_str(), lookup.venue),
+            ("xyz:SP500", Some(DataSource::Hyperliquid))
+        );
+    }
+
+    #[test]
+    fn a_prefix_nothing_serves_is_asked_whole_of_hyperliquid_alone() {
+        let lookup = Lookup::of("io:AAPL", Scope::All, Some(DataSource::Hyperliquid));
+        assert_eq!(lookup.query_for(DataSource::Hyperliquid), "IO:AAPL");
+        assert_eq!(lookup.query_for(DataSource::Alpaca), "AAPL");
+        let hit = |source, id: &str| SearchResult::new(source, id.to_owned(), id.to_owned());
+        let builder = hit(DataSource::Hyperliquid, "io:AAPL");
+        assert!(lookup.names_dex_of(&builder));
+        assert_eq!(lookup.unread_prefix(&[builder]), None);
+        for other in [
+            hit(DataSource::Hyperliquid, "xyz:AAPL"),
+            hit(DataSource::Alpaca, "AAPL"),
+        ] {
+            assert!(!lookup.names_dex_of(&other));
+            assert_eq!(lookup.unread_prefix(&[other]), Some("IO"));
+        }
+        assert_eq!(
+            of("btc", Scope::All).query_for(DataSource::Hyperliquid),
+            "btc"
         );
     }
 
@@ -143,15 +250,15 @@ mod tests {
 
     #[test]
     fn a_venue_nothing_serves_is_named_and_searched_everywhere() {
-        for prefix in ["kucoin", "BITGET", "HKEX", "SSE", "CME"] {
+        for prefix in ["poloniex", "BITFINEX", "HKEX", "SSE", "CME"] {
             let lookup = of(&format!("{prefix}:BTCUSDT"), Scope::All);
             assert_eq!(lookup.unsupported, Some(prefix.to_uppercase()));
             assert_eq!(lookup.query, "BTCUSDT");
             assert_eq!(lookup.venue, None);
         }
         // A venue picked in the pull-down does not narrow it: Binance's BTCUSDT must still show.
-        let chosen = Lookup::of("KUCOIN:BTCUSDT", Scope::All, Some(DataSource::Coinbase));
-        assert_eq!(chosen.unsupported, Some("KUCOIN".to_owned()));
+        let chosen = Lookup::of("POLONIEX:BTCUSDT", Scope::All, Some(DataSource::Coinbase));
+        assert_eq!(chosen.unsupported, Some("POLONIEX".to_owned()));
         assert_eq!(chosen.venue, None);
         assert_eq!(chosen.searched(Scope::All).len(), Scope::All.venues().len());
         // CoinMarketCap has indices, not markets to search.
@@ -164,7 +271,7 @@ mod tests {
     #[test]
     fn a_colon_in_a_phrase_is_not_a_venue() {
         for text in [
-            "KUCOIN:",
+            "POLONIEX:",
             "Fed: rate cut",
             "a:b",
             "really long name:x",
@@ -180,8 +287,11 @@ mod tests {
     fn predictions_and_watchlists_read_only_a_prefix_they_know() {
         let fed = of("Fed: cut", Scope::Predictions);
         assert_eq!((fed.query.as_str(), fed.unsupported), ("Fed: cut", None));
-        let okx = of("KUCOIN:BTC", Scope::Watchlists);
-        assert_eq!((okx.query.as_str(), okx.unsupported), ("KUCOIN:BTC", None));
+        let okx = of("POLONIEX:BTC", Scope::Watchlists);
+        assert_eq!(
+            (okx.query.as_str(), okx.unsupported),
+            ("POLONIEX:BTC", None)
+        );
         let known = of("kalshi:fed", Scope::Predictions);
         assert_eq!(
             (known.query.as_str(), known.venue),
@@ -230,17 +340,34 @@ mod tests {
                 "OKX",
                 "Kraken",
                 "Bybit",
+                "Bitget",
+                "KuCoin",
                 "Gate.io",
                 "MEXC",
+                "Bitvavo",
+                "Bitstamp",
+                "Hyperliquid",
+                "CRYPTOCAP",
                 "DEXScreener",
                 "CoinGecko",
-                "Alpaca"
+                "Alpaca",
+                "Yahoo Finance",
+                "Tiingo",
+                "Oanda",
+                "biquote"
             ]
         );
         assert_eq!(
             names(&of("coinbase:btc", Scope::All), Scope::All),
             ["Coinbase"]
         );
-        assert_eq!(names(&of("btc", Scope::Stocks), Scope::Stocks), ["Alpaca"]);
+        assert_eq!(
+            names(&of("btc", Scope::Stocks), Scope::Stocks),
+            ["Alpaca", "Yahoo Finance", "biquote"]
+        );
+        assert_eq!(
+            names(&of("eur", Scope::Forex), Scope::Forex),
+            ["Yahoo Finance", "Tiingo", "Oanda", "biquote"]
+        );
     }
 }

@@ -1,13 +1,14 @@
 //! The trades tape: the latest trades, newest first, a big one set heavier and tinted by who took.
 
 use super::ladder::taker_color;
-use super::{BookViewState, MARGIN, size_text, usd};
-use crate::i18n::tr;
-use crate::model::depth::{DepthSnapshot, Price, Trade};
-use crate::model::taker_flow::Taker;
+use super::{BookViewState, MARGIN, price_text, size_text};
+use crate::i18n::{tr, tr_c};
 use crate::ui::accessibility;
 use crate::ui::kit::{self, MEDIUM, REGULAR, SEMIBOLD, size};
+use crate::ui::market_flow::money;
 use crate::ui::theme;
+use degenview_market_core::depth::{DepthSnapshot, Price, Trade};
+use degenview_market_core::taker_flow::Taker;
 use eframe::egui::{self, Align2, Color32, Sense, Ui, pos2, vec2};
 
 const ROW_HEIGHT: f32 = 22.0;
@@ -16,7 +17,13 @@ const FONT: f32 = 12.0;
 const TIME_WIDTH: f32 = 62.0;
 const SIZE_WIDTH: f32 = 64.0;
 
-pub(super) fn show(ui: &mut Ui, state: &BookViewState, snapshot: &DepthSnapshot, height: f32) {
+pub(super) fn show(
+    ui: &mut Ui,
+    state: &BookViewState,
+    snapshot: &DepthSnapshot,
+    quote: Option<&str>,
+    height: f32,
+) {
     let width = ui.available_width();
     let (area, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     let mut tape = ui.new_child(
@@ -50,6 +57,7 @@ pub(super) fn show(ui: &mut Ui, state: &BookViewState, snapshot: &DepthSnapshot,
                         ui,
                         snapshot.tick,
                         &snapshot.tape.trades[index],
+                        quote,
                         state,
                         &columns,
                     );
@@ -90,8 +98,8 @@ impl Columns {
 /// Who took, as the tape writes it.
 fn taker_name(taker: Taker) -> &'static str {
     match taker {
-        Taker::Buy => tr!("Buy"),
-        Taker::Sell => tr!("Sell"),
+        Taker::Buy => tr_c!("side", "Buy"),
+        Taker::Sell => tr_c!("side", "Sell"),
     }
 }
 
@@ -129,7 +137,14 @@ fn header(ui: &mut Ui, columns: &Columns) {
     );
 }
 
-fn row(ui: &mut Ui, tick: Price, trade: &Trade, state: &BookViewState, columns: &Columns) {
+fn row(
+    ui: &mut Ui,
+    tick: Price,
+    trade: &Trade,
+    quote: Option<&str>,
+    state: &BookViewState,
+    columns: &Columns,
+) {
     let (rect, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::hover());
     if !ui.is_rect_visible(rect) {
@@ -160,7 +175,7 @@ fn row(ui: &mut Ui, tick: Price, trade: &Trade, state: &BookViewState, columns: 
     };
     let time = kit::time_text::clock_time_seconds(Some(trade.time_ms));
     let side = taker_name(trade.taker);
-    let price = trade.price.format(tick.decimals());
+    let price = price_text(trade.price, tick.decimals());
     put(
         &time,
         rect.left() + MARGIN,
@@ -189,7 +204,7 @@ fn row(ui: &mut Ui, tick: Price, trade: &Trade, state: &BookViewState, columns: 
         theme::text_primary(),
         weight,
     );
-    let (amount, worth) = (size_text(trade.size), usd(notional));
+    let (amount, worth) = (size_text(trade.size), money(notional, quote));
     let description = match trade.taker {
         Taker::Buy => tr!(
             "{time}: buy {amount} at {price}, {worth}",
@@ -206,6 +221,6 @@ fn row(ui: &mut Ui, tick: Price, trade: &Trade, state: &BookViewState, columns: 
             worth = worth
         ),
     };
-    accessibility::label_as(response, egui::WidgetType::Label, description.clone())
+    accessibility::label_as(response, egui::Role::Label, description.clone())
         .on_hover_text(description);
 }

@@ -7,22 +7,31 @@
 //! navigation pill, a replay pick) comes in through [`Overlays`] at the exact points the live
 //! chart draws it, so the live layering is unchanged.
 
+use super::events::Placed as PlacedEvent;
+use super::indicator_hit::{self, Meshes};
 use super::overlays::OverlayFrame;
+use super::scripts::shows_values;
 use super::*;
 use crate::i18n::tr;
+use crate::model::BuiltIn;
 use crate::model::chart::canvas::PaneHeights;
+use crate::model::labels;
+use crate::ui::chart::legend as legend_ui;
+use crate::ui::chart::time_tag;
 use crate::ui::pine::chart_render::{hover_targets_in_order, target_at};
+use degenview_market_core::market::bucket::Grid;
 
 /// A script's output, how it is ordered against the chart, and the instance it belongs to.
 pub(super) type Placed = (Arc<VisualOutput>, VisualOrder, u64);
 
-/// A script with its own pane may send some of its visuals to the main chart (`force_overlay`):
-/// they become an overlay output of their own, in the script's place.
+/// A script with a scale of its own (its pane, or `scale.none`) may send some of its visuals to
+/// the main chart (`force_overlay`): they become an output of their own on the price scale, in the
+/// script's place.
 pub(super) fn split_forced_overlays(placed: Vec<Placed>, line: bool) -> Vec<Placed> {
     placed
         .into_iter()
         .flat_map(|(output, order, id)| {
-            if !line && !output.overlay && output.has_forced_overlay() {
+            if !line && !output.on_price_scale() && output.has_forced_overlay() {
                 let (pane, forced) = output.split_forced_overlay();
                 vec![(Arc::new(pane), order, id), (Arc::new(forced), order, id)]
             } else {
@@ -39,6 +48,8 @@ pub(super) struct FrameData<'a> {
     pub line: bool,
     pub chart_type: ChartType,
     pub scale_mode: PriceScaleMode,
+    /// Whether prices grow downward on the price scale.
+    pub scale_inverted: bool,
     /// The market's candles (replay-cut).
     pub candles: &'a [Kline],
     /// What the chart draws: the constructed bars of a price-based type, else the candles.
@@ -46,6 +57,18 @@ pub(super) struct FrameData<'a> {
     pub constructed: Option<&'a ConstructedSeries>,
     pub outputs: &'a [Placed],
     pub indicators: &'a IndicatorConfig,
+    /// The scripts the legend names when not the card's own: a picture's, frozen or left out.
+    /// A picture has none still being set up.
+    pub scripts: Option<&'a [PineInstance]>,
+    /// What a frozen picture's scripts declared, by instance id. `None` asks the card.
+    pub frozen_declared: Option<&'a HashMap<u64, Arc<ScriptDeclaration>>>,
+    /// The time the forming bar has left, resolved once for the frame (a snapshot's is the one
+    /// it was taken with). `None` when there is nothing to promise.
+    pub countdown: Option<Countdown>,
+    /// The extended-hours price (a snapshot's is the one it was taken with).
+    pub extended: Option<ExtendedQuote>,
+    /// How late the market is published, for the "D" beside its price.
+    pub delay: Option<std::time::Duration>,
 }
 
 impl FrameData<'_> {
@@ -56,6 +79,8 @@ impl FrameData<'_> {
 
 /// Where a frame's parts go.
 pub(super) struct FrameLayout<'a> {
+    /// What the chart draws, all of it: a script pane's scale reads the bars in view.
+    pub bars: &'a [Kline],
     pub style: CanvasStyle,
     /// The whole card.
     pub full_rect: Rect,
@@ -74,6 +99,8 @@ pub(super) struct FrameLayout<'a> {
     pub maximized: Option<u64>,
     /// Whether the price chart has room to be drawn; if not only its time axis stays.
     pub main_visible: bool,
+    /// Where the market cuts its buckets: the date a bar of a day or longer is written as.
+    pub grid: Grid,
 }
 
 /// What only some frames show.
@@ -93,7 +120,18 @@ pub(super) struct PaneSlot<'a> {
     pub rect: Rect,
     pub collapsed: bool,
     pub maximized: bool,
-    pub name: &'a str,
+    /// The corner the pane's legend row takes, which the pane's buttons keep clear of.
+    pub legend: Rect,
+    /// Where the script's tables stand in the pane.
+    pub tables: &'a [Rect],
+}
+
+/// Where the frame wrote on the plot, which what is added last keeps clear of.
+pub(super) struct Written<'a> {
+    /// Where the scripts' tables stand.
+    pub tables: &'a [Rect],
+    /// How far down the status line and the legend reach.
+    pub readouts_bottom: f32,
 }
 
 /// What the live chart adds to a frame, in the places it adds it.
@@ -118,6 +156,11 @@ pub(super) trait Overlays {
     ) {
     }
 
+    /// The indicator legend, over the plot and the panes. A picture has it at rest.
+    fn legend(&mut self, painter: &egui::Painter, plan: &legend_ui::Plan, look: legend_ui::Look) {
+        legend_ui::paint(painter, plan, look);
+    }
+
     /// For each script pane, once its contents and axis edge are painted.
     fn pane(&mut self, _painter: &egui::Painter, _layout: &FrameLayout, _slot: &PaneSlot) {}
 
@@ -126,6 +169,14 @@ pub(super) trait Overlays {
     fn pointer(&self) -> Option<Pos2> {
         None
     }
+
+    /// A middle click that is for whichever indicator lies under it.
+    fn removal_click(&self) -> Option<Pos2> {
+        None
+    }
+
+    /// That indicator.
+    fn remove_indicator(&mut self, _key: IndicatorKey) {}
 
     /// The tooltip a script gave the label or table cell under the pointer.
     fn pine_tooltip(&mut self, _target: &HoverTarget) {}
@@ -137,28 +188,9 @@ pub(super) trait Overlays {
         _layout: &FrameLayout,
         _view: &View,
         _overlays: &OverlayFrame,
+        _events: &[PlacedEvent],
+        _written: Written,
     ) {
-    }
-}
-
-/// The title a script pane carries when its buttons are wanted: the buttons' own cue. A snapshot
-/// shows it as the idle chart does.
-pub(super) fn paint_pane_title(
-    painter: &egui::Painter,
-    layout: &FrameLayout,
-    slot: &PaneSlot,
-    hovered: bool,
-) {
-    let buttons_wanted =
-        layout.style.pane_buttons.wanted(hovered) || slot.collapsed || slot.maximized;
-    if buttons_wanted && buttons::pane_fits(slot.rect, layout.plot.right()) {
-        painter.text(
-            Pos2::new(slot.rect.left() + 8.0, slot.rect.top() + 6.0),
-            Align2::LEFT_TOP,
-            truncated(slot.name, 36),
-            FontId::proportional(11.0),
-            layout.style.text_color,
-        );
     }
 }
 
@@ -214,11 +246,14 @@ impl ChartCard {
         let maximized = self
             .maximized_pane
             .filter(|id| pane_specs.iter().any(|pane| pane.id == *id));
+        let time_axis_height = style.time_axis_height();
+        // What stays above a maximized pane: the header, drawn over the card's top, and the time
+        // axis under it.
         let heights = chart::canvas::split_panes(
             rect.height(),
             &pane_specs,
             maximized,
-            style.time_axis_height(),
+            top_inset + time_axis_height,
         );
         let pane_total: f32 = heights.panes.iter().sum();
         let pane_area_top = rect.max.y - pane_total;
@@ -236,41 +271,56 @@ impl ChartCard {
                 pane
             })
             .collect();
-        let time_axis_height = style.time_axis_height();
         let plot_bottom = (rect.max.y - time_axis_height).max(rect.min.y);
+        // Under a maximized pane the price chart has no height: what is above its time axis is
+        // the header's, and takes none of the price chart's input.
+        let plot_top = if heights.main_collapsed {
+            plot_bottom
+        } else {
+            rect.min.y
+        };
         // The axis is as wide as the widest label it holds. The scale does not depend on the
         // plot's width, so a plot of the final height and any width gives the labels' range.
         let axis_width = {
-            let provisional = Rect::from_min_max(rect.min, Pos2::new(rect.max.x, plot_bottom));
+            let provisional = Rect::from_min_max(
+                Pos2::new(rect.min.x, plot_top),
+                Pos2::new(rect.max.x, plot_bottom),
+            );
             let font = style.price_font();
-            let measure = |text: &str| {
-                price_text::PriceText::new(painter, text, font.clone(), style.text_color)
-                    .size()
-                    .x
+            // By the shape of the label, not its digits, so a price that ticks does not move
+            // the plot.
+            let measure_as = |text: &str, bold: bool| {
+                let text = price_text::widest_digits(painter, text, &font);
+                price_text::PriceText::weighted(
+                    painter,
+                    &text,
+                    font.clone(),
+                    style.text_color,
+                    bold,
+                )
+                .size()
+                .x
             };
+            let measure = |text: &str| measure_as(text, false);
             let mut widest = 0.0f32;
-            if let Some(view) = self.view(
+            if let Some(view) = self.view_with(
                 framing,
                 bars,
                 (provisional, top_inset),
-                scale_mode,
+                (scale_mode, data.scale_inverted),
                 chart_type,
             ) {
                 let scale = &view.scale;
-                let budget =
-                    chart::canvas::tick_budget(provisional.height(), style.price_tick_spacing());
-                let AxisTicks { prices, step } = scale.axis_ticks(budget);
-                let format = self.appearance.price_format();
-                for price in &prices {
-                    widest = widest.max(measure(&scale.tick_label(format, *price, step)));
+                let AxisTicks { prices, bold, step } = scale.axis_ticks(style.price_label_gap());
+                let format = self.price_format();
+                for (price, bold) in prices.iter().zip(&bold) {
+                    widest = widest.max(measure_as(&scale.tick_label(format, *price, step), *bold));
                 }
-                // The tags: the range's ends bound the crosshair's price, and the last closes
-                // sit in the range or off it, but are written in full wherever they are.
-                let tagged = [scale.minimum, scale.maximum]
-                    .into_iter()
-                    .chain(bars.last().map(|bar| bar.close))
-                    .chain(candles.last().map(|bar| bar.close));
-                for price in tagged {
+                // The tags that stay: the last closes, in the range or off it, written in full
+                // wherever they are. What follows the pointer takes the room it needs when it
+                // is drawn (`price_text::axis_tag`).
+                let tagged = bars.last().into_iter().chain(candles.last());
+                for price in tagged.map(|bar| bar.close) {
                     widest = widest.max(measure(&scale.tag_label(format, price)));
                 }
                 // And the last values of the lines compared on this scale, which read as a price
@@ -278,25 +328,43 @@ impl ChartCard {
                 for text in self.overlay_tag_texts(bars, &view, chart_type) {
                     widest = widest.max(measure(&text));
                 }
-                let shown = view.end - view.start;
                 for (pane_rect, (_, pine)) in pane_rects.iter().zip(&pane_outputs) {
                     let height = (pane_rect.height() - 16.0).max(0.0);
-                    for (_, label) in pane_labels(pine, shown, height, style) {
-                        widest = widest.max(measure(&label));
+                    for (_, label, bold) in pane_labels(
+                        pine,
+                        view.visible,
+                        &bars[view.start..view.end],
+                        height,
+                        view.slot_width,
+                        style,
+                    ) {
+                        widest = widest.max(measure_as(&label, bold));
                     }
                 }
             }
+            // A stock's corner holds the session button beside the scale's.
+            let corner = self
+                .session_button(data.symbol, data.source)
+                .map_or(0.0, |button| {
+                    session_menu::width(painter, &button) + session_menu::BESIDE
+                });
             chart::canvas::axis_width(
                 widest,
-                style.min_axis_width(PRICE_AXIS_WIDTH),
+                style.min_axis_width(PRICE_AXIS_WIDTH).max(corner),
                 148.0 * (style.price_size / 10.0).max(1.0),
             )
         };
-        let plot = Rect::from_min_max(rect.min, Pos2::new(rect.max.x - axis_width, plot_bottom));
-        // A pane maximized over the chart, or a card too short to plot in, leaves the price
-        // chart nothing to draw: only its time axis stays.
-        let main_visible = plot.height() >= MIN_PLOT_HEIGHT;
+        let plot = Rect::from_min_max(
+            Pos2::new(rect.min.x, plot_top),
+            Pos2::new(rect.max.x - axis_width, plot_bottom),
+        );
+        // A pane maximized over the chart, a card too short to plot in, or one narrower than
+        // its price axis (the plot is then inside out, and clamping into it panics) leaves the
+        // price chart nothing to draw or to take input: only its time axis (under the header,
+        // for a maximized pane) stays.
+        let main_visible = plot.height() >= MIN_PLOT_HEIGHT && plot.width() > 0.0;
         FrameLayout {
+            bars,
             style: *style,
             full_rect,
             rect,
@@ -310,6 +378,7 @@ impl ChartCard {
             bar_color_outputs,
             maximized,
             main_visible,
+            grid: self.grid(data.symbol, data.source),
         }
     }
 
@@ -331,6 +400,7 @@ impl ChartCard {
         let (style, plot, rect, full_rect) =
             (&layout.style, layout.plot, layout.rect, layout.full_rect);
         let main_visible = layout.main_visible;
+        let colors = self.bar_colors(chart_type);
         let main_painter = if main_visible {
             painter.clone()
         } else {
@@ -340,18 +410,52 @@ impl ChartCard {
         let previous_close = view.start.checked_sub(1).map(|index| bars[index].close);
         let shown = &bars[view.start..view.end];
         let shown_synthetic = synthetic_bars.map(|all| &all[view.start..view.end]);
-        let (scale, slot_width, lead) = (&view.scale, view.slot_width, view.lead);
-        let x_for =
-            |index: usize| plot.left() + slot_width * (index as f32 + 0.5) + slot_width * lead;
-        let x_for_index =
-            |index: i64| plot.left() + slot_width * (index as f32 + 0.5) + slot_width * lead;
-        let y_for = |price: f64| scale.y(price);
+        let (scale, slot_width) = (&view.scale, view.slot_width);
+        let slots = view.slots(plot);
+        // Both count from the first bar shown.
+        let at = |index: i64| view.start as f64 + index as f64;
+        let x_for = |index: usize| slots.centre(at(index as i64));
+        let x_for_index = |index: i64| slots.centre(at(index));
+        let width_for = |index: usize| slots.width_of(at(index as i64));
+        let width_for_index = |index: i64| slots.width_of(at(index));
         // Bars lying after the last one shown: the scripts' series are indexed from the end.
         let tail = bars.len() - view.end;
+        // An overlay on `scale.none` maps its values on a hidden scale of its own; every other
+        // overlay reads the price scale.
+        let own_scales: Vec<Option<PriceScale>> = layout
+            .overlay_outputs
+            .iter()
+            .map(|(pine, _)| {
+                pine.scale_none.then(|| {
+                    own_scale(
+                        pine,
+                        view.visible,
+                        self.appearance.canvas.margins,
+                        scale,
+                        view.slot_width,
+                    )
+                })
+            })
+            .collect();
+        let y_fors: Vec<_> = own_scales
+            .iter()
+            .map(|own| {
+                let scale = own.as_ref().unwrap_or(scale);
+                move |price: f64| scale.y(price)
+            })
+            .collect();
+        let price_y = |price: f64| scale.y(price);
+        let margins = self.appearance.canvas.margins.sanitized();
+        let of_scale = |percent: u8| scale.height * f32::from(percent) / 100.0;
+        let margin_lines = egui::Rangef::new(
+            scale.top + of_scale(margins.top),
+            scale.top + scale.height - of_scale(margins.bottom),
+        );
         let pine_layers: Vec<(PineLayer, bool)> = layout
             .overlay_outputs
             .iter()
-            .map(|(pine, order)| {
+            .zip(&y_fors)
+            .map(|((pine, order), y_for)| {
                 (
                     PineLayer {
                         pine,
@@ -359,32 +463,39 @@ impl ChartCard {
                         tail,
                         in_pane: false,
                         plot,
+                        margins: margin_lines,
                         slot_width,
                         x_for_index: &x_for_index,
-                        y_for: &y_for,
+                        width_for: &width_for_index,
+                        y_for,
+                        price_y: &price_y,
+                        inverted: scale.inverted,
                     },
                     order.behind(pine.behind_chart),
                 )
             })
             .collect();
 
-        // Every time label is as wide: the same eleven (fourteen with seconds) monospaced
-        // characters.
-        let label_width = painter
-            .layout_no_wrap(
-                if self.shows_seconds() {
-                    "00-00 00:00:00"
-                } else {
-                    "00-00 00:00"
-                }
-                .to_owned(),
-                style.time_font(),
-                style.text_color,
+        // The time labels, and the vertical grid that stands on them.
+        let grid = self.grid(data.symbol, data.source);
+        let calendar = self.bar_calendar(data.chart_type, (data.symbol, data.source));
+        let time_labels = self.time_labels(painter, style, bars, view, plot, calendar, grid);
+        let tick_xs: Vec<f32> = time_labels.iter().map(|label| x_for(label.index)).collect();
+        let areas: Vec<Rect> = main_visible
+            .then_some(plot)
+            .into_iter()
+            .chain(
+                layout
+                    .pane_rects
+                    .iter()
+                    .map(|pane| Rect::from_x_y_ranges(plot.x_range(), pane.y_range())),
             )
-            .size()
-            .x;
-        let ticks = chart::canvas::time_ticks(view.start, shown.len(), slot_width, label_width);
-        let tick_xs: Vec<f32> = ticks.iter().map(|index| x_for(*index)).collect();
+            .collect();
+        let column = |index: usize| {
+            let half = width_for(index) / 2.0;
+            (x_for(index) - half, x_for(index) + half)
+        };
+        self.paint_session_shade(painter, &areas, shown, &column);
         self.draw_grid(&main_painter, plot, rect, scale, style, &tick_xs);
         canvas::paint_scale_lines(
             painter,
@@ -405,9 +516,9 @@ impl ChartCard {
                 Some(timeframe) => tr!(
                     "{timeframe} · {source}",
                     timeframe = timeframe.label(),
-                    source = data.source.chart_feed_label(timeframe)
+                    source = labels::chart_feed(data.source, data.symbol, timeframe, self.session)
                 ),
-                None => data.source.display_name().to_owned(),
+                None => data.source.name_beside(data.symbol).to_owned(),
             };
             if decor.replay_active {
                 subtitle = tr!("{subtitle} · Replay", subtitle = subtitle);
@@ -438,7 +549,7 @@ impl ChartCard {
         );
         self.paint_overlay_lines(&clipped, &overlay_frame, view, &x_for);
         if line && self.series.is_empty() {
-            self.draw_line(&clipped, shown, &x_for, scale);
+            self.draw_line(&clipped, shown, &x_for, scale, colors);
         } else if line {
             self.draw_series(&clipped, plot, shown, &x_for, scale);
         } else {
@@ -460,20 +571,33 @@ impl ChartCard {
                 box_size: data.constructed.and_then(|built| built.series.size),
                 previous_close,
                 slot_width,
+                width_for: &width_for,
                 x_for: &x_for,
                 scale,
                 palette: Palette::new(self.appearance.bullish, self.appearance.bearish),
                 style: &self.appearance.style,
                 chart_type,
                 recolor: bar_color,
-                price_format: self.appearance.price_format(),
+                price_format: self.price_format(),
             });
         }
 
         let drawn_indicators = data.indicators.drawn();
-        let series = IndicatorSeries::compute(bars, view.start, shown.len(), &drawn_indicators);
+        // Over every bar: the legend reads one that may be panned out of view.
+        let all_series = self
+            .indicator_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .series(bars, &drawn_indicators);
+        let series = all_series.window(view.start, view.start + shown.len());
         if !line && drawn_indicators.show_volume {
-            self.draw_volume(&clipped, plot, &x_for, slot_width, shown);
+            self.draw_volume(
+                &clipped,
+                plot,
+                &x_for,
+                &width_for,
+                VolumeBars::new(shown, previous_close, colors, &drawn_indicators),
+            );
         }
         if drawn_indicators.show_ema {
             self.draw_ema(&clipped, &x_for, scale, &series.ema);
@@ -482,7 +606,15 @@ impl ChartCard {
             self.draw_bollinger(&clipped, &x_for, scale, bands);
         }
         if !series.trend_flips.is_empty() {
-            self.draw_trend_flips(&clipped, plot, &x_for, scale, shown, &series.trend_flips);
+            self.draw_trend_flips(
+                &clipped,
+                plot,
+                &x_for,
+                scale,
+                shown,
+                &series.trend_flips,
+                colors,
+            );
         }
         for (pine_layer, behind) in &pine_layers {
             if *behind {
@@ -492,12 +624,105 @@ impl ChartCard {
             }
         }
 
-        let projection = view.projection(plot, bars, self.appearance.price_format(), painter.ctx());
-        layer.paint(&clipped, &projection, drawing);
-        overlays.after_drawings(layer, &projection, drawing, layout);
-        for (pine_layer, _) in &pine_layers {
-            pine_layer.draw_tables(&clipped);
+        let removal_click = overlays.removal_click();
+        if let Some(at) = removal_click.filter(|at| main_visible && plot.contains(*at)) {
+            // In the order painted above, so the last one found is the one on top.
+            let mut found = None;
+            let mut look = |key, meshes, paint: &dyn Fn(&egui::Painter)| {
+                if indicator_hit::covers(&clipped, at, meshes, paint) {
+                    found = Some(key);
+                }
+            };
+            let instance_of = |layer: &PineLayer| {
+                data.outputs
+                    .iter()
+                    .find(|(output, _, _)| std::ptr::eq(&**output, layer.pine))
+                    .map(|(_, _, id)| *id)
+                    .filter(|id| *id != PREVIEW_INSTANCE)
+            };
+            for (pine_layer, behind) in &pine_layers {
+                if *behind && let Some(id) = instance_of(pine_layer) {
+                    look(IndicatorKey::Script(id), Meshes::Targets, &|painter| {
+                        pine_layer.draw_targets(painter);
+                    });
+                }
+            }
+            let built_in = IndicatorKey::BuiltIn;
+            if !line && drawn_indicators.show_volume {
+                look(built_in(BuiltIn::Volume), Meshes::Ignored, &|painter| {
+                    self.draw_volume(
+                        painter,
+                        plot,
+                        &x_for,
+                        &width_for,
+                        VolumeBars::new(shown, previous_close, colors, &drawn_indicators),
+                    );
+                });
+            }
+            if drawn_indicators.show_ema {
+                look(built_in(BuiltIn::Ema), Meshes::Ignored, &|painter| {
+                    self.draw_ema(painter, &x_for, scale, &series.ema);
+                });
+            }
+            if let Some(bands) = &series.bollinger {
+                look(built_in(BuiltIn::Bollinger), Meshes::Ignored, &|painter| {
+                    self.draw_bollinger(painter, &x_for, scale, bands);
+                });
+            }
+            if !series.trend_flips.is_empty() {
+                look(built_in(BuiltIn::TrendFlips), Meshes::Ignored, &|painter| {
+                    self.draw_trend_flips(
+                        painter,
+                        plot,
+                        &x_for,
+                        scale,
+                        shown,
+                        &series.trend_flips,
+                        colors,
+                    );
+                });
+            }
+            for (pine_layer, behind) in &pine_layers {
+                if let Some(id) = instance_of(pine_layer) {
+                    look(IndicatorKey::Script(id), Meshes::Targets, &|painter| {
+                        if !*behind {
+                            pine_layer.draw_targets(painter);
+                        }
+                        pine_layer.draw_trades_in_front(painter);
+                    });
+                }
+            }
+            if let Some(key) = found {
+                overlays.remove_indicator(key);
+            }
         }
+
+        let format = self.price_format();
+        let mut projection =
+            view.projection(plot, bars, data.candles, format, calendar, painter.ctx());
+        // The header covers the plot's top and the values line stands under it, both painted
+        // over the drawings.
+        let values_line = style.ohlc_readout && main_visible && !bars.is_empty();
+        if values_line {
+            projection.header_bottom += values_line::LINE_HEIGHT;
+        }
+        if !decor.replay_active && !data.chart_type.is_synthetic() {
+            projection.fixed_profile_history = self.fixed_profile_history.as_deref();
+        }
+        // A plot with no room can be inside out, which the drawings' geometry is not made for.
+        let event_markers = if main_visible {
+            layer.paint(&clipped, &projection, drawing);
+            let event_markers = self.event_markers(data, view, plot);
+            Self::paint_event_markers(&clipped, &event_markers, style.fill.foot());
+            event_markers
+        } else {
+            Vec::new()
+        };
+        overlays.after_drawings(layer, &projection, drawing, layout);
+        let tables: Vec<Rect> = pine_layers
+            .iter()
+            .flat_map(|(pine_layer, _)| pine_layer.draw_tables(&clipped))
+            .collect();
         overlays.after_tables(&main_painter, data, layout, view);
         // Script tooltips: only looked for while the pointer is over the plot.
         let pointer = overlays.pointer();
@@ -508,16 +733,23 @@ impl ChartCard {
                 target_at(&targets, pointer).cloned()
             });
 
-        self.draw_last_price(
+        let last_price_tag = self.draw_last_price(
             &main_painter,
             plot,
             rect,
             scale,
             candles,
             shown_synthetic.and_then(|_| bars.last()),
+            data.countdown.filter(|_| style.bar_countdown),
             style,
+            colors,
         );
-        let main_tag_y = candles.last().map(|last| scale.y(last.close));
+        let session_tag = self.draw_extended_line(&main_painter, plot, scale, data.extended);
+        // The band of a late market's price, which its "D" stands beside.
+        let delayed_tag = last_price_tag.filter(|_| data.delay.is_some());
+        if let (Some(tag), Some(last)) = (delayed_tag, candles.last()) {
+            Self::paint_delay_chip(&main_painter, tag, scale.y(last.close), style);
+        }
         self.paint_overlay_tags(
             &main_painter,
             &clipped,
@@ -526,12 +758,50 @@ impl ChartCard {
             &overlay_frame,
             view,
             style,
-            main_tag_y,
+            last_price_tag,
+            session_tag,
+            delayed_tag,
         );
-        self.draw_time_axis(painter, rect, shown, &ticks, &x_for, plot.right(), style);
+        self.draw_time_axis(painter, rect, &time_labels, &x_for, plot.right(), style);
         // The tags of the lines at a price or a time sit on the axes, which the drawings'
         // clipped painter cannot reach.
-        layer.paint_tags(&main_painter, rect, plot, &projection, style);
+        if main_visible {
+            let format = moment_format::active();
+            let time_text = |time_ms| time_tag::text(time_ms, self.timeframe, grid, format);
+            layer.paint_tags(&main_painter, rect, plot, &projection, style, &time_text);
+        }
+        // The bar under the crosshair, or else the last one: what the values line and the legend
+        // name.
+        let named_bar = decor
+            .crosshair
+            .filter(|_| self.cursor.caps().readout)
+            .and_then(|crosshair| {
+                self.crosshair_bar(
+                    Some(crosshair),
+                    decor.chart_id,
+                    (data.symbol, data.source),
+                    plot,
+                    view,
+                    bars,
+                )
+            })
+            .or_else(|| bars.len().checked_sub(1));
+        // The header covers the plot's top, so the status line and the legend start under it.
+        let below_header = Rect::from_min_max(
+            Pos2::new(
+                plot.left(),
+                (plot.top() + layout.top_inset).min(plot.bottom()),
+            ),
+            plot.max,
+        );
+        let legend_top = below_header.top()
+            + if values_line {
+                values_line::LINE_HEIGHT
+            } else {
+                0.0
+            };
+        let mut legend = self.legend_plan(data, layout, named_bar, &all_series, legend_top);
+        let legend_look = self.legend_look(data, style);
         for (index, (pane_rect, (id, pine))) in layout
             .pane_rects
             .iter()
@@ -551,21 +821,38 @@ impl ChartCard {
                     );
                 }
             }
-            if !collapsed {
-                let pane_tooltip = draw_script_pane(
+            // A strip (folded, or squeezed beside a maximized pane) has no room for a chart. A
+            // script that still waits for its inputs has drawn nothing: not even a scale.
+            let mut pane_tables = Vec::new();
+            // Asked of the frame's own scripts: a picture's are frozen, whatever the live
+            // ones have done since, and it has none waiting.
+            let hidden = data
+                .scripts
+                .unwrap_or(&self.instances)
+                .iter()
+                .any(|script| script.id == *id && !script.visible);
+            let waiting = data.scripts.is_none() && self.pending_script(*id).is_some();
+            if shows_values(*pane_rect) && !hidden && !waiting {
+                let drawn = draw_script_pane(
                     painter,
                     *pane_rect,
                     plot,
                     pine,
                     shown,
-                    tail,
+                    view.visible,
                     slot_width,
                     &x_for_index,
+                    &width_for_index,
                     style,
                     &tick_xs,
                     pointer,
+                    removal_click,
                 );
-                tooltip = tooltip.or(pane_tooltip);
+                if drawn.removal_hit && *id != PREVIEW_INSTANCE {
+                    overlays.remove_indicator(IndicatorKey::Script(*id));
+                }
+                tooltip = tooltip.or(drawn.tooltip);
+                pane_tables = drawn.tables;
             }
             // The price axis' edge runs on through the pane.
             canvas::vertical(
@@ -575,11 +862,13 @@ impl ChartCard {
                 canvas::solid(style.scale_line),
             );
             if *id != PREVIEW_INSTANCE {
-                let name = self
-                    .instances
+                let reach = legend
+                    .stacks
                     .iter()
-                    .find(|instance| instance.id == *id)
-                    .map_or("", |instance| instance.name.as_str());
+                    .find(|stack| stack.pane == Some(*id))
+                    .map_or(Rect::NOTHING, |stack| {
+                        legend_ui::row_reach(painter, stack, legend_look)
+                    });
                 overlays.pane(
                     painter,
                     layout,
@@ -590,7 +879,8 @@ impl ChartCard {
                         rect: *pane_rect,
                         collapsed,
                         maximized,
-                        name,
+                        legend: reach,
+                        tables: &pane_tables,
                     },
                 );
             }
@@ -609,6 +899,7 @@ impl ChartCard {
                 &layout.pane_rects,
                 style,
                 main_visible,
+                grid,
             );
         }
         if decor.time_lock {
@@ -630,57 +921,143 @@ impl ChartCard {
                 &layout.pane_rects,
                 style,
                 main_visible,
+                grid,
             );
         }
-        if let Some((crosshair, x)) = decor.crosshair.and_then(|crosshair| {
-            let slots = view.geometry(plot, bars.len()).slots();
-            self.crosshair_column(crosshair, decor.chart_id, data.source, plot, slots, bars)
+        let show_volume = self.has_volume(data.source);
+        let info = CrosshairBars {
+            calendar,
+            chart_type,
+            synthetic: shown_synthetic,
+            previous_close,
+            source_candles: candles,
+            pine: pine_layers
+                .iter()
+                .map(|(pine_layer, _)| pine_layer.pine)
+                .collect(),
+            shown_len: shown.len(),
+            tail,
+            overlays: (&overlay_frame, view),
+            grid,
+            indicators: &series,
+            indicator_config: &drawn_indicators,
+            pane_pine: layout
+                .pane_outputs
+                .iter()
+                .map(|(_, output)| &***output)
+                .collect(),
+        };
+        let hovered_slot = decor
+            .crosshair
+            .and_then(|crosshair| {
+                let slots = view.geometry(plot, bars.len()).slots();
+                self.crosshair_column(
+                    crosshair,
+                    decor.chart_id,
+                    (data.symbol, data.source),
+                    plot,
+                    slots,
+                    bars,
+                )
                 .map(|x| (crosshair, x))
-        }) {
-            self.draw_crosshair(
-                painter,
-                plot,
-                rect,
-                &layout.pane_rects,
-                crosshair,
-                decor.chart_id,
-                x,
-                scale,
-                shown,
-                slot_width,
-                lead,
-                data.source.provides_volume(),
+            })
+            .and_then(|(crosshair, x)| {
+                self.draw_crosshair(
+                    painter,
+                    plot,
+                    rect,
+                    &layout.pane_rects,
+                    &layout.pane_outputs,
+                    view.visible,
+                    crosshair,
+                    decor.chart_id,
+                    x,
+                    scale,
+                    shown,
+                    slot_width,
+                    &slots,
+                    view.start,
+                    style,
+                    main_visible,
+                    &info,
+                )
+                .map(|index| (crosshair, index))
+            });
+
+        // The line says the volume only while no legend row does.
+        let volume_listed = !legend.collapsed
+            && legend.stacks.iter().any(|stack| {
+                stack.rows.iter().any(|row| {
+                    row.key == IndicatorKey::BuiltIn(BuiltIn::Volume) && !row.values.is_empty()
+                })
+            });
+        let mut status_bottom = below_header.top() - 4.0;
+        if let Some(index) = named_bar.filter(|_| values_line) {
+            // All the bars, so the last one can be named while it is panned out of view.
+            let whole = CrosshairBars {
+                synthetic: synthetic_bars,
+                previous_close: None,
+                shown_len: bars.len(),
+                tail: 0,
+                ..info.clone()
+            };
+            let previous = index.checked_sub(1).map(|before| bars[before].close);
+            let bottom = self.paint_values_line(
+                &main_painter,
+                below_header,
                 style,
-                main_visible,
-                &CrosshairBars {
-                    chart_type,
-                    synthetic: shown_synthetic,
-                    previous_close,
-                    source_candles: candles,
-                    pine: pine_layers
-                        .iter()
-                        .map(|(pine_layer, _)| pine_layer.pine)
-                        .collect(),
-                    shown_len: shown.len(),
-                    tail,
-                    overlays: (&overlay_frame, view),
-                    indicators: &series,
-                    indicator_config: &drawn_indicators,
-                    pane_pine: layout
-                        .pane_outputs
-                        .iter()
-                        .map(|(_, output)| &***output)
-                        .collect(),
-                },
+                &whole,
+                (index, &bars[index], previous),
+                show_volume && !volume_listed,
             );
+            status_bottom = status_bottom.max(bottom);
+        }
+        legend.stacks.retain(|stack| !stack.rows.is_empty());
+        overlays.legend(painter, &legend, legend_look);
+        status_bottom = status_bottom.max(legend_ui::bottom(&legend));
+        if let Some((crosshair, index)) = hovered_slot {
+            overlay_card::remember(painter.ctx(), decor.chart_id, index, status_bottom);
+            if self.shows_values_tooltip()
+                && crosshair.owner_id == decor.chart_id
+                && !crosshair.frozen
+            {
+                let previous = match index.checked_sub(1) {
+                    Some(before) => Some(shown[before].close),
+                    None => info.previous_close,
+                };
+                self.draw_values_tooltip(
+                    painter,
+                    plot,
+                    &info,
+                    (index, &shown[index], previous),
+                    show_volume,
+                );
+            }
         }
 
-        if let Some(crosshair) = decor.crosshair.filter(|_| main_visible) {
-            self.paint_dot(painter, plot, decor.chart_id, crosshair);
+        if let Some(crosshair) = decor.crosshair {
+            let plot_area = main_visible.then_some(plot);
+            let areas = plot_area.into_iter().chain(
+                layout
+                    .pane_rects
+                    .iter()
+                    .map(|pane| Rect::from_x_y_ranges(plot.x_range(), pane.y_range())),
+            );
+            self.paint_dot(painter, areas, decor.chart_id, crosshair);
         }
 
         if main_visible {
-            overlays.finish(data, layout, view, &overlay_frame);
+            overlays.finish(
+                data,
+                layout,
+                view,
+                &overlay_frame,
+                &event_markers,
+                Written {
+                    tables: &tables,
+                    readouts_bottom: status_bottom,
+                },
+            );
         }
     }
 }

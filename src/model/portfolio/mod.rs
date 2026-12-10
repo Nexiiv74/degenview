@@ -7,15 +7,20 @@ pub mod card;
 pub mod csv;
 pub mod editor;
 pub mod format;
+pub mod gaps;
 pub mod history;
 pub mod ledger;
 pub mod statistics;
 
+use crate::i18n::tr;
+use degenview_market_core::InstrumentId;
+use degenview_market_core::exchange::Market;
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::DataSource;
+use degenview_market_core::DataSource;
+use gaps::UnpricedHistory;
 
 /// The currency a portfolio or transaction is denominated in.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
@@ -139,6 +144,15 @@ pub struct PortfolioAsset {
 const NAME_SEPARATOR: &str = " — ";
 
 impl PortfolioAsset {
+    /// The symbol a data source understands: the key minus its `source:` prefix.
+    pub fn market_symbol(&self) -> &str {
+        self.key
+            .split_once(':')
+            .map(|(_, symbol)| symbol)
+            .filter(|symbol| !symbol.is_empty())
+            .unwrap_or(&self.symbol)
+    }
+
     /// The ticker alone, without trading pair or company name: `BTC/USDT` → `BTC`.
     pub fn display_ticker(&self) -> String {
         let label = self
@@ -155,6 +169,16 @@ impl PortfolioAsset {
         let name = self.symbol.split(NAME_SEPARATOR).nth(1)?.trim();
         if name.is_empty() { None } else { Some(name) }
     }
+}
+
+/// Whether a portfolio can hold the market `symbol` names on `source`: a perpetual is a contract,
+/// an index a number, a future or a currency pair a rate to trade and an option a right on a hundred
+/// shares that expires, none an asset to own.
+pub fn holdable(source: DataSource, symbol: &str) -> bool {
+    InstrumentId::new(source, symbol).market() == Market::Spot
+        && source.index(symbol).is_none()
+        && source.contract(symbol).is_none()
+        && source.option(symbol).is_none()
 }
 
 /// How a portfolio sorts its holdings table.
@@ -302,6 +326,9 @@ pub struct PortfolioLedgerSnapshot {
     pub selected_portfolio_id: Option<u64>,
     #[serde(default)]
     pub invalidated_after: HashMap<u64, i64>,
+    /// Portfolios whose stored history leaves out an asset it could not price.
+    #[serde(default)]
+    pub unpriced_history: HashMap<u64, UnpricedHistory>,
 }
 
 /// A market price for one asset, fetched live.
@@ -333,6 +360,8 @@ pub enum PortfolioError {
     InvalidPrice,
     /// A transaction with no asset to trade.
     InvalidAsset,
+    /// A market that is no asset (see [`holdable`]).
+    NotHoldable,
 }
 
 impl PortfolioError {
@@ -355,6 +384,7 @@ impl PortfolioError {
             }
             Self::InvalidPrice => "The price cannot be negative.".to_owned(),
             Self::InvalidAsset => "The transaction has no asset.".to_owned(),
+            Self::NotHoldable => tr!("This market can't be held in a portfolio.").to_owned(),
         }
     }
 }
@@ -403,6 +433,12 @@ pub fn unique_copy_name(base: &str, existing: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_option_is_not_an_asset_a_portfolio_holds() {
+        assert!(holdable(DataSource::Yahoo, "AAPL"));
+        assert!(!holdable(DataSource::Yahoo, "AAPL261218C00200000"));
+    }
 
     #[test]
     fn copies_get_a_free_name_that_fits() {

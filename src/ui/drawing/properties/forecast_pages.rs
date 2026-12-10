@@ -5,10 +5,11 @@
 //! Every control here is one the drawing honours: nothing is offered that the painter or the
 //! arithmetic ignores.
 
-use super::rows::{Page, color_card, color_well, toggle_row};
+use super::rows::{Page, color_card, color_well, dash_card, toggle_row};
 use super::{DrawingProperties, Icon, Id, Ui, card, number_field, picker_row};
-use crate::i18n::{tr, tr_n};
-use crate::model::chart::kind::PriceSource;
+use crate::i18n::{tr, tr_c, tr_n};
+use crate::model::chart::kind::{LineDash, PriceSource};
+use crate::model::drawings::style::MAX_STROKE_WIDTH;
 use crate::model::forecast::style::{
     MAX_ACCOUNT, MAX_BAND_MULTIPLIER, MAX_QTY_PRECISION, MAX_ROW_TICKS, ProfileVolume, RowsLayout,
 };
@@ -30,8 +31,25 @@ fn number_card(
     decimals: usize,
 ) -> Option<f64> {
     card::card(ui, icon, title, hint, |ui| {
-        number_field(ui, Id::new(id), value, step, range, decimals)
+        number_field(ui, Id::unique(id), value, step, range, decimals)
     })
+}
+
+fn profile_stroke(ui: &mut Ui, id: &'static str, width: &mut f32, dash: &mut LineDash) {
+    if let Some(value) = number_card(
+        ui,
+        Icon::Sliders,
+        tr!("Thickness"),
+        None,
+        id,
+        f64::from(*width),
+        0.5,
+        0.5..=f64::from(MAX_STROKE_WIDTH),
+        1,
+    ) {
+        *width = value as f32;
+    }
+    dash_card(ui, tr!("Line style"), dash);
 }
 
 impl DrawingProperties {
@@ -236,7 +254,7 @@ impl DrawingProperties {
         let mut page = Page::new(true);
         page.section(
             ui,
-            tr!("Bars"),
+            tr_c!("number of bars", "Bars"),
             Some(tr!(
                 "A copy kept in the drawing: later changes to the chart do not move it."
             )),
@@ -468,7 +486,7 @@ impl DrawingProperties {
                     ui,
                     Icon::Hash,
                     tr!("Row size"),
-                    Some(tr!("How many rows the range is cut into.")),
+                    Some(tr!("Target number of rows.")),
                     "profile-rows",
                     f64::from(options.rows),
                     1.0,
@@ -483,9 +501,7 @@ impl DrawingProperties {
                     ui,
                     Icon::Hash,
                     tr!("Row size"),
-                    Some(tr!(
-                        "Each row's height, in steps of the chart's last printed price place."
-                    )),
+                    Some(tr!("Each row's height in price ticks.")),
                     "profile-ticks",
                     f64::from(options.ticks),
                     1.0,
@@ -523,6 +539,16 @@ impl DrawingProperties {
         ) {
             options.value_area = value as f32;
         }
+        if style != before {
+            self.set_style(style);
+        }
+    }
+
+    pub(super) fn profile_style_page(&mut self, ui: &mut Ui) {
+        let mut style = self.style();
+        let before = style;
+        let options = &mut style.profile;
+        let mut page = Page::new(true);
         page.section(ui, tr!("Look"), None);
         if let Some(value) = number_card(
             ui,
@@ -546,6 +572,52 @@ impl DrawingProperties {
             &placements,
             &mut options.right,
         );
+        page.section(ui, tr!("Inside value area"), None);
+        color_card(ui, Icon::Palette, tr!("Up volume"), None, &mut options.up);
+        color_card(
+            ui,
+            Icon::Palette,
+            tr!("Down volume"),
+            None,
+            &mut options.down,
+        );
+        page.section(ui, tr!("Outside value area"), None);
+        color_card(
+            ui,
+            Icon::Palette,
+            tr!("Up volume"),
+            None,
+            &mut options.outside_up,
+        );
+        color_card(
+            ui,
+            Icon::Palette,
+            tr!("Down volume"),
+            None,
+            &mut options.outside_down,
+        );
+        page.section(ui, tr!("Value area lines"), None);
+        toggle_row(
+            ui,
+            Icon::Eye,
+            tr!("Value area high and low"),
+            "",
+            &mut options.value_area_lines,
+        );
+        color_card(
+            ui,
+            Icon::Palette,
+            tr!("Line color"),
+            None,
+            &mut options.value_area_color,
+        );
+        profile_stroke(
+            ui,
+            "profile-value-area-width",
+            &mut options.value_area_width,
+            &mut options.value_area_dash,
+        );
+        page.section(ui, tr!("Point of control"), None);
         toggle_row(
             ui,
             Icon::Eye,
@@ -555,40 +627,23 @@ impl DrawingProperties {
         );
         toggle_row(
             ui,
-            Icon::Eye,
-            tr!("Value area high and low"),
-            "",
-            &mut options.value_area_lines,
-        );
-        toggle_row(
-            ui,
             Icon::ArrowLeftRight,
             tr!("Extend point of control"),
             tr!("Run it on to the edge of the chart."),
             &mut options.extend_poc,
         );
-        page.section(ui, tr!("Colors"), None);
-        color_card(ui, Icon::Palette, tr!("Up volume"), None, &mut options.up);
         color_card(
             ui,
             Icon::Palette,
-            tr!("Down volume"),
-            None,
-            &mut options.down,
-        );
-        color_card(
-            ui,
-            Icon::Palette,
-            tr!("Point of control"),
+            tr!("Line color"),
             None,
             &mut options.poc_color,
         );
-        color_card(
+        profile_stroke(
             ui,
-            Icon::Palette,
-            tr!("Value area lines"),
-            None,
-            &mut options.value_area_color,
+            "profile-poc-width",
+            &mut options.poc_width,
+            &mut options.poc_dash,
         );
         if style != before {
             self.set_style(style);
@@ -628,7 +683,13 @@ impl DrawingProperties {
         }
         if kind.has_time() {
             page.section(ui, tr!("Time"), None);
-            toggle_row(ui, Icon::Hash, tr!("Bars"), "", &mut options.bars);
+            toggle_row(
+                ui,
+                Icon::Hash,
+                tr_c!("number of bars", "Bars"),
+                "",
+                &mut options.bars,
+            );
             toggle_row(ui, Icon::Clock, tr!("Date and time"), "", &mut options.time);
             toggle_row(
                 ui,

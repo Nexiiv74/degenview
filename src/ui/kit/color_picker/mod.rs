@@ -12,6 +12,7 @@ use crate::ui::accessibility;
 use crate::ui::kit;
 use crate::ui::theme;
 use eframe::egui::color_picker::Alpha;
+use eframe::egui::emath::GuiRounding;
 use eframe::egui::{
     self, Color32, CursorIcon, Id, Key, Mesh, Painter, Pos2, Rect, Sense, Shape, Stroke,
     StrokeKind, Ui, Vec2, pos2, vec2,
@@ -225,7 +226,7 @@ impl Recents {
 }
 
 fn recents_id() -> Id {
-    Id::new("degenview-recent-colors")
+    Id::unique("degenview-recent-colors")
 }
 
 fn remember(ctx: &egui::Context, color: Color32) {
@@ -379,6 +380,9 @@ pub fn paint_swatch_on(
     radius: f32,
     background: Color32,
 ) {
+    // On whole pixels: the fill, the checkerboard and the hairline otherwise round their edges
+    // differently, and a swatch at a half-point position shows a strip outside its outline.
+    let rect = rect.round_to_pixels(painter.ctx().pixels_per_point());
     if color.a() < 255 {
         checkerboard(painter, rect);
         painter.rect_filled(rect, 0.0, color);
@@ -481,7 +485,7 @@ fn slider(
     scale: f64,
 ) -> (bool, bool) {
     let response = ui.interact(rect, id, Sense::click_and_drag());
-    let response = accessibility::label_as(response, egui::WidgetType::Slider, name);
+    let response = accessibility::label_as(response, egui::Role::Slider, name);
     let current = f64::from(*value) * scale;
     response.widget_info(|| egui::WidgetInfo::slider(true, current, name));
     let before = *value;
@@ -506,10 +510,12 @@ fn slider(
             finished = true;
         }
     }
-    let track = rect.shrink2(vec2(
-        0.0,
-        (rect.height() - SLIDER_HEIGHT.min(rect.height())) / 2.0,
-    ));
+    let track = rect
+        .shrink2(vec2(
+            0.0,
+            (rect.height() - SLIDER_HEIGHT.min(rect.height())) / 2.0,
+        ))
+        .round_to_pixels(ui.ctx().pixels_per_point());
     let painter = ui.painter();
     paint_track(painter, track, stops, checkers);
     round_corners(painter, track, track.height() / 2.0, kit::menu_fill());
@@ -531,7 +537,8 @@ fn slider(
     (*value != before, finished)
 }
 
-/// A text field that keeps what is typed until Return or leaving it, then hands the text back.
+/// A text field that keeps what is typed until Return or leaving it, then hands the changed text
+/// back. Esc drops it.
 fn text_field(ui: &mut Ui, id: Id, shown: &str, width: f32, name: &str) -> Option<String> {
     let text_id = id.with("text");
     let mut text = ui
@@ -551,8 +558,13 @@ fn text_field(ui: &mut Ui, id: Id, shown: &str, width: f32, name: &str) -> Optio
             .inner
         })
         .inner;
-    accessibility::label_as(response.clone(), egui::WidgetType::TextEdit, name);
-    let committed = (response.lost_focus() && !text.trim().is_empty()).then(|| text.clone());
+    accessibility::label_as(response.clone(), egui::Role::TextInput, name);
+    let cancelled = kit::focus::left_by_escape(&response);
+    // Only text the user changed is handed back: the shown one is rounded, and leaving the field
+    // must not round the colour to it.
+    let committed =
+        (response.lost_focus() && !cancelled && text != shown && !text.trim().is_empty())
+            .then(|| text.clone());
     if response.has_focus() {
         ui.data_mut(|data| data.insert_temp(text_id, text));
     } else {
@@ -593,8 +605,11 @@ fn hue_stops() -> Vec<Color32> {
 /// without it the colour stays opaque.
 pub fn show(ui: &mut Ui, color: &mut Color32, alpha: Alpha) -> bool {
     let with_alpha = alpha != Alpha::Opaque;
-    let id = ui.id().with("degenview-color-picker");
-    let layout = Layout::new(ui.cursor().min, with_alpha);
+    let id = ui.scope_id().with("degenview-color-picker");
+    // On whole pixels: the gradients are meshes, which are not anti-aliased as the rounded
+    // outlines over them are, so a half-pixel origin shows their edge past the outline.
+    let origin = ui.cursor().min.round_to_pixels(ui.ctx().pixels_per_point());
+    let layout = Layout::new(origin, with_alpha);
     ui.allocate_space(layout.total);
 
     // The hue, saturation and brightness live apart from the colour while the picker is open: a
@@ -612,7 +627,7 @@ pub fn show(ui: &mut Ui, color: &mut Color32, alpha: Alpha) -> bool {
     let square_response = ui.interact(layout.square, id.with("square"), Sense::click_and_drag());
     let square_response = accessibility::label_as(
         square_response,
-        egui::WidgetType::Slider,
+        egui::Role::Slider,
         tr!("Saturation and brightness"),
     );
     square_response.widget_info(|| {

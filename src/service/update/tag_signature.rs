@@ -19,6 +19,7 @@
 //! Windows and Linux have none beyond this and the GitHub digest (see
 //! `docs/agent-guides/releases-updates.md`).
 
+use super::feed::Feed;
 use crate::i18n::tr;
 use crate::service::net::http::{self, Retry};
 use crate::service::update::check::github_headers;
@@ -27,7 +28,7 @@ use serde::Deserialize;
 /// Tagger emails accepted on a verified tag. `tools/release.sh` and the release workflow check the
 /// same identity.
 const MAINTAINER_EMAILS: &[&str] = &["nicoswd@gmail.com"];
-const API: &str = "https://api.github.com/repos/degenview/degenview/git";
+const NEX_MAINTAINER_EMAILS: &[&str] = &["360707028+nexiiv74@users.noreply.github.com"];
 
 #[derive(Debug, Eq, PartialEq, thiserror::Error)]
 pub enum TagError {
@@ -84,10 +85,14 @@ struct VerificationDto {
 /// Blocking: two GETs. `Ok` only when `tag` is an annotated tag GitHub verified, tagged by the
 /// maintainer.
 pub fn verify_release_tag(tag: &str) -> Result<(), TagError> {
-    verify_release_tag_at(API, tag)
+    let feed = Feed::ACTIVE;
+    if feed.tag_version(tag).is_none() {
+        return Err(TagError::WrongTag);
+    }
+    verify_release_tag_at(&format!("{}/git", feed.api()), tag, feed)
 }
 
-fn verify_release_tag_at(api: &str, tag: &str) -> Result<(), TagError> {
+fn verify_release_tag_at(api: &str, tag: &str, feed: Feed) -> Result<(), TagError> {
     if tag.is_empty()
         || !tag
             .bytes()
@@ -108,7 +113,7 @@ fn verify_release_tag_at(api: &str, tag: &str) -> Result<(), TagError> {
     let object: TagDto =
         serde_json::from_str(&fetch(format!("{api}/tags/{}", reference.object.sha))?)
             .map_err(unreadable)?;
-    evaluate(tag, &object)
+    evaluate(tag, &object, feed)
 }
 
 /// GitHub answers 403 (or 429) to an unauthenticated client that used its hourly quota, which is
@@ -123,7 +128,7 @@ fn network_error(error: http::Error) -> TagError {
     }
 }
 
-fn evaluate(tag: &str, object: &TagDto) -> Result<(), TagError> {
+fn evaluate(tag: &str, object: &TagDto, feed: Feed) -> Result<(), TagError> {
     let Some(verification) = &object.verification else {
         return Err(TagError::Unsigned);
     };
@@ -139,7 +144,11 @@ fn evaluate(tag: &str, object: &TagDto) -> Result<(), TagError> {
         return Err(TagError::WrongTag);
     }
     let maintainer = object.tagger.as_ref().is_some_and(|tagger| {
-        MAINTAINER_EMAILS
+        let emails = match feed {
+            Feed::Upstream => MAINTAINER_EMAILS,
+            Feed::Nex => NEX_MAINTAINER_EMAILS,
+        };
+        emails
             .iter()
             .any(|email| email.eq_ignore_ascii_case(&tagger.email))
     });
@@ -185,22 +194,48 @@ mod tests {
     }
 
     #[test]
+    fn the_nex_feed_trusts_the_fork_maintainer() {
+        let name = "nex-v0.6.0-rc.50";
+        let upstream_signer = tag(|value| value["tag"] = name.into());
+        assert_eq!(
+            evaluate(name, &upstream_signer, Feed::Nex),
+            Err(TagError::NotTrusted)
+        );
+
+        let nex_signer = tag(|value| {
+            value["tag"] = name.into();
+            value["tagger"]["email"] = NEX_MAINTAINER_EMAILS[0].into();
+        });
+        assert_eq!(evaluate(name, &nex_signer, Feed::Nex), Ok(()));
+        assert_eq!(
+            evaluate(name, &nex_signer, Feed::Upstream),
+            Err(TagError::NotTrusted)
+        );
+    }
+
+    #[test]
     fn the_real_v0_1_2_tag_is_trusted() {
-        assert_eq!(evaluate("v0.1.2", &tag(|_| {})), Ok(()));
+        assert_eq!(evaluate("v0.1.2", &tag(|_| {}), Feed::Upstream), Ok(()));
     }
 
     #[test]
     fn the_maintainer_email_matches_case_insensitively() {
         let upper = tag(|json| json["tagger"]["email"] = "NicoSWD@Gmail.com".into());
-        assert_eq!(evaluate("v0.1.2", &upper), Ok(()));
+        assert_eq!(evaluate("v0.1.2", &upper, Feed::Upstream), Ok(()));
     }
 
     #[test]
     fn a_valid_signature_by_someone_else_is_not_trusted() {
         let other = tag(|json| json["tagger"]["email"] = "attacker@example.com".into());
-        assert_eq!(evaluate("v0.1.2", &other), Err(TagError::NotTrusted));
+        assert_eq!(
+            evaluate("v0.1.2", &other, Feed::Upstream),
+            Err(TagError::NotTrusted)
+        );
         let none = tag(|json| json["tagger"] = serde_json::Value::Null);
-        assert_eq!(evaluate("v0.1.2", &none), Err(TagError::NotTrusted));
+        assert_eq!(
+            evaluate("v0.1.2", &none, Feed::Upstream),
+            Err(TagError::NotTrusted)
+        );
     }
 
     #[test]
@@ -216,29 +251,48 @@ mod tests {
                 json["verification"]["verified"] = false.into();
                 json["verification"]["reason"] = reason.into();
             });
-            assert_eq!(evaluate("v0.1.2", &unverified), Err(expected), "{reason}");
+            assert_eq!(
+                evaluate("v0.1.2", &unverified, Feed::Upstream),
+                Err(expected),
+                "{reason}"
+            );
         }
     }
 
     #[test]
     fn verified_must_be_true_and_reason_valid() {
         let odd = tag(|json| json["verification"]["verified"] = false.into());
-        assert_eq!(evaluate("v0.1.2", &odd), Err(TagError::NotTrusted));
+        assert_eq!(
+            evaluate("v0.1.2", &odd, Feed::Upstream),
+            Err(TagError::NotTrusted)
+        );
         let odd = tag(|json| json["verification"]["reason"] = "gpgverify_error".into());
-        assert_eq!(evaluate("v0.1.2", &odd), Err(TagError::NotTrusted));
+        assert_eq!(
+            evaluate("v0.1.2", &odd, Feed::Upstream),
+            Err(TagError::NotTrusted)
+        );
     }
 
     #[test]
     fn a_missing_verification_is_unsigned() {
         let none = tag(|json| json["verification"] = serde_json::Value::Null);
-        assert_eq!(evaluate("v0.1.2", &none), Err(TagError::Unsigned));
+        assert_eq!(
+            evaluate("v0.1.2", &none, Feed::Upstream),
+            Err(TagError::Unsigned)
+        );
     }
 
     #[test]
     fn a_signature_replayed_for_another_tag_or_target_is_rejected() {
-        assert_eq!(evaluate("v0.1.3", &tag(|_| {})), Err(TagError::WrongTag));
+        assert_eq!(
+            evaluate("v0.1.3", &tag(|_| {}), Feed::Upstream),
+            Err(TagError::WrongTag)
+        );
         let tree = tag(|json| json["object"]["type"] = "tree".into());
-        assert_eq!(evaluate("v0.1.2", &tree), Err(TagError::WrongTag));
+        assert_eq!(
+            evaluate("v0.1.2", &tree, Feed::Upstream),
+            Err(TagError::WrongTag)
+        );
     }
 
     #[test]
@@ -259,7 +313,7 @@ mod tests {
     fn odd_tag_names_never_reach_the_network() {
         for name in ["", "../x", "v1/../../x", "v1 2"] {
             assert_eq!(
-                verify_release_tag_at("http://127.0.0.1:1", name),
+                verify_release_tag_at("http://127.0.0.1:1", name, Feed::Upstream),
                 Err(TagError::WrongTag)
             );
         }
@@ -269,6 +323,13 @@ mod tests {
     #[test]
     #[ignore = "queries GitHub"]
     fn the_published_tag_verifies_live() {
-        assert_eq!(verify_release_tag("v0.1.2"), Ok(()));
+        assert_eq!(
+            verify_release_tag_at(
+                &format!("{}/git", Feed::Upstream.api()),
+                "v0.1.2",
+                Feed::Upstream
+            ),
+            Ok(())
+        );
     }
 }

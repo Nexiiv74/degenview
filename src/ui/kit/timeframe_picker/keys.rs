@@ -1,14 +1,14 @@
 //! The keys the open picker answers to, taken from the input before the field can see them.
 
-use super::grid::Step;
+use super::catalog::Step;
 use eframe::egui::{self, Key, Modifiers};
 
 #[derive(Default)]
 pub(super) struct Keys {
     /// Return: chart the highlighted timeframe.
     pub(super) chart: bool,
-    /// ⇧Return: chart it and pin it.
-    pub(super) pin: bool,
+    /// ⇧Return: chart it and mark it as a favorite.
+    pub(super) favorite: bool,
     pub(super) step: Option<Step>,
     pub(super) close: bool,
 }
@@ -18,23 +18,23 @@ impl Keys {
     /// the caret.
     pub(super) fn read(ctx: &egui::Context, field_empty: bool) -> Self {
         ctx.input_mut(|input| {
-            let pin = input.consume_key(Modifiers::SHIFT, Key::Enter);
+            let favorite = input.consume_key(Modifiers::SHIFT, Key::Enter);
             let chart = input.consume_key(Modifiers::NONE, Key::Enter);
             let mut step = None;
             for (key, direction) in [
-                (Key::ArrowUp, Step::Up),
-                (Key::ArrowDown, Step::Down),
-                (Key::ArrowLeft, Step::Left),
-                (Key::ArrowRight, Step::Right),
+                (Key::ArrowUp, Step::Previous),
+                (Key::ArrowDown, Step::Next),
+                (Key::ArrowLeft, Step::Previous),
+                (Key::ArrowRight, Step::Next),
             ] {
-                let sideways = matches!(direction, Step::Left | Step::Right);
+                let sideways = matches!(key, Key::ArrowLeft | Key::ArrowRight);
                 if (!sideways || field_empty) && input.consume_key(Modifiers::NONE, key) {
                     step = Some(direction);
                 }
             }
             Self {
-                chart: chart && !pin,
-                pin,
+                chart: chart && !favorite,
+                favorite,
                 step,
                 close: input.consume_key(Modifiers::NONE, Key::Escape),
             }

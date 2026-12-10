@@ -2,6 +2,7 @@
 //! READMEs that the SIL OFL requires to travel with it are there and say the right things, that they are
 //! shipped in every kind of download, and that the font draws as the editor needs.
 
+use crate::i18n::Locale;
 use crate::model::editor_theme::{BUNDLED_FONT, SYSTEM_FONT};
 use crate::ui::editor_appearance::{EDITOR_FAMILY, EditorFont};
 use crate::ui::theme;
@@ -11,6 +12,10 @@ use sha2::{Digest, Sha256};
 const FONT: &[u8] = include_bytes!("../../../assets/fonts/JetBrainsMonoNL-Regular.ttf");
 const INTER: &[u8] = include_bytes!("../../../assets/fonts/Inter-Regular.ttf");
 const NOTO: &[u8] = include_bytes!("../../../assets/fonts/NotoSansSymbols2-subset.ttf");
+const NOTO_SC: &[u8] = include_bytes!("../../../assets/fonts/NotoSansSC-language-names.otf");
+const NOTO_SC_LICENCE: &str = include_str!("../../../assets/fonts/OFL-NotoSansSC.txt");
+const DEVANAGARI: &[u8] = include_bytes!("../../../assets/fonts/NotoSansDevanagari-Regular.ttf");
+const DEVANAGARI_LICENCE: &str = include_str!("../../../assets/fonts/OFL-NotoSansDevanagari.txt");
 const JETBRAINS_LICENCE: &str = include_str!("../../../assets/fonts/OFL-JetBrainsMono.txt");
 const INTER_LICENCE: &str = include_str!("../../../assets/fonts/OFL-Inter.txt");
 const NOTO_LICENCE: &str = include_str!("../../../assets/fonts/OFL-NotoSansSymbols2.txt");
@@ -60,6 +65,36 @@ fn the_ui_font_is_the_file_the_readme_describes() {
 }
 
 #[test]
+fn the_language_names_font_is_the_file_the_readme_describes() {
+    let line = FONTS_README
+        .lines()
+        .find(|line| line.starts_with("sha256 ") && line.contains("NotoSansSC-language-names.otf"))
+        .expect("the README states the subset's hash");
+    assert!(
+        line.contains(&sha256(NOTO_SC)),
+        "{} vs {line}",
+        sha256(NOTO_SC)
+    );
+    assert!(FONTS_README.contains("3,960 bytes"));
+    assert_eq!(NOTO_SC.len(), 3_960);
+}
+
+#[test]
+fn the_devanagari_font_is_the_file_the_readme_describes() {
+    let line = FONTS_README
+        .lines()
+        .find(|line| line.starts_with("sha256 ") && line.contains("NotoSansDevanagari"))
+        .expect("the README states the file's hash");
+    assert!(
+        line.contains(&sha256(DEVANAGARI)),
+        "{} vs {line}",
+        sha256(DEVANAGARI)
+    );
+    assert!(FONTS_README.contains("184,228 bytes"));
+    assert_eq!(DEVANAGARI.len(), 184_228);
+}
+
+#[test]
 fn the_licence_texts_are_the_ofl_with_the_right_copyright() {
     for (text, holder) in [
         (
@@ -67,6 +102,11 @@ fn the_licence_texts_are_the_ofl_with_the_right_copyright() {
             "Copyright 2020 The JetBrains Mono Project Authors",
         ),
         (NOTO_LICENCE, "Copyright 2022 The Noto Project Authors"),
+        (NOTO_SC_LICENCE, "Copyright 2014-2021 Adobe"),
+        (
+            DEVANAGARI_LICENCE,
+            "Copyright 2022 The Noto Project Authors",
+        ),
         (
             INTER_LICENCE,
             "Copyright (c) 2016 The Inter Project Authors",
@@ -78,7 +118,9 @@ fn the_licence_texts_are_the_ofl_with_the_right_copyright() {
             !first.contains("Reserved Font Name"),
             "the READMEs say there is none: {first}"
         );
-        assert!(text.contains("SIL Open Font License, Version 1.1"));
+        // Upstreams wrap their preamble differently, so the sentence is read across lines.
+        let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(words.contains("SIL Open Font License, Version 1.1"));
         assert!(text.contains("SIL OPEN FONT LICENSE Version 1.1 - 26 February 2007"));
         assert!(
             text.contains("PERMISSION & CONDITIONS") || text.contains("PERMISSION AND CONDITIONS")
@@ -99,6 +141,10 @@ fn the_readmes_name_the_fonts_their_licence_and_their_files() {
             "OFL-JetBrainsMono.txt",
             "OFL-NotoSansSymbols2.txt",
             "OFL-Inter.txt",
+            "Noto Sans SC",
+            "OFL-NotoSansSC.txt",
+            "Noto Sans Devanagari",
+            "OFL-NotoSansDevanagari.txt",
             "The Inter Project Authors",
             "The JetBrains Mono Project Authors",
             "The Noto Project Authors",
@@ -128,6 +174,10 @@ fn every_file_the_readmes_point_at_exists() {
         "assets/fonts/JetBrainsMonoNL-Regular.ttf",
         "assets/fonts/NotoSansSymbols2-subset.ttf",
         "assets/fonts/Inter-Regular.ttf",
+        "assets/fonts/NotoSansSC-language-names.otf",
+        "assets/fonts/OFL-NotoSansSC.txt",
+        "assets/fonts/NotoSansDevanagari-Regular.ttf",
+        "assets/fonts/OFL-NotoSansDevanagari.txt",
         "assets/fonts/OFL-Inter.txt",
         "assets/fonts/OFL-JetBrainsMono.txt",
         "assets/fonts/OFL-NotoSansSymbols2.txt",
@@ -159,12 +209,22 @@ fn the_licence_texts_ship_with_every_kind_of_download() {
             "{what}: Noto's licence"
         );
         assert!(text.contains("OFL-Inter.txt"), "{what}: Inter's licence");
+        assert!(
+            text.contains("OFL-NotoSansSC.txt"),
+            "{what}: Noto Sans SC's licence"
+        );
+        assert!(
+            text.contains("OFL-NotoSansDevanagari.txt"),
+            "{what}: Noto Sans Devanagari's licence"
+        );
     }
     assert!(BUNDLE_SCRIPT.contains("Contents/Resources/Licenses"));
     assert!(FLATPAK.contains("/app/share/licenses/es.nico.degenview"));
     // Linux and Windows archives both.
     assert_eq!(RELEASE.matches("OFL-JetBrainsMono.txt").count(), 2);
     assert_eq!(RELEASE.matches("OFL-Inter.txt").count(), 2);
+    assert_eq!(RELEASE.matches("OFL-NotoSansSC.txt").count(), 2);
+    assert_eq!(RELEASE.matches("OFL-NotoSansDevanagari.txt").count(), 2);
 }
 
 #[test]
@@ -259,6 +319,48 @@ fn what_the_bundled_font_lacks_falls_back_to_the_rest_of_the_chain() {
     })
     .textures_delta
     .clear();
+}
+
+/// Devanagari is only right shaped: the vowel sign I is written after its consonant and drawn
+/// before it, and a virama joins two consonants into one form.
+#[test]
+fn devanagari_is_shaped_not_set_letter_by_letter() {
+    let ctx = context();
+    let font = egui::FontId::new(40.0, egui::FontFamily::Proportional);
+    ctx.run_ui(egui::RawInput::default(), |ui| {
+        let layout = |text: &str| {
+            ui.fonts_mut(|fonts| {
+                fonts.layout_no_wrap(text.to_owned(), font.clone(), egui::Color32::WHITE)
+            })
+        };
+        // "कि" is क then ि: the sign's glyph (drawn first) takes the left side.
+        let ki = layout("कि");
+        let glyphs = &ki.rows[0].row.glyphs;
+        let sign_first = glyphs[0].uv_rect.size.x > 0.0 && glyphs[0].pos.x < glyphs[1].pos.x;
+        assert!(sign_first, "{glyphs:?}");
+        assert!(
+            glyphs[0].advance_width < layout("क").size().x * 0.8,
+            "the first glyph is the narrow vowel sign, not the consonant: {glyphs:?}"
+        );
+        // "क्ष" is one conjunct, narrower than its two consonants side by side.
+        assert!(layout("क्ष").size().x < layout("कष").size().x * 0.85);
+    })
+    .textures_delta
+    .clear();
+}
+
+/// The language picker lists every language by its own name, in an English interface too, which
+/// reads no Chinese font from the system. A new language whose name fails here needs its characters
+/// added to the bundled subset (`assets/fonts/README.md`).
+#[test]
+fn every_language_s_own_name_draws_whatever_the_interface_language() {
+    let ctx = context();
+    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        for locale in Locale::all() {
+            let name = locale.native_name();
+            assert!(theme::covers(&ctx, &family, name), "{name} in {family:?}");
+        }
+    }
 }
 
 /// At 1x egui's grid-fitting makes Inter a pixel taller (and heavier) than the font draws, which

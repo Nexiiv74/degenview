@@ -5,6 +5,7 @@ use super::library::prefs::{ChartPosition, DrawerTab};
 use super::{AlertSheet, PineStudio, PineStudioAction, Sheet, ai, debug, editor, library};
 use crate::i18n::tr;
 use crate::model::editor_theme::ThemeSelection;
+use crate::model::pine::bundled::BundledIndicator;
 use crate::model::pine::script::{ScriptId, ScriptType};
 use crate::pine::compiler;
 use crate::pine::syntax::token::Limits;
@@ -21,8 +22,10 @@ pub(crate) enum Cmd {
     /// ... or keep the typing.
     DiskKeep,
     Select(ScriptId),
-    /// Show the script picker under the bar's script button.
+    /// Show the indicator picker over the scripts.
     OpenScriptPicker,
+    /// Open the person's copy of a bundled indicator, saving one first if they have none.
+    OpenBundled(&'static BundledIndicator),
     ToggleFavorite(ScriptId),
     /// Ask for a new name for the script in the Rename sheet.
     BeginRename(ScriptId),
@@ -78,11 +81,23 @@ impl PineStudio {
     pub(super) fn run(&mut self, cmd: Cmd, ctx: &egui::Context) {
         match cmd {
             Cmd::Select(id) => {
+                self.used_script(&id);
                 if self.open.as_ref().map(|o| o.id.as_str()) != Some(id.as_str()) {
                     self.open_script(&id);
                 }
             }
-            Cmd::OpenScriptPicker => self.picker.open(),
+            Cmd::OpenScriptPicker => {
+                self.picker
+                    .open(self.open.as_ref().map(|open| open.id.as_str()));
+                // It is drawn from the next frame on.
+                ctx.request_repaint();
+            }
+            Cmd::OpenBundled(indicator) => {
+                if let Some(id) = self.copy_bundled(indicator) {
+                    self.run(Cmd::Select(id), ctx);
+                    ctx.request_repaint();
+                }
+            }
             Cmd::ToggleFavorite(id) => {
                 let favorite = self.script_named(&id).is_some_and(|s| s.is_favorite);
                 self.with_store(|store| store.set_favorite(&id, !favorite));
@@ -200,6 +215,19 @@ impl PineStudio {
         let _ = ctx;
     }
 
+    /// The id of the person's unchanged copy of a bundled indicator, made now if there is none.
+    fn copy_bundled(&mut self, indicator: &BundledIndicator) -> Option<ScriptId> {
+        if let Some(copy) = library::picker::copy_of(indicator, &self.scripts) {
+            return Some(copy.id.clone());
+        }
+        let source = crate::store::scripts::with_trailing_newline(indicator.source);
+        let name = indicator.name.text();
+        let created = self
+            .with_store(|store| store.create(name, ScriptType::Indicator, Some(&source), true))?;
+        self.refresh();
+        Some(created.id)
+    }
+
     /// Opens the Create Script Alert sheet for a script, against the focused chart's market.
     fn open_alert_sheet(&mut self, id: &str) {
         let Some(script) = self.script_named(id).cloned() else {
@@ -247,12 +275,8 @@ impl PineStudio {
             .lock()
             .map(|store| {
                 let duplicate = store.pine_subscriptions().iter().any(|s| {
-                    s.is_active()
-                        && s.chart_id == chart.chart_id
-                        && s.instance_id == Some(instance.id)
-                        && s.source_hash == hash
-                        && s.symbol_key == chart.symbol_key
-                        && s.timeframe == chart.timeframe
+                    s.source_hash == hash
+                        && s.arms(chart.on, instance.id, &chart.symbol_key, &chart.timeframe)
                 });
                 (store.webhook_endpoints(), duplicate)
             })
@@ -353,7 +377,7 @@ impl PineStudio {
         let default = format!("{}.pine", script.name);
         let id = id.to_owned();
         let prompt = tr!("Export Script");
-        self.export = Some(work_queue::SNAPSHOTS.start(Some(ctx), move || {
+        self.export = Some(work_queue::SNAPSHOTS.start(Some(ctx.into()), move || {
             let escape = |text: &str| text.replace('\\', "\\\\").replace('"', "\\\"");
             let script = format!(
                 "POSIX path of (choose file name with prompt \"{}\" default name \"{}\")",
@@ -372,10 +396,29 @@ impl PineStudio {
         }));
     }
 
+    /// Whether `raw` is the name the script being renamed already has, which stays as it is.
+    fn is_own_name(&self, raw: &str, renaming: Option<&str>) -> bool {
+        renaming
+            .and_then(|id| self.script_named(id))
+            .is_some_and(|script| script.name == raw)
+    }
+
+    /// What `raw` will be saved as, when that is not what was typed.
+    pub(crate) fn name_note(&self, raw: &str, renaming: Option<&str>) -> Option<String> {
+        if self.is_own_name(raw, renaming) {
+            return None;
+        }
+        let name = crate::model::pine::script_name::portable(raw).ok()?;
+        (name != raw.trim()).then(|| tr!("Will be saved as “{name}”.", name = name))
+    }
+
     /// What is wrong with `raw` as a script's name, if anything. `renaming` is the script being
     /// renamed: its own name is not taken.
     pub(crate) fn name_problem(&self, raw: &str, renaming: Option<&str>) -> Option<String> {
-        match crate::model::pine::script_name::validate(raw) {
+        if self.is_own_name(raw, renaming) {
+            return None;
+        }
+        match crate::model::pine::script_name::portable(raw) {
             Err(error) => (!raw.trim().is_empty()).then(|| error.to_string()),
             Ok(clean) => self
                 .scripts

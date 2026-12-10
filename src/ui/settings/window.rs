@@ -1,5 +1,5 @@
 //! The app's Settings window: a sidebar of badge-and-title rows beside the selected page —
-//! Appearance, Alpaca, CoinMarketCap, Notifications (how alerts are delivered, and the
+//! Appearance, Graphics, Alpaca, Oanda, CoinMarketCap, Notifications (how alerts are delivered, and the
 //! background agent's health), Webhooks, Storage (the cache) and About.
 //!
 //! A pure view: it reads settings values and returns `SettingsAction`s for the host.
@@ -8,34 +8,42 @@ use crate::i18n::{tr, tr_n};
 use crate::model::alert::{
     AlertNotificationPermission, AlertNotificationSettings, AlertRuntimeHealth, AlertServiceState,
 };
+use crate::model::labels;
 use crate::model::mcp::McpAction;
 use crate::platform;
-use crate::service::keychain::api_keys::{AlpacaCredentialsStore, CoinMarketCapKeyStore};
 use crate::ui::icons::{self, Icon};
 use crate::ui::kit::{Tone, time_text::relative_time};
-use crate::ui::settings::api_keys::{self, ApiKeysState};
+use crate::ui::settings::ai::AiSettingsInput;
+use crate::ui::settings::api_keys;
+use crate::ui::settings::forms::{FormAction, FormInputs, KeyForms};
 use crate::ui::settings::mcp::{self, McpSettingsInput, McpSettingsState};
 use crate::ui::settings::storage::{self, StorageAction, StorageState};
+use crate::ui::settings::tiingo::{self, TiingoAction, TiingoState};
 use crate::ui::webhook::settings::{
     self, WebhookSettingsAction, WebhookSettingsInput, WebhookSettingsState,
 };
 use crate::ui::{kit, settings::card, theme};
+use degenview_market_core::Listing;
 use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, Vec2};
 
 pub const SIDEBAR_WIDTH: f32 = 224.0;
 /// The Settings window: the sidebar and a 616-point page.
 pub const WINDOW_SIZE: Vec2 = Vec2::new(840.0, 600.0);
 /// The smallest the window can be made: tall enough for every sidebar row.
-pub const MIN_SIZE: Vec2 = Vec2::new(520.0, 480.0);
+pub const MIN_SIZE: Vec2 = Vec2::new(520.0, 540.0);
 
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum SettingsSection {
     #[default]
     Appearance,
     PineStudio,
+    Graphics,
     Alpaca,
+    Oanda,
+    Tiingo,
     Brokers,
     CoinMarketCap,
+    SecEdgar,
     Ai,
     Notifications,
     Webhooks,
@@ -48,12 +56,16 @@ pub enum SettingsSection {
 }
 
 impl SettingsSection {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 18] = [
         Self::Appearance,
         Self::PineStudio,
+        Self::Graphics,
         Self::Alpaca,
+        Self::Oanda,
+        Self::Tiingo,
         Self::Brokers,
         Self::CoinMarketCap,
+        Self::SecEdgar,
         Self::Ai,
         Self::Notifications,
         Self::Webhooks,
@@ -75,10 +87,14 @@ impl SettingsSection {
     pub fn title(self) -> &'static str {
         match self {
             Self::Appearance => tr!("Appearance"),
+            Self::Graphics => tr!("Graphics"),
             Self::PineStudio => tr!("Pine Studio"),
             Self::Alpaca => "Alpaca",
+            Self::Oanda => "Oanda",
+            Self::Tiingo => "Tiingo",
             Self::Brokers => tr!("Brokers"),
             Self::CoinMarketCap => "CoinMarketCap",
+            Self::SecEdgar => "SEC EDGAR",
             Self::Ai => tr!("AI Assistant"),
             Self::Notifications => tr!("Notifications"),
             Self::Webhooks => tr!("Webhooks"),
@@ -95,10 +111,14 @@ impl SettingsSection {
     pub fn tint(self) -> Color32 {
         match self {
             Self::Appearance => Color32::from_rgb(94, 92, 230),
+            Self::Graphics => Color32::from_rgb(255, 149, 0),
             Self::PineStudio => Color32::from_rgb(172, 142, 104),
             Self::Alpaca => Color32::from_rgb(255, 159, 10),
+            Self::Oanda => Color32::from_rgb(0, 166, 81),
+            Self::Tiingo => Color32::from_rgb(88, 86, 214),
             Self::Brokers => Color32::from_rgb(255, 112, 67),
             Self::CoinMarketCap => Color32::from_rgb(10, 132, 255),
+            Self::SecEdgar => Color32::from_rgb(125, 150, 185),
             Self::Ai => Color32::from_rgb(255, 214, 10),
             Self::Notifications => Color32::from_rgb(48, 209, 88),
             Self::Webhooks => Color32::from_rgb(48, 176, 199),
@@ -115,10 +135,14 @@ impl SettingsSection {
     pub fn key(self) -> &'static str {
         match self {
             Self::Appearance => "appearance",
+            Self::Graphics => "graphics",
             Self::PineStudio => "pinestudio",
             Self::Alpaca => "alpaca",
+            Self::Oanda => "oanda",
+            Self::Tiingo => "tiingo",
             Self::Brokers => "brokers",
             Self::CoinMarketCap => "coinmarketcap",
+            Self::SecEdgar => "secedgar",
             Self::Ai => "ai",
             Self::Notifications => "notifications",
             Self::Webhooks => "webhooks",
@@ -137,12 +161,20 @@ pub enum SettingsAction {
     Webhook(WebhookSettingsAction),
     /// A request from the Storage page: read the cache sizes, or clear the cache.
     Storage(StorageAction),
+    /// A request from the Tiingo page about the history kept on this computer.
+    Tiingo(TiingoAction),
     /// A theme tile on the Appearance page was picked.
     SetTheme(crate::ui::theme::AppTheme),
     /// A tab title style on the Appearance page was picked (or restored to the default).
     SetTabTitleStyle(crate::model::tab::title::TabTitleStyle),
-    /// A language on the Appearance page was picked.
+    /// A language on the Appearance page was picked; it applies at the next start.
     SetLanguage(crate::i18n::Preference),
+    /// A chart time zone on the Appearance page was picked.
+    SetChartTimezone(crate::model::timezone::ChartTimezone),
+    /// What a market's change is measured from, picked on the Appearance page.
+    SetDailyChange(crate::model::watchlist::daily_change::DailyChange),
+    /// The language prompt's Restart Now: quit and open the app again.
+    Restart,
     /// A switch on the Notifications page changed: the whole new settings value.
     UpdateNotifications(AlertNotificationSettings),
     /// The paper-trading card on the Notifications page changed.
@@ -154,14 +186,19 @@ pub enum SettingsAction {
     Snapshots(crate::ui::settings::snapshots::SnapshotsAction),
     /// The MCP Server page asked the MCP host to change something.
     Mcp(McpAction),
-    /// The AI Assistant page changed the provider or model.
-    Ai(crate::ui::settings::ai::AiAction),
+    /// A key or address form (AI Assistant, SEC EDGAR) asked for something.
+    Form(FormAction),
     /// The Network page changed the proxy.
     Network(crate::ui::settings::network::NetworkAction),
+    /// The Graphics page changed how frames are presented or which backend to start with.
+    Graphics(crate::ui::settings::graphics::GraphicsAction),
     /// An update was swapped in and a helper will reopen the app: quit now.
     QuitForUpdate,
+    /// The About page's Setup Assistant row: open the assistant.
+    OpenSetupAssistant,
     /// The About page chose which releases updates offer.
     SetUpdateChannel(crate::service::update::check::Channel),
+    SetNexOnQuit(bool),
 }
 
 pub struct SettingsInput<'a> {
@@ -170,13 +207,15 @@ pub struct SettingsInput<'a> {
     pub webhooks: WebhookSettingsInput<'a>,
     pub mcp: McpSettingsInput<'a>,
     pub snapshots: crate::ui::settings::snapshots::SnapshotsInput<'a>,
-    pub ai: crate::ui::settings::ai::AiSettingsInput<'a>,
     pub network: crate::ui::settings::network::NetworkInput<'a>,
+    pub graphics: crate::ui::settings::graphics::GraphicsInput<'a>,
     pub updates: &'a crate::host::update::UpdateHost,
     pub sync: &'a crate::host::sync::SyncHost,
     pub trading_hub: &'a std::sync::Arc<crate::host::trading::TradingHub>,
     pub editor_themes: &'a crate::host::editor_theme::EditorThemeHost,
     pub tab_title_style: crate::model::tab::title::TabTitleStyle,
+    /// The language the next start uses: the saved choice.
+    pub language: crate::i18n::Preference,
     pub now_ms: i64,
 }
 
@@ -184,14 +223,16 @@ pub struct SettingsInput<'a> {
 pub struct SettingsState {
     pub section: SettingsSection,
     pub webhooks: WebhookSettingsState,
-    pub api_keys: ApiKeysState,
     pub brokers: crate::ui::settings::brokers::BrokersState,
-    pub ai: crate::ui::settings::ai::AiSettingsState,
     pub network: crate::ui::settings::network::NetworkState,
+    pub graphics: crate::ui::settings::graphics::GraphicsState,
     pub storage: StorageState,
+    pub tiingo: TiingoState,
     pub mcp: McpSettingsState,
     pub snapshots: crate::ui::settings::snapshots::SnapshotsState,
     pub pine_studio: crate::ui::settings::pine_studio::PineStudioState,
+    /// The question "restart to change the language?" is waiting for an answer.
+    pub restart_prompt: bool,
 }
 
 // MARK: Pure labels
@@ -338,10 +379,14 @@ impl SettingsSection {
     pub(in crate::ui) fn icon(self) -> Icon {
         match self {
             Self::Appearance => Icon::Paintbrush,
+            Self::Graphics => Icon::GraphicsCard,
             Self::PineStudio => Icon::AngleBrackets,
-            Self::Alpaca => Icon::ChartLine,
+            Self::Alpaca => Icon::AlpacaMark,
+            Self::Oanda => Icon::OandaMark,
+            Self::Tiingo => Icon::TiingoMark,
             Self::Brokers => Icon::ArrowLeftRight,
-            Self::CoinMarketCap => Icon::Gauge,
+            Self::CoinMarketCap => Icon::CoinMarketCapMark,
+            Self::SecEdgar => Icon::SecEdgarMark,
             Self::Ai => Icon::Sparkles,
             Self::Notifications => Icon::BellBadge,
             Self::Webhooks => Icon::ArrowUpRightSquare,
@@ -385,7 +430,9 @@ pub(in crate::ui) fn status_message(ui: &mut egui::Ui, text: &str, is_error: boo
 pub fn show(
     ui: &mut egui::Ui,
     state: &mut SettingsState,
+    forms: &mut KeyForms,
     input: &SettingsInput,
+    form_inputs: &FormInputs,
 ) -> Vec<SettingsAction> {
     let mut actions = Vec::new();
     let full = ui.ctx().content_rect();
@@ -410,6 +457,9 @@ pub fn show(
         // Coming back to the page reads the sizes again.
         state.storage.leave();
     }
+    if section != SettingsSection::Tiingo {
+        state.tiingo.leave();
+    }
     if section != SettingsSection::PineStudio {
         // Coming back to the page starts at the themes, not in the middle of an edit.
         state.pine_studio.leave();
@@ -433,12 +483,43 @@ pub fn show(
                         actions.push(SettingsAction::SetTabTitleStyle(style));
                     }
                     if let Some(language) =
-                        crate::ui::settings::appearance::language(ui, crate::i18n::preference())
+                        crate::ui::settings::appearance::language(ui, input.language)
                     {
                         actions.push(SettingsAction::SetLanguage(language));
+                        // Going back to the language in use asks nothing.
+                        state.restart_prompt = language != crate::i18n::preference();
+                    }
+                    if let Some(timezone) = crate::ui::settings::appearance::timezone(
+                        ui,
+                        crate::model::timezone::active_timezone(),
+                    ) {
+                        actions.push(SettingsAction::SetChartTimezone(timezone));
+                    }
+                    if let Some(choice) = crate::ui::settings::appearance::daily_change(
+                        ui,
+                        crate::model::watchlist::daily_change::active(),
+                    ) {
+                        actions.push(SettingsAction::SetDailyChange(choice));
                     }
                 },
             );
+        }
+        SettingsSection::Graphics => {
+            let mut graphics_actions = Vec::new();
+            page_shell(
+                &mut page,
+                section,
+                tr!("If the mouse feels sticky inside DegenView, try turning VSync off."),
+                |ui| {
+                    crate::ui::settings::graphics::body(
+                        ui,
+                        &mut state.graphics,
+                        &input.graphics,
+                        &mut graphics_actions,
+                    )
+                },
+            );
+            actions.extend(graphics_actions.into_iter().map(SettingsAction::Graphics));
         }
         SettingsSection::PineStudio => {
             crate::ui::settings::pine_studio::page(
@@ -449,13 +530,35 @@ pub fn show(
             );
         }
         SettingsSection::Alpaca => {
-            let store = AlpacaCredentialsStore::shared();
             page_shell(
                 &mut page,
                 section,
                 tr!("Connect Alpaca to chart US stocks and ETFs in DegenView."),
-                |ui| api_keys::alpaca_body(ui, &mut state.api_keys, store),
+                |ui| api_keys::alpaca_body(ui, &mut forms.api_keys),
             );
+        }
+        SettingsSection::Oanda => {
+            page_shell(
+                &mut page,
+                section,
+                tr!("Connect Oanda to chart forex, metals and index CFDs in DegenView."),
+                |ui| api_keys::oanda_body(ui, &mut forms.api_keys),
+            );
+        }
+        SettingsSection::Tiingo => {
+            let mut tiingo_actions = Vec::new();
+            page_shell(
+                &mut page,
+                section,
+                tr!(
+                    "Connect Tiingo's free plan to chart forex pairs, metals and index CFDs, with their history kept on this computer."
+                ),
+                |ui| {
+                    api_keys::tiingo_body(ui, &mut forms.api_keys);
+                    tiingo::history_body(ui, &mut state.tiingo, &mut tiingo_actions);
+                },
+            );
+            actions.extend(tiingo_actions.into_iter().map(SettingsAction::Tiingo));
         }
         SettingsSection::Brokers => {
             page_shell(
@@ -476,12 +579,11 @@ pub fn show(
             );
         }
         SettingsSection::CoinMarketCap => {
-            let store = CoinMarketCapKeyStore::shared();
             page_shell(
                 &mut page,
                 section,
                 tr!("Market sentiment charts, with optional higher API rate limits."),
-                |ui| api_keys::coinmarketcap_body(ui, &mut state.api_keys, store),
+                |ui| api_keys::coinmarketcap_body(ui, &mut forms.api_keys),
             );
         }
         SettingsSection::Ai => {
@@ -492,9 +594,38 @@ pub fn show(
                 tr!(
                     "Describe a change and an AI model edits your Pine script, using your own API key."
                 ),
-                |ui| crate::ui::settings::ai::body(ui, &mut state.ai, &input.ai, &mut ai_actions),
+                |ui| {
+                    crate::ui::settings::ai::body(
+                        ui,
+                        &mut forms.ai,
+                        &AiSettingsInput {
+                            prefs: &form_inputs.ai_prefs,
+                        },
+                        &mut ai_actions,
+                    )
+                },
             );
-            actions.extend(ai_actions.into_iter().map(SettingsAction::Ai));
+            actions.extend(
+                ai_actions
+                    .into_iter()
+                    .map(|action| SettingsAction::Form(FormAction::Ai(action))),
+            );
+        }
+        SettingsSection::SecEdgar => {
+            page_shell(
+                &mut page,
+                section,
+                tr!("Load earnings dates and company filings from the SEC."),
+                |ui| {
+                    if let Some(contact) = crate::ui::settings::sec_edgar::body(
+                        ui,
+                        &mut forms.sec_edgar,
+                        &form_inputs.sec_contact,
+                    ) {
+                        actions.push(SettingsAction::Form(FormAction::SetSecContact(contact)));
+                    }
+                },
+            );
         }
         SettingsSection::Network => {
             let mut network_actions = Vec::new();
@@ -535,14 +666,9 @@ pub fn show(
         }
         SettingsSection::Mcp => {
             let mut mcp_actions = Vec::new();
-            page_shell(
-                &mut page,
-                section,
-                tr!(
-                    "Let AI assistants and automation on this Mac inspect DegenView, with permissions you control."
-                ),
-                |ui| mcp::body(ui, &mut state.mcp, &input.mcp, &mut mcp_actions),
-            );
+            page_shell(&mut page, section, crate::platform::mcp_page_hint(), |ui| {
+                mcp::body(ui, &mut state.mcp, &input.mcp, &mut mcp_actions)
+            });
             actions.extend(mcp_actions.into_iter().map(SettingsAction::Mcp));
         }
         SettingsSection::Snapshots => {
@@ -570,6 +696,12 @@ pub fn show(
             if let Some(channel) = about.channel {
                 actions.push(SettingsAction::SetUpdateChannel(channel));
             }
+            if let Some(enabled) = about.nex_on_quit {
+                actions.push(SettingsAction::SetNexOnQuit(enabled));
+            }
+            if about.open_setup {
+                actions.push(SettingsAction::OpenSetupAssistant);
+            }
         }
         SettingsSection::Sync => {
             page_shell(
@@ -594,23 +726,61 @@ pub fn show(
             actions.extend(webhook_actions.into_iter().map(SettingsAction::Webhook));
         }
     }
+    ask_to_restart(ui.ctx(), state, &mut actions);
     actions
 }
 
+/// After a language is picked: offers to restart now, since the language applies at the next start.
+/// "Later" leaves the choice saved; the language card does not ask again.
+fn ask_to_restart(
+    ctx: &egui::Context,
+    state: &mut SettingsState,
+    actions: &mut Vec<SettingsAction>,
+) {
+    if !state.restart_prompt {
+        return;
+    }
+    let outcome = kit::alert(
+        ctx,
+        egui::Id::unique("settings-language-restart"),
+        &kit::Alert {
+            icon: Icon::Cycle,
+            tint: kit::ORANGE,
+            title: tr!("Restart to change the language?"),
+            message: tr!("DegenView will close and reopen."),
+            accept: tr!("Restart Now"),
+            dismiss: tr!("Later"),
+            cautious: false,
+        },
+    );
+    match outcome {
+        Some(kit::ConfirmOutcome::Confirmed) => {
+            state.restart_prompt = false;
+            actions.push(SettingsAction::Restart);
+        }
+        Some(kit::ConfirmOutcome::Cancelled) => state.restart_prompt = false,
+        None => {}
+    }
+}
+
 /// The rows of icon-and-title sections: flat, the selected one lightly filled.
+/// From one sidebar row's top to the next: every section fits the smallest window.
+pub(super) const SIDEBAR_ROW: f32 = 29.0;
+pub(super) const SIDEBAR_TOP: f32 = 10.0;
+
 fn sidebar(ui: &mut egui::Ui, state: &mut SettingsState) {
     let area = ui.max_rect();
-    let mut y = area.top() + 10.0;
+    let mut y = area.top() + SIDEBAR_TOP;
     for section in SettingsSection::visible() {
         let rect = Rect::from_min_size(
             Pos2::new(area.left() + 10.0, y),
-            Vec2::new(area.width() - 20.0, 30.0),
+            Vec2::new(area.width() - 20.0, SIDEBAR_ROW - 1.0),
         );
-        y += 32.0;
+        y += SIDEBAR_ROW;
         let response = ui
             .interact(
                 rect,
-                egui::Id::new(("settings-section", section.key())),
+                egui::Id::unique(("settings-section", section.key())),
                 Sense::click(),
             )
             .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -858,7 +1028,8 @@ fn notifications_page(ui: &mut egui::Ui, input: &SettingsInput, actions: &mut Ve
                 }
                 for provider in &health.providers {
                     kit::divider(ui);
-                    row(ui, provider.source.display_name(), |ui| {
+                    let listing = Listing::new(provider.source, provider.market);
+                    row(ui, &labels::listing(listing), |ui| {
                         kit::status_badge(
                             ui,
                             &provider_label(
@@ -1128,6 +1299,103 @@ mod tests {
         theme::apply(&screen.ctx, crate::ui::theme::AppTheme::Dark);
         let (_, last) = draw_appearance_page(&mut screen, Locale::ENGLISH);
         assert_eq!(Screen::truncated_text(&last), Vec::<String>::new());
+    }
+
+    /// One frame of the restart question, with `events` arriving in it.
+    fn restart_question_frame(
+        ctx: &egui::Context,
+        state: &mut SettingsState,
+        time: f64,
+        events: Vec<egui::Event>,
+    ) -> Vec<SettingsAction> {
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0))),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        let mut actions = Vec::new();
+        let mut output = ctx.run_ui(raw, |ui| ask_to_restart(ui.ctx(), state, &mut actions));
+        // Nothing paints the textures this frame asked for.
+        output.textures_delta.clear();
+        actions
+    }
+
+    fn key_press(pressed: bool) -> egui::Event {
+        egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: Some(egui::Key::Escape),
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn nothing_is_asked_until_a_language_is_picked() {
+        let ctx = egui::Context::default();
+        let mut state = SettingsState::default();
+        for step in 0..3 {
+            assert!(
+                restart_question_frame(&ctx, &mut state, f64::from(step) * 0.1, vec![]).is_empty()
+            );
+        }
+        assert!(!state.restart_prompt);
+    }
+
+    #[test]
+    fn later_closes_the_question_and_asks_for_no_restart() {
+        let ctx = egui::Context::default();
+        let mut state = SettingsState {
+            restart_prompt: true,
+            ..SettingsState::default()
+        };
+        for step in 0..3 {
+            let actions = restart_question_frame(&ctx, &mut state, f64::from(step) * 0.1, vec![]);
+            assert!(actions.is_empty());
+        }
+        assert!(state.restart_prompt, "it waits for an answer");
+        // Escape dismisses the dialog.
+        let mut actions = restart_question_frame(&ctx, &mut state, 0.4, vec![key_press(true)]);
+        actions.extend(restart_question_frame(
+            &ctx,
+            &mut state,
+            0.5,
+            vec![key_press(false)],
+        ));
+        assert!(actions.is_empty(), "{actions:?}");
+        assert!(!state.restart_prompt);
+    }
+
+    #[test]
+    fn restart_now_asks_the_host_to_restart() {
+        let ctx = egui::Context::default();
+        let mut state = SettingsState {
+            restart_prompt: true,
+            ..SettingsState::default()
+        };
+        for step in 0..3 {
+            restart_question_frame(&ctx, &mut state, f64::from(step) * 0.1, vec![]);
+        }
+        let enter = |pressed| egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: Some(egui::Key::Enter),
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut actions = restart_question_frame(&ctx, &mut state, 0.4, vec![enter(true)]);
+        actions.extend(restart_question_frame(
+            &ctx,
+            &mut state,
+            0.5,
+            vec![enter(false)],
+        ));
+        assert!(
+            matches!(actions.as_slice(), [SettingsAction::Restart]),
+            "{actions:?}"
+        );
+        assert!(!state.restart_prompt);
     }
 
     #[test]

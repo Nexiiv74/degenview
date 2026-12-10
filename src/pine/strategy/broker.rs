@@ -2,7 +2,9 @@
 //! value type the runtime keeps inside its per-bar state.
 
 use super::{OpenTrade, StrategyReport, StrategySettings, Trade};
-use crate::model::Kline;
+use crate::pine::runtime::rewind::Log;
+use degenview_market_core::Kline;
+use degenview_market_core::market::bucket::Grid;
 
 pub const EPSILON: f64 = 1e-12;
 const MAX_FILLS_PER_SEGMENT: usize = 64;
@@ -151,10 +153,10 @@ pub struct Trigger {
 pub struct Broker {
     pub settings: StrategySettings,
     pub open_trades: Vec<OpenTrade>,
-    pub closed_trades: Vec<Trade>,
+    pub closed_trades: Log<Trade>,
     pub net_profit: f64,
     pub orders: Vec<Order>,
-    equity_curve: Vec<f64>,
+    equity_curve: Log<f64>,
     extremes: super::EquityExtremes,
     last_close: f64,
     next_sequence: usize,
@@ -164,6 +166,8 @@ pub struct Broker {
     consecutive_loss_days: usize,
     /// The time zone the trading days are counted in (the exchange's).
     pub zone: Option<&'static str>,
+    /// Where the chart's candles are cut: a stock's day with a night begins the evening before.
+    pub grid: Grid,
 }
 
 impl Broker {
@@ -172,10 +176,10 @@ impl Broker {
         Self {
             settings,
             open_trades: Vec::new(),
-            closed_trades: Vec::new(),
+            closed_trades: Log::default(),
             net_profit: 0.0,
             orders: Vec::new(),
-            equity_curve: Vec::new(),
+            equity_curve: Log::default(),
             extremes,
             last_close: 0.0,
             next_sequence: 0,
@@ -184,7 +188,38 @@ impl Broker {
             day: None,
             consecutive_loss_days: 0,
             zone: None,
+            grid: Grid::Utc,
         }
+    }
+
+    // MARK: Rollback
+
+    /// Marks the trade list and the equity curve, which grow with the chart, and returns a copy of
+    /// the rest for `rewind` (see `runtime::rewind`).
+    pub(crate) fn checkpoint(&mut self) -> Self {
+        self.closed_trades.checkpoint();
+        self.equity_curve.checkpoint();
+        let trades = std::mem::take(&mut self.closed_trades);
+        let curve = std::mem::take(&mut self.equity_curve);
+        let rest = self.clone();
+        self.closed_trades = trades;
+        self.equity_curve = curve;
+        rest
+    }
+
+    /// Puts back what `checkpoint` found, given what it returned.
+    pub(crate) fn rewind(&mut self, mut mark: Self) {
+        self.closed_trades.rewind();
+        self.equity_curve.rewind();
+        mark.closed_trades = std::mem::take(&mut self.closed_trades);
+        mark.equity_curve = std::mem::take(&mut self.equity_curve);
+        *self = mark;
+    }
+
+    /// Keeps what happened since the newest checkpoint.
+    pub(crate) fn release(&mut self) {
+        self.closed_trades.release();
+        self.equity_curve.release();
     }
 
     // MARK: Position and equity
@@ -256,9 +291,9 @@ impl Broker {
     pub fn report(&self) -> StrategyReport {
         StrategyReport {
             settings: self.settings.clone(),
-            trades: self.closed_trades.clone(),
+            trades: self.closed_trades.to_vec(),
             open_trades: self.open_trades.clone(),
-            equity: self.equity_curve.clone(),
+            equity: self.equity_curve.to_vec(),
             open_profit: self.open_profit(self.last_close) - self.open_entry_commission(),
             chart: crate::model::ChartKind::Standard,
         }
@@ -266,8 +301,12 @@ impl Broker {
 
     // MARK: Risk rules
 
-    /// The number of the trading day `millis` falls in, in the broker's zone.
+    /// The number of the trading day `millis` falls in: a stock's session day, else the date in
+    /// the broker's zone.
     fn local_day(&self, millis: i64) -> i64 {
+        if self.grid.is_us_session() {
+            return self.grid.session_day(millis);
+        }
         let offset = crate::pine::time::zone_offset_secs(self.zone, millis);
         (millis + offset * 1_000).div_euclid(86_400_000)
     }
@@ -1067,6 +1106,16 @@ mod tests {
             slippage: 0,
             ..StrategySettings::default()
         }
+    }
+
+    #[test]
+    fn a_stocks_night_counts_for_the_day_it_leads_into() {
+        let mut broker = Broker::new(settings());
+        broker.grid = Grid::Us24h;
+        // 8 December 2026, New York is five hours behind UTC.
+        let at = |day: i64, hour: i64| (20_795 + day) * 86_400_000 + (hour + 5) * 3_600_000;
+        assert_eq!(broker.local_day(at(0, 21)), broker.local_day(at(1, 10)));
+        assert_ne!(broker.local_day(at(0, 19)), broker.local_day(at(0, 21)));
     }
 
     #[test]

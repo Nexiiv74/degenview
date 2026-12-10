@@ -15,13 +15,15 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use icu_calendar::Date;
+use icu_calendar::{Date, Gregorian};
 use icu_datetime::DateTimeFormatter;
-use icu_datetime::fieldsets::{E, MD, MDE, MDT, YM, YMD, YMDE};
+use icu_datetime::fieldsets::{E, M, MD, MDE, MDT, YM, YMD, YMDE};
 use icu_datetime::options::TimePrecision;
+use icu_datetime::pattern::{DateTimePattern, FixedCalendarDateTimeNames, WeekdayNameLength};
 use icu_locale_core::Locale as IcuLocale;
 use icu_locale_core::extensions::unicode::{key, value};
 use icu_time::{DateTime, Time};
+use writeable::TryWriteable;
 
 use super::{Locale, current};
 
@@ -86,6 +88,7 @@ formatter!(weekday_month_day_formatter, MDE, MDE::long());
 formatter!(weekday_month_day_year_formatter, YMDE, YMDE::long());
 formatter!(month_year_formatter, YM, YM::long());
 formatter!(month_year_short_formatter, YM, YM::medium());
+formatter!(month_short_formatter, M, M::medium());
 formatter!(weekday_long_formatter, E, E::long());
 formatter!(weekday_short_formatter, E, E::short());
 
@@ -204,6 +207,16 @@ pub fn weekday_month_day(date: (i64, i64, i64), year: bool) -> String {
     })
 }
 
+/// "Fri": the short weekday of a date. `None` for a day that is not on the calendar.
+pub fn weekday_short_of(year: i64, month: i64, day: i64) -> Option<String> {
+    let date = iso(year, month, day)?;
+    Some(plain_spaces(
+        weekday_short_formatter(Clock::Day24)
+            .format(&date)
+            .to_string(),
+    ))
+}
+
 /// "October 2026"
 pub fn month_year(year: i64, month: i64) -> String {
     iso(year, month, 1).map_or_else(
@@ -219,6 +232,20 @@ pub fn month_year_short(year: i64, month: i64) -> String {
         |date| {
             plain_spaces(
                 month_year_short_formatter(Clock::Day24)
+                    .format(&date)
+                    .to_string(),
+            )
+        },
+    )
+}
+
+/// "Oct": the month alone, abbreviated, for an axis that has little room. `month` counts from 1.
+pub fn month_short(month: i64) -> String {
+    iso(2026, month, 1).map_or_else(
+        || month.to_string(),
+        |date| {
+            plain_spaces(
+                month_short_formatter(Clock::Day24)
                     .format(&date)
                     .to_string(),
             )
@@ -254,14 +281,29 @@ pub fn weekday_short(day: usize) -> String {
     })
 }
 
-/// "M" for Monday … "S" for Sunday: the column heads of a calendar. The first letter of the
-/// language's short name, capitalised.
+/// "M" for Monday … "S" for Sunday: the column heads of a calendar. CLDR's narrow stand-alone name:
+/// the first letter of a longer name is not one ("周一" … "周日" all start alike, and a Devanagari
+/// name loses its vowel sign).
 pub fn weekday_initial(day: usize) -> String {
-    weekday_short(day)
-        .chars()
-        .next()
-        .map(|first| first.to_uppercase().collect())
-        .unwrap_or_default()
+    let Some(date) = weekday_date(day) else {
+        return String::new();
+    };
+    let locale = formatting_locale(current().icu(), Clock::Day24);
+    let Ok(mut names) = FixedCalendarDateTimeNames::<Gregorian, E>::try_new((&locale).into())
+    else {
+        return String::new();
+    };
+    let (Ok(_), Ok(pattern)) = (
+        names.include_weekday_names(WeekdayNameLength::StandaloneNarrow),
+        "ccccc".parse::<DateTimePattern>(),
+    ) else {
+        return String::new();
+    };
+    names
+        .with_pattern_unchecked(&pattern)
+        .format(&date.to_calendar(Gregorian))
+        .try_write_to_string()
+        .map_or_else(|_| String::new(), |name| name.into_owned())
 }
 
 #[cfg(test)]
@@ -295,6 +337,20 @@ mod tests {
         assert_eq!(month_year(2026, 5), "May 2026");
         assert_eq!(month_year_short(2026, 10), "Oct 2026");
         assert_eq!(month_year_short(2026, 5), "May 2026");
+        assert_eq!(month_short(10), "Oct");
+        assert_eq!(month_short(5), "May");
+        assert_eq!(month_short(13), "13");
+    }
+
+    #[test]
+    fn a_date_names_its_own_weekday() {
+        assert_eq!(weekday_short_of(2026, 12, 4).as_deref(), Some("Fri"));
+        assert_eq!(weekday_short_of(2005, 1, 1).as_deref(), Some("Sat"));
+        assert_eq!(weekday_short_of(2026, 2, 31), None);
+        let in_chinese = Locale::from_tag("zh").expect("a catalog");
+        with_locale(in_chinese, || {
+            assert_eq!(weekday_short_of(2026, 12, 4).as_deref(), Some("周五"));
+        });
     }
 
     #[test]
@@ -319,6 +375,17 @@ mod tests {
             "Mon Tue Wed Thu Fri Sat Sun"
         );
         assert_eq!(weekday_name(9), "Sunday");
+    }
+
+    #[test]
+    fn calendar_heads_tell_the_days_apart_in_every_script() {
+        let heads = |tag: &str| {
+            with_locale(Locale::from_tag(tag).expect("a catalog"), || {
+                (0..7).map(weekday_initial).collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(heads("zh"), ["一", "二", "三", "四", "五", "六", "日"]);
+        assert_eq!(heads("hi"), ["सो", "मं", "बु", "गु", "शु", "श", "र"]);
     }
 
     #[test]

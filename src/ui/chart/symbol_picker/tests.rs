@@ -1,11 +1,18 @@
 use super::*;
 use crate::model::portfolio::card::CardKind;
 use crate::model::watchlist::quote::Freshness;
-use crate::service::EventInfo;
-use crate::service::net::http;
+use crate::service::discovery::coin_index::CoinIndex;
+use crate::service::discovery::names::Listed;
 use crate::ui::render_tests::{Screen, gallery_dir};
+use degenview_market::error::{ErrorKind, ProviderError};
+use degenview_market::ports::http;
+use degenview_market::venue::options::{OptionChain, OptionQuote};
+use degenview_market::venue::search::EventInfo;
+use degenview_market_core::calendar::civil_from_days;
+use degenview_market_core::market::option;
+use degenview_market_core::{Kline, Timeframe};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn pair(source: DataSource, symbol: &str, base: &str, quote: &str) -> SearchResult {
     SearchResult::new(source, symbol, symbol).pair(base, quote)
@@ -28,23 +35,41 @@ fn stub_search(source: DataSource, query: &str) -> Result<Vec<SearchResult>, Pro
             pair(Coinbase, "BTC-USD", "BTC", "USD"),
         ]),
         (DexScreener, "btc") => Ok(vec![
-            pair(DexScreener, "WBTC/WETH", "WBTC", "WETH"),
-            pair(DexScreener, "BTC/USDC", "BTC", "USDC"),
+            pair(DexScreener, "WBTC/WETH", "WBTC", "WETH")
+                .named(Some("Wrapped BTC"), Some("Wrapped Ether")),
+            pair(DexScreener, "BTC/USDC", "BTC", "USDC").named(Some("Bitcoin"), Some("USD Coin")),
         ]),
         (CoinGecko, "btc") => Ok(vec![SearchResult::new(CoinGecko, "BTC", "bitcoin")]),
+        (DataSource::Yahoo, "appl") => Ok(vec![SearchResult::new(
+            DataSource::Yahoo,
+            "AAPL — Apple Inc.",
+            "AAPL",
+        )]),
         (Alpaca, "btc") => Ok(vec![SearchResult::new(
             Alpaca,
             "BTC — Grayscale Bitcoin Mini Trust",
             "BTC",
         )]),
         (Binance, "btcusdt") => Ok(vec![pair(Binance, "BTCUSDT", "BTC", "USDT")]),
+        (DataSource::CryptoCap, "total") => Ok(vec![SearchResult::new(
+            DataSource::CryptoCap,
+            "TOTAL — Crypto Total Market Cap",
+            "TOTAL",
+        )]),
+        (DexScreener, "total") => Ok(vec![pair(DexScreener, "TOTAL/USDC", "TOTAL", "USDC")]),
         (Alpaca, "aapl") => Ok(vec![SearchResult::new(Alpaca, "AAPL — Apple Inc.", "AAPL")]),
+        (Alpaca, "spy") => Ok(vec![
+            SearchResult::new(Alpaca, "SPY — SPDR S&P 500 ETF Trust", "SPY").fund(true),
+            SearchResult::new(Alpaca, "SPYG — Spyglass Corp.", "SPYG"),
+        ]),
         (Binance, "eth") => Ok(vec![
             pair(Binance, "ETHUSDT", "ETH", "USDT"),
             pair(Binance, "ETHBTC", "ETH", "BTC"),
         ]),
         (Coinbase, "eth") => Ok(vec![pair(Coinbase, "ETH-USD", "ETH", "USD")]),
-        (Alpaca, _) => Err(ProviderError::MissingKey),
+        (Alpaca, _) => Err(ProviderError::new(Alpaca, ErrorKind::MissingKey)),
+        (DataSource::Oanda, "eurusd") => Ok(vec![pair(DataSource::Oanda, "EUR_USD", "EUR", "USD")]),
+        (DataSource::Oanda, _) => Err(ProviderError::new(DataSource::Oanda, ErrorKind::MissingKey)),
         (DataSource::Polymarket, "fed") => Ok(vec![
             chance(DataSource::Polymarket, "Fed decision", "Cut", Some(0.2)),
             chance(DataSource::Polymarket, "Fed decision", "Hold", Some(0.7)),
@@ -55,7 +80,10 @@ fn stub_search(source: DataSource, query: &str) -> Result<Vec<SearchResult>, Pro
             chance(DataSource::Kalshi, "Fed rate", "Above 5%", Some(0.6)),
             chance(DataSource::Kalshi, "Fed rate", "Below 5%", Some(0.3)),
         ]),
-        (DataSource::Kalshi, "boom") => Err(ProviderError::other("Kalshi is down")),
+        (DataSource::Kalshi, "boom") => Err(ProviderError::refused(
+            degenview_market_core::DataSource::Kalshi,
+            "Kalshi is down",
+        )),
         _ => Ok(Vec::new()),
     }
 }
@@ -63,11 +91,12 @@ fn stub_search(source: DataSource, query: &str) -> Result<Vec<SearchResult>, Pro
 /// One choice of a prediction event, as a provider lists it.
 fn chance(source: DataSource, event: &str, label: &str, chance: Option<f64>) -> SearchResult {
     SearchResult {
+        etf: false,
         price: chance,
         event: Some(EventInfo {
             title: event.into(),
             stats: Box::new(if event == "Fed decision" {
-                crate::service::EventStats {
+                degenview_market::venue::search::EventStats {
                     volume: Some(31_625_167),
                     volume_24h: Some(4_615_988),
                     liquidity: Some(1_834_558),
@@ -80,7 +109,7 @@ fn chance(source: DataSource, event: &str, label: &str, chance: Option<f64>) -> 
                     ),
                 }
             } else {
-                crate::service::EventStats::default()
+                degenview_market::venue::search::EventStats::default()
             }),
             ..EventInfo::default()
         }),
@@ -117,9 +146,109 @@ fn stub_related(asset: &str) -> Vec<SearchResult> {
 
 const STUB: Backend = Backend {
     search: stub_search,
+    known: |_, _| Vec::new(),
     related: stub_related,
     trending: stub_trending,
+    coin_names: stub_coin_names,
+    listed_names: stub_listed_names,
+    candles: stub_candles,
+    chain: stub_chain,
 };
+
+/// Seven strikes either way for AAPL and forty for NVDA (more than the list shows at once), two
+/// dates; no options on anything else.
+fn stub_chain(
+    _: DataSource,
+    underlying: &str,
+    expiry: Option<i64>,
+) -> Result<OptionChain, ProviderError> {
+    if underlying != "AAPL" && underlying != "NVDA" {
+        return Ok(OptionChain {
+            underlying: underlying.to_owned(),
+            ..OptionChain::default()
+        });
+    }
+    let near = option::parse("AAPL261218C00200000")
+        .expect("contract")
+        .expiry_day;
+    let day = expiry.unwrap_or(near);
+    let (_, month, date) = civil_from_days(day);
+    let side = |letter: char| {
+        (0..if underlying == "NVDA" { 40 } else { 7 })
+            .map(|step: u32| {
+                let strike = 185 + step * 5;
+                OptionQuote {
+                    symbol: format!(
+                        "{underlying}26{month:02}{date:02}{letter}{:08}",
+                        strike * 1_000
+                    ),
+                    strike: f64::from(strike),
+                    last: Some((40.0 - f64::from(step) * 5.0).abs() + 1.25),
+                    bid: Some(4.3),
+                    ask: Some(4.4),
+                    volume: Some(1_200 + u64::from(step)),
+                    open_interest: Some(54_000),
+                    implied_volatility: Some(0.254),
+                    in_the_money: (letter == 'C') == (strike < 202),
+                }
+            })
+            .collect()
+    };
+    Ok(OptionChain {
+        underlying: underlying.to_owned(),
+        underlying_price: Some(201.5),
+        expiries: vec![near, near + 7],
+        expiry: Some(day),
+        calls: side('C'),
+        puts: side('P'),
+    })
+}
+
+/// A day that rose, for every market but the ones that have no history.
+fn stub_candles(
+    source: DataSource,
+    symbol: &str,
+    _timeframe: Timeframe,
+    limit: u32,
+) -> Result<Vec<Kline>, ProviderError> {
+    if symbol.contains("NOHISTORY") {
+        return Err(ProviderError::new(source, ErrorKind::NoData));
+    }
+    let level = if symbol.starts_with("BTC") {
+        75_400.0
+    } else if symbol.starts_with("AAPL") {
+        226.0
+    } else {
+        100.0
+    };
+    Ok((0..i64::from(limit))
+        .map(|index| {
+            let step = index as f64 / 140.0 + (index % 7) as f64 * 0.0007;
+            let close = level * (1.0 + step / 100.0 + ((index as f64 / 9.0).sin()) * 0.0015);
+            Kline {
+                open_time: index * 900_000,
+                close_time: (index + 1) * 900_000 - 1,
+                open: close,
+                high: close,
+                low: close,
+                close,
+                volume: 0.0,
+            }
+        })
+        .collect())
+}
+
+fn stub_coin_names() -> Arc<CoinIndex> {
+    Arc::new(CoinIndex::of(&[
+        ("bitcoin", "btc", "Bitcoin"),
+        ("ethereum", "eth", "Ethereum"),
+        ("tether", "usdt", "Tether"),
+    ]))
+}
+
+fn stub_listed_names() -> Arc<Listed> {
+    Arc::new(Listed::default())
+}
 
 fn press(key: Key, modifiers: Modifiers) -> egui::Event {
     egui::Event::Key {
@@ -165,7 +294,7 @@ impl Rig {
             crate::store::Store::open_in_memory().expect("in-memory store"),
         ));
         let mut picker = SymbolPicker::with_backend(store.clone(), STUB);
-        picker.open(query);
+        picker.open(query, None);
         let screen = Screen::new(vec2(width, height));
         egui_extras::install_image_loaders(&screen.ctx);
         let mut rig = Self {
@@ -182,6 +311,30 @@ impl Rig {
         };
         rig.settle();
         rig
+    }
+
+    /// The middle of the leftmost place `text` is painted: its row in the list.
+    fn at_text(&mut self, text: &str) -> egui::Pos2 {
+        fn find(shape: &egui::Shape, text: &str, found: &mut Vec<egui::Pos2>) {
+            match shape {
+                egui::Shape::Text(painted) if painted.galley.text() == text => {
+                    found.push(painted.pos + painted.galley.size() / 2.0);
+                }
+                egui::Shape::Vec(shapes) => {
+                    shapes.iter().for_each(|shape| find(shape, text, found));
+                }
+                _ => {}
+            }
+        }
+        let output = self.frame_with_output(Vec::new()).1;
+        let mut found = Vec::new();
+        for clipped in &output.shapes {
+            find(&clipped.shape, text, &mut found);
+        }
+        found
+            .into_iter()
+            .min_by(|a, b| a.x.total_cmp(&b.x))
+            .unwrap_or_else(|| panic!("{text} is not painted"))
     }
 
     fn frame(&mut self, events: Vec<egui::Event>) -> Option<Output> {
@@ -211,11 +364,40 @@ impl Rig {
         (found, output)
     }
 
-    /// Runs frames until the searches have answered.
+    /// Whether the picker still waits for something it draws: a search (or the pause before it),
+    /// the highlighted asset's other markets, the names or the preview's chart.
+    fn is_waiting(&mut self) -> bool {
+        if !self.picker.is_open() {
+            return false;
+        }
+        let ctx = self.screen.ctx.clone();
+        let highlighted = self.picker.highlighted.as_ref().and_then(Item::market);
+        let highlighted = highlighted.cloned();
+        self.picker.listing(&ctx).searching
+            || highlighted.is_some_and(|of| self.picker.search.related(&ctx, &of).is_none())
+            || self.picker.caches.names.is_loading()
+            || self.picker.caches.chart.is_loading(&ctx)
+    }
+
+    /// Runs frames until every answer is in and drawn, then a few more for egui's animations
+    /// (the harness's clock moves a tenth of a second a frame).
     fn settle(&mut self) {
-        for _ in 0..40 {
+        /// Frames in a row with nothing to wait for.
+        const STILL: usize = 5;
+        // Only ends a test whose answer never comes; nothing waits this long when it does.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut still = 0;
+        while still < STILL {
+            // Idle on both sides of the frame: it drew every answer and asked for nothing new.
+            let idle = !self.is_waiting();
             self.frame(Vec::new());
-            std::thread::sleep(Duration::from_millis(10));
+            if idle && !self.is_waiting() {
+                still += 1;
+            } else {
+                still = 0;
+                assert!(Instant::now() < deadline, "the picker never settled");
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
     }
 
@@ -261,6 +443,8 @@ fn item_name(item: &Item) -> String {
         Item::Market(result) | Item::Choice(result) => result.symbol.clone(),
         Item::Event(head) => head.title.clone(),
         Item::Tile(tile) => tile.title.clone(),
+        Item::Underlying(result) => result.full_symbol.clone(),
+        Item::Contract(contract) => contract.result.full_symbol.clone(),
     }
 }
 
@@ -435,8 +619,24 @@ fn tab_walks_the_market_tabs_and_each_narrows_the_list() {
     assert_eq!(rig.names(), ["BTC — Grayscale Bitcoin Mini Trust"]);
     rig.key(Key::Tab, Modifiers::NONE);
     rig.settle();
+    assert_eq!(rig.picker.scope, Scope::Etfs);
+    assert!(rig.names().is_empty());
+    rig.key(Key::Tab, Modifiers::NONE);
+    rig.settle();
+    assert_eq!(rig.picker.scope, Scope::Indices);
+    assert!(rig.names().is_empty());
+    rig.key(Key::Tab, Modifiers::NONE);
+    rig.settle();
     assert_eq!(rig.picker.scope, Scope::Crypto);
     assert!(!rig.names().iter().any(|name| name.contains("Grayscale")));
+    rig.key(Key::Tab, Modifiers::NONE);
+    rig.settle();
+    assert_eq!(rig.picker.scope, Scope::Forex);
+    assert!(!rig.names().iter().any(|name| name.contains("Grayscale")));
+    rig.key(Key::Tab, Modifiers::NONE);
+    assert_eq!(rig.picker.scope, Scope::Futures);
+    rig.key(Key::Tab, Modifiers::NONE);
+    assert_eq!(rig.picker.scope, Scope::Options);
     rig.key(Key::Tab, Modifiers::NONE);
     assert_eq!(rig.picker.scope, Scope::Predictions);
     rig.key(Key::Tab, Modifiers::NONE);
@@ -445,6 +645,160 @@ fn tab_walks_the_market_tabs_and_each_narrows_the_list() {
     assert_eq!(rig.picker.scope, Scope::Watchlists);
     rig.key(Key::Tab, Modifiers::NONE);
     assert_eq!(rig.picker.scope, Scope::All);
+}
+
+/// A picker on the Options tab with AAPL's chain open.
+fn apple_chain() -> Rig {
+    let mut rig = Rig::new(1100.0, "");
+    rig.picker.set_scope(Scope::Options);
+    rig.type_text("appl");
+    assert_eq!(rig.names(), ["AAPL"]);
+    // Return on the stock opens its chain instead of picking it.
+    assert!(rig.key(Key::Enter, Modifiers::NONE).is_none());
+    rig.settle();
+    rig
+}
+
+#[test]
+fn a_stock_opens_its_chain_and_return_takes_the_strike_at_the_money() {
+    let mut rig = apple_chain();
+    assert_eq!(rig.picker.options.underlying(), Some("AAPL"));
+    assert_eq!(rig.names().len(), 7);
+    let Some(Output::Replace(picked)) = rig.key(Key::Enter, Modifiers::NONE) else {
+        panic!("a contract replaces the chart's market");
+    };
+    // 200 is the strike nearest the share's 201.50.
+    assert_eq!(picked.full_symbol, "AAPL261218C00200000");
+    assert_eq!(picked.source, DataSource::Yahoo);
+    assert!(!rig.picker.is_open());
+}
+
+#[test]
+fn the_stocks_open_at_their_top_after_a_chain_scrolled_down() {
+    let mut rig = Rig::new(1100.0, "");
+    rig.picker.set_scope(Scope::Options);
+    rig.picker.open_chain(DataSource::Yahoo, "NVDA");
+    rig.settle();
+    // Down to the last of the forty, from the one at the money.
+    for _ in 0..36 {
+        rig.key(Key::ArrowDown, Modifiers::NONE);
+    }
+    rig.settle();
+    rig.key(Key::Escape, Modifiers::NONE);
+    rig.settle();
+    // In the list at the left, not only in the preview of the highlighted row.
+    let first = rig.names()[0].clone();
+    assert!(rig.at_text(&first).x < 400.0, "{first} is scrolled out");
+}
+
+#[test]
+fn the_chain_switches_sides_narrows_by_strike_and_escape_leads_back_before_it_closes() {
+    let mut rig = apple_chain();
+    rig.key(Key::ArrowRight, Modifiers::NONE);
+    rig.settle();
+    assert!(rig.names().iter().all(|name| name.contains('P')));
+    rig.type_text("19");
+    assert_eq!(rig.names(), ["AAPL261218P00190000", "AAPL261218P00195000"]);
+    rig.key(Key::Escape, Modifiers::NONE);
+    rig.settle();
+    assert!(rig.picker.is_open());
+    assert_eq!(rig.picker.options.underlying(), None);
+    rig.key(Key::Escape, Modifiers::NONE);
+    assert!(!rig.picker.is_open());
+}
+
+#[test]
+fn a_letter_in_a_chain_searches_for_another_stock() {
+    let mut rig = apple_chain();
+    rig.type_text("m");
+    assert_eq!(rig.picker.options.underlying(), None);
+    assert_eq!(rig.picker.query(), "m");
+}
+
+#[test]
+fn another_tab_does_not_inherit_a_chains_strike_filter() {
+    let mut rig = apple_chain();
+    rig.type_text("19");
+    rig.picker.set_scope(Scope::All);
+    assert_eq!(rig.picker.query(), "");
+    rig.picker.set_scope(Scope::Options);
+    assert_eq!(rig.picker.options.underlying(), None);
+}
+
+#[test]
+fn a_chart_of_an_option_opens_its_chain_at_its_strike() {
+    let mut rig = Rig::new(1100.0, "");
+    rig.picker
+        .open("AAPL261218P00210000", Some(DataSource::Alpaca));
+    rig.settle();
+    assert_eq!(rig.picker.options.source(), Some(DataSource::Alpaca));
+    assert_eq!(rig.picker.scope, Scope::Options);
+    assert_eq!(rig.picker.query(), "");
+    let highlighted = rig.picker.highlighted().expect("a contract");
+    assert_eq!(highlighted.symbol, "AAPL261218P00210000");
+    rig.settle();
+}
+
+#[test]
+fn a_stock_without_options_says_so_and_leads_back() {
+    let mut rig = Rig::new(1100.0, "");
+    rig.picker.set_scope(Scope::Options);
+    rig.picker.open_chain(DataSource::Yahoo, "MSFT");
+    rig.settle();
+    assert!(rig.names().is_empty());
+    rig.at_text("No options for MSFT");
+    rig.key(Key::Backspace, Modifiers::NONE);
+    rig.settle();
+    assert_eq!(rig.picker.options.underlying(), None);
+    // Before anything is typed the well-known stocks are offered.
+    assert_eq!(rig.heads(), ["Popular"]);
+}
+
+#[test]
+fn the_previews_button_opens_a_stocks_option_chain() {
+    let mut rig = Rig::new(1100.0, "");
+    rig.picker.set_scope(Scope::Options);
+    rig.settle();
+    assert_eq!(rig.picker.options.underlying(), None);
+    let button = rig
+        .screen
+        .ctx
+        .read_response(egui::Id::unique("symbol_picker_action"))
+        .expect("the preview's button")
+        .rect
+        .center();
+    rig.frame(vec![egui::Event::PointerMoved(button)]);
+    assert!(rig.frame(click_at(button)).is_none());
+    assert!(rig.picker.options.underlying().is_some());
+}
+
+#[test]
+fn the_source_chosen_for_a_stock_lists_its_chain() {
+    let mut rig = Rig::new(1100.0, "");
+    rig.picker.set_scope(Scope::Options);
+    assert_eq!(
+        rig.picker.scope.venues(),
+        [DataSource::Alpaca, DataSource::Yahoo]
+    );
+    // Before anything is typed the stocks are the keyless source's, unless another is chosen.
+    rig.settle();
+    let popular = rig.picker.highlighted().expect("a stock");
+    assert_eq!(popular.source, DataSource::Yahoo);
+    rig.picker.set_venue(Some(DataSource::Alpaca));
+    rig.settle();
+    let popular = rig.picker.highlighted().expect("a stock");
+    assert_eq!(popular.source, DataSource::Alpaca);
+    rig.picker.open_chain(DataSource::Alpaca, "AAPL");
+    rig.settle();
+    let contract = rig.picker.highlighted().expect("a contract");
+    assert_eq!(contract.source, DataSource::Alpaca);
+    assert_eq!(contract.symbol, "AAPL261218C00200000");
+    // Tests run with no key saved: an Alpaca contract is held back like its shares.
+    assert!(rig.key(Key::Enter, Modifiers::NONE).is_none());
+    assert_eq!(
+        rig.picker.pick_needs_credentials,
+        Some(SettingsPage::Alpaca)
+    );
 }
 
 #[test]
@@ -466,34 +820,175 @@ fn a_stock_needs_an_alpaca_key_before_it_opens() {
     let output = rig.frame(vec![press(Key::Enter, Modifiers::NONE)]);
     assert!(output.is_none());
     assert!(rig.picker.is_open());
-    assert!(rig.picker.needs_alpaca);
+    assert_eq!(
+        rig.picker.pick_needs_credentials,
+        Some(SettingsPage::Alpaca)
+    );
+}
+
+#[test]
+fn opening_an_oanda_market_without_credentials_prompts_for_oanda_settings() {
+    let mut rig = Rig::new(1100.0, "eurusd");
+    assert_eq!(rig.names(), ["EUR_USD"]);
+    assert!(
+        rig.frame(vec![press(Key::Enter, Modifiers::NONE)])
+            .is_none()
+    );
+    let lookup = rig.picker.lookup();
+    let listing = rig.picker.listing(&rig.screen.ctx);
+    let notice = rig.picker.notice(&listing, &lookup).expect("setup prompt");
+    assert_eq!(notice.settings, Some(SettingsPage::Oanda));
 }
 
 #[test]
 fn a_missing_alpaca_key_is_a_card_with_a_settings_button_not_a_hint() {
     let mut rig = Rig::new(1100.0, "eth");
     let ctx = rig.screen.ctx.clone();
+    let lookup = rig.picker.lookup();
     let listing = rig.picker.listing(&ctx);
     let notice = rig
         .picker
-        .notice(&listing)
+        .notice(&listing, &lookup)
         .expect("stocks cannot be searched");
-    assert_eq!(notice.title, "Stocks need an Alpaca key");
-    assert!(notice.settings);
+    assert_eq!(notice.title, "Get deeper stock history with Alpaca");
+    assert_eq!(notice.settings, Some(SettingsPage::Alpaca));
     // Another failure of the stock search has nothing to set up.
     let mut listing = rig.picker.listing(&ctx);
     listing.errors = vec![(
         DataSource::Alpaca,
-        ProviderError::from(http::Error::Network("timed out".to_owned())),
+        ProviderError::http(
+            DataSource::Alpaca,
+            http::Error::Network("timed out".to_owned()),
+        ),
     )];
-    let notice = rig.picker.notice(&listing).expect("a failure");
+    let notice = rig.picker.notice(&listing, &lookup).expect("a failure");
     assert_eq!(notice.title, "Stocks could not be searched");
-    assert!(!notice.settings);
+    assert_eq!(notice.settings, None);
     // Nothing to say while stocks are not in the scope.
     rig.picker.set_scope(Scope::Crypto);
     rig.settle();
+    let lookup = rig.picker.lookup();
     let listing = rig.picker.listing(&ctx);
-    assert!(rig.picker.notice(&listing).is_none());
+    assert!(rig.picker.notice(&listing, &lookup).is_none());
+}
+
+#[test]
+fn a_missing_oanda_login_prompts_only_where_oanda_is_the_venue() {
+    // On the broad All tab the missing Oanda login is not the empty state: the ordinary
+    // no-results message stays, naming every venue searched.
+    let mut rig = Rig::new(1100.0, "");
+    rig.type_text("zzz");
+    let shown = texts(&mut rig);
+    assert!(
+        shown.iter().any(|text| text
+            == "Nothing matches “zzz”. Searched: Binance, Coinbase, OKX, Kraken, Bybit, Bitget, KuCoin, Gate.io, MEXC, Bitvavo, Bitstamp, Hyperliquid, CRYPTOCAP, DEXScreener, CoinGecko, Alpaca, Yahoo Finance, Tiingo, Oanda, and biquote."),
+        "{shown:?}"
+    );
+    assert!(
+        !shown
+            .iter()
+            .any(|text| text == "Oanda could not be searched"),
+        "{shown:?}"
+    );
+    let ctx = rig.screen.ctx.clone();
+    let lookup = rig.picker.lookup();
+    let listing = rig.picker.listing(&ctx);
+    // The Alpaca card still shows (as it always did on All); no Oanda card does.
+    assert_eq!(
+        rig.picker
+            .notice(&listing, &lookup)
+            .and_then(|n| n.settings),
+        Some(SettingsPage::Alpaca),
+        "no Oanda credential card on the All tab"
+    );
+
+    // On the Forex tab Tiingo still answers, so the missing Oanda login is no card there either.
+    rig.picker.set_scope(Scope::Forex);
+    rig.settle();
+    let ctx = rig.screen.ctx.clone();
+    let lookup = rig.picker.lookup();
+    let listing = rig.picker.listing(&ctx);
+    assert!(rig.picker.notice(&listing, &lookup).is_none());
+    let shown = texts(&mut rig);
+    assert!(
+        shown.iter().any(|text| text
+            == "Nothing matches “zzz”. Searched: Yahoo Finance, Tiingo, Oanda, and biquote."),
+        "{shown:?}"
+    );
+
+    // An OANDA: prefix on the All tab targets Oanda the same way.
+    let mut rig = Rig::new(1100.0, "");
+    rig.type_text("oanda:zzz");
+    let ctx = rig.screen.ctx.clone();
+    let lookup = rig.picker.lookup();
+    assert_eq!(lookup.venue, Some(DataSource::Oanda));
+    let listing = rig.picker.listing(&ctx);
+    let notice = rig.picker.notice(&listing, &lookup).expect("a notice");
+    assert_eq!(notice.settings, Some(SettingsPage::Oanda));
+}
+
+#[test]
+fn the_notice_button_keeps_one_gap_to_the_card_on_every_side() {
+    let card = Rect::from_min_size(pos2(20.0, 400.0), vec2(520.0, NOTICE_HEIGHT));
+    // Its width follows its label, so a longer translation grows it leftwards, never past the edge.
+    for width in [76.0, 137.0, 210.0] {
+        let button = notice_button_rect(card, width, false);
+        assert_eq!(button.width(), width);
+        assert_eq!(card.right() - button.right(), button.top() - card.top());
+        assert_eq!(button.top() - card.top(), card.bottom() - button.bottom());
+    }
+}
+
+#[test]
+fn the_close_button_sits_right_of_the_settings_button_inside_the_card() {
+    let card = Rect::from_min_size(pos2(20.0, 400.0), vec2(520.0, NOTICE_HEIGHT));
+    let close = notice_close_rect(card);
+    let button = notice_button_rect(card, 137.0, true);
+    assert!(card.contains_rect(close));
+    assert!(button.right() < close.left());
+    assert_eq!(close.center().y, card.center().y);
+}
+
+#[test]
+fn a_closed_alpaca_offer_stays_closed_but_still_explains_an_alpaca_search() {
+    let mut rig = Rig::new(1100.0, "eth");
+    let ctx = rig.screen.ctx.clone();
+    let offer = |rig: &mut Rig| {
+        let lookup = rig.picker.lookup();
+        let listing = rig.picker.listing(&ctx);
+        rig.picker.notice(&listing, &lookup)
+    };
+    assert!(offer(&mut rig).expect("the offer").dismissible);
+    rig.picker.dismiss_offer(&ctx);
+    assert!(offer(&mut rig).is_none());
+    // Reopening reads the choice back.
+    rig.picker.open("eth", None);
+    rig.settle();
+    assert!(offer(&mut rig).is_none());
+    // Asked for by name, Alpaca finds nothing without a key: the card says why.
+    rig.picker.open("alpaca:eth", None);
+    rig.settle();
+    let notice = offer(&mut rig).expect("why nothing was found");
+    assert_eq!(notice.settings, Some(SettingsPage::Alpaca));
+    assert!(!notice.dismissible);
+}
+
+#[test]
+fn clicking_the_close_button_puts_the_alpaca_offer_away() {
+    let mut rig = Rig::new(1100.0, "eth");
+    let title = "Get deeper stock history with Alpaca";
+    assert!(texts(&mut rig).iter().any(|text| text == title));
+    let close = rig
+        .screen
+        .ctx
+        .read_response(egui::Id::unique("symbol_picker_notice_close"))
+        .expect("a close button")
+        .rect
+        .center();
+    rig.frame(vec![egui::Event::PointerMoved(close)]);
+    assert!(rig.frame(click_at(close)).is_none());
+    assert!(!texts(&mut rig).iter().any(|text| text == title));
+    assert!(rig.picker.is_open());
 }
 
 fn lists() -> Vec<WatchlistGroup> {
@@ -545,7 +1040,12 @@ fn the_watchlists_tab_is_the_last_tab_and_tab_wraps_to_all() {
     let mut rig = Rig::new(1100.0, "btc");
     for expected in [
         Scope::Stocks,
+        Scope::Etfs,
+        Scope::Indices,
         Scope::Crypto,
+        Scope::Forex,
+        Scope::Futures,
+        Scope::Options,
         Scope::Predictions,
         Scope::Dashboards,
         Scope::Watchlists,
@@ -554,6 +1054,55 @@ fn the_watchlists_tab_is_the_last_tab_and_tab_wraps_to_all() {
         rig.key(Key::Tab, Modifiers::NONE);
         assert_eq!(rig.picker.scope, expected);
     }
+}
+
+#[test]
+fn a_fund_is_listed_on_the_etfs_tab_and_on_all_but_not_among_the_stocks() {
+    let mut rig = Rig::new(1100.0, "spy");
+    rig.settle();
+    assert_eq!(
+        rig.names(),
+        ["SPY — SPDR S&P 500 ETF Trust", "SPYG — Spyglass Corp."]
+    );
+    rig.picker.set_scope(Scope::Stocks);
+    rig.settle();
+    assert_eq!(rig.names(), ["SPYG — Spyglass Corp."]);
+    rig.picker.set_scope(Scope::Etfs);
+    rig.settle();
+    assert_eq!(rig.names(), ["SPY — SPDR S&P 500 ETF Trust"]);
+    // The options of a fund are looked for beside the shares'.
+    rig.picker.set_scope(Scope::Options);
+    rig.settle();
+    assert_eq!(rig.names().len(), 2);
+}
+
+#[test]
+fn a_fund_says_so_in_its_kind_column_and_the_empty_tabs_offer_the_well_known_ones() {
+    let fund =
+        SearchResult::new(DataSource::Alpaca, "SPY — SPDR S&P 500 ETF Trust", "SPY").fund(true);
+    let share = SearchResult::new(DataSource::Alpaca, "AAPL — Apple Inc.", "AAPL");
+    assert_eq!(super::search::hit_kind(&fund), "ETF");
+    assert_eq!(super::search::trading_kind(&fund), "ETF");
+    assert_eq!(super::search::hit_kind(&share), "Stock");
+    let popular = super::search::popular();
+    let in_tab = |scope: Scope| -> Vec<String> {
+        popular
+            .iter()
+            .filter(|hit| scope.shows(hit))
+            .map(|hit| hit.full_symbol.clone())
+            .collect()
+    };
+    let funds = in_tab(Scope::Etfs);
+    assert!(
+        funds.iter().any(|ticker| ticker == "SPY") && funds.len() >= 8,
+        "{funds:?}"
+    );
+    let stocks = in_tab(Scope::Stocks);
+    assert!(stocks.iter().any(|ticker| ticker == "AAPL"));
+    assert!(
+        stocks.iter().all(|ticker| !funds.contains(ticker)),
+        "{stocks:?}"
+    );
 }
 
 #[test]
@@ -589,7 +1138,7 @@ fn right_click_at(pos: egui::Pos2) -> Vec<egui::Event> {
 /// Right-clicks the second row, then clicks `offset` below the pointer, where the menu's rows are.
 fn pick_from_the_row_menu(rig: &mut Rig, offset: f32) -> Option<Output> {
     // The list starts at y = 167 in a 1100 x 760 window; a row is 56 tall.
-    let row = pos2(300.0, 167.0 + 56.0 + 28.0);
+    let row = rig.at_text("BTCUSDC");
     rig.frame(vec![egui::Event::PointerMoved(row)]);
     rig.frame(right_click_at(row));
     rig.settle();
@@ -622,7 +1171,7 @@ fn right_clicking_a_row_offers_replace_and_add_as_new_chart() {
 fn a_chart_that_takes_overlays_adds_compare_to_the_row_menu() {
     let mut rig = Rig::new(1100.0, "btc");
     rig.can_overlay = true;
-    // Replace, Compare with ETHUSDT, Add as new chart.
+    // Replace, Compare with ETHUSDT, Add to this tab.
     let output = pick_from_the_row_menu(&mut rig, 18.0 + 24.0);
     assert!(
         matches!(&output, Some(Output::Overlay(result)) if result.symbol == "BTCUSDC"),
@@ -663,7 +1212,7 @@ fn a_click_outside_the_sheet_closes_it_and_a_click_inside_does_not() {
 fn an_empty_box_lists_the_recent_picks_in_scope() {
     let mut rig = Rig::new(1100.0, "btc");
     rig.frame(vec![press(Key::Enter, Modifiers::NONE)]);
-    rig.picker.open("");
+    rig.picker.open("", None);
     rig.settle();
     assert_eq!(rig.names(), ["BTCUSDT"]);
     assert_eq!(rig.heads(), ["Recent"]);
@@ -926,13 +1475,57 @@ fn dashboards_rig(with_portfolios: bool) -> Rig {
 }
 
 #[test]
+fn the_empty_indices_tab_lists_the_us_indices_then_the_crypto_market_caps() {
+    let mut rig = Rig::new(1100.0, "");
+    rig.picker.set_scope(Scope::Indices);
+    rig.settle();
+    assert_eq!(rig.heads(), ["US indices", "Crypto market cap"]);
+    let names = rig.names();
+    assert_eq!(names.len(), 11 + 6, "{names:?}");
+    assert_eq!(names[11], "TOTAL — Crypto Total Market Cap");
+    assert!(names.contains(&"BTC.D — Bitcoin Dominance".to_owned()));
+    // The caps are one provider's: narrowed to it, they stand alone under their own caption.
+    rig.picker.set_venue(Some(DataSource::CryptoCap));
+    assert_eq!(rig.heads(), ["Crypto market cap"]);
+    assert_eq!(rig.names().len(), 6);
+    // The stock tab does not list them. The crypto tab lists what is typed, below.
+    rig.picker.set_venue(None);
+    rig.picker.set_scope(Scope::Stocks);
+    rig.settle();
+    assert!(!rig.names().iter().any(|name| name.starts_with("TOTAL")));
+    // Its box is empty to popular markets (or recent picks), not to a headed list of the six.
+    rig.picker.set_scope(Scope::Crypto);
+    rig.settle();
+    assert_eq!(rig.heads(), ["Popular"]);
+}
+
+#[test]
+fn a_crypto_market_cap_is_listed_on_the_crypto_tab_above_the_tokens_that_carry_its_name() {
+    for scope in [Scope::All, Scope::Crypto, Scope::Indices] {
+        let mut rig = Rig::new(1100.0, "");
+        rig.picker.set_scope(scope);
+        rig.type_text("total");
+        let names = rig.names();
+        let cap = names
+            .iter()
+            .position(|name| name.starts_with("TOTAL — "))
+            .unwrap_or_else(|| panic!("{scope:?}: {names:?}"));
+        match names.iter().position(|name| name == "TOTAL/USDC") {
+            // A token called TOTAL on a DEX is on the tabs of tokens, behind the index.
+            Some(pool) => assert!(cap < pool, "{scope:?}: {names:?}"),
+            None => assert_eq!(scope, Scope::Indices, "{scope:?}: {names:?}"),
+        }
+    }
+}
+
+#[test]
 fn the_dashboards_tab_lists_the_indices_then_the_portfolio_views() {
     let mut rig = dashboards_rig(true);
     let names = rig.names();
     assert_eq!(names.len(), 8, "{names:?}");
     assert_eq!(names[0], "Altcoin Season History");
     assert_eq!(names[4], "Portfolio Value Chart");
-    assert_eq!(rig.heads(), ["Market indices", "Portfolio"]);
+    assert_eq!(rig.heads(), ["Crypto sentiment", "Portfolio"]);
     // Nothing on this tab has a price to fetch.
     assert!(rig.picker.highlighted().is_none());
     rig.type_text("allocation");
@@ -949,7 +1542,7 @@ fn an_index_replaces_the_chart_like_a_market_and_a_view_adds_a_card() {
     assert_eq!(result.source, DataSource::CoinMarketCap);
     assert_eq!(
         result.full_symbol,
-        crate::model::market::cmc::CHART_TYPES[0].0
+        degenview_market_core::market::cmc::CHART_TYPES[0].0
     );
     assert!(recents::load_recents(&rig.store.lock().unwrap()).is_empty());
 
@@ -987,7 +1580,7 @@ fn the_portfolio_filter_scopes_the_cards() {
 fn without_a_portfolio_the_tab_offers_the_indices_and_says_where_views_come_from() {
     let mut rig = dashboards_rig(false);
     assert_eq!(rig.names().len(), 4);
-    assert_eq!(rig.heads(), ["Market indices"]);
+    assert_eq!(rig.heads(), ["Crypto sentiment"]);
     let ctx = rig.screen.ctx.clone();
     let listing = rig.picker.listing(&ctx);
     assert!(rig.picker.rows(&listing).note.is_some());
@@ -1185,7 +1778,7 @@ fn a_portfolio_view_the_list_holds_is_checked_and_not_added_again() {
         in_list: &held,
     };
     assert!(rig.picker.row_state(0, &item, &env).on_chart);
-    assert_eq!(rig.picker.return_hint(&env), "Already in Favorites");
+    assert_eq!(rig.picker.footer(&env).return_hint, "Already in Favorites");
     assert!(rig.picker.commit(pick, PickKind::Watchlist, &env).is_none());
 }
 
@@ -1206,7 +1799,7 @@ fn what_the_list_holds_is_ignored_outside_a_watchlists_picker() {
 #[test]
 fn a_prefixed_query_searches_the_symbol_on_that_venue_alone() {
     for mode_open in [
-        (|picker: &mut SymbolPicker| picker.open("")) as fn(&mut SymbolPicker),
+        (|picker: &mut SymbolPicker| picker.open("", None)) as fn(&mut SymbolPicker),
         |picker| picker.open_add(),
         |picker| picker.open_for_watchlist("Favorites"),
     ] {
@@ -1221,10 +1814,12 @@ fn a_prefixed_query_searches_the_symbol_on_that_venue_alone() {
     rig.picker.set_venue(Some(DataSource::Coinbase));
     rig.type_text(" BINANCE : BTCUSDT");
     assert_eq!(rig.names(), ["BTCUSDT"]);
-    // A US exchange is Alpaca's.
+    // A US exchange needs no key: without one it is Yahoo's.
     rig.picker.query.clear();
-    rig.type_text("nasdaq:aapl");
+    // The stub's Yahoo answers this spelling.
+    rig.type_text("nasdaq:appl");
     assert_eq!(rig.names(), ["AAPL — Apple Inc."]);
+    assert_eq!(rig.picker.lookup().venue, Some(DataSource::Yahoo));
 }
 
 #[test]
@@ -1240,20 +1835,20 @@ fn a_prefix_with_no_symbol_yet_lists_the_venues_own_markets() {
 #[test]
 fn a_venue_nothing_serves_is_named_and_the_symbol_searched_everywhere() {
     let mut rig = Rig::new(1100.0, "");
-    rig.type_text("kucoin:btc");
+    rig.type_text("poloniex:btc");
     assert!(rig.names().contains(&"BTCUSDT".to_owned()));
     assert_eq!(
         rig.heads(),
-        ["KUCOIN isn't supported · matches from other venues"]
+        ["POLONIEX isn't supported · matches from other venues"]
     );
 
     // Nothing found: the card says so and lists what was searched, and Return stays inert.
     let mut rig = Rig::new(1100.0, "");
-    rig.type_text("kucoin:zzz");
+    rig.type_text("poloniex:zzz");
     let shown = texts(&mut rig);
     assert!(
         shown.iter().any(|text| text
-            == "KUCOIN isn't supported. Searched: Binance, Coinbase, OKX, Kraken, Bybit, Gate.io, MEXC, DEXScreener, CoinGecko, Alpaca."),
+            == "POLONIEX isn't supported. Searched: Binance, Coinbase, OKX, Kraken, Bybit, Bitget, KuCoin, Gate.io, MEXC, Bitvavo, Bitstamp, Hyperliquid, CRYPTOCAP, DEXScreener, CoinGecko, Alpaca, Yahoo Finance, Tiingo, Oanda, and biquote."),
         "{shown:?}"
     );
     assert!(
@@ -1270,7 +1865,7 @@ fn a_plain_miss_lists_the_venues_that_were_searched() {
     let shown = texts(&mut rig);
     assert!(
         shown.iter().any(|text| text
-            == "Nothing matches “zzz”. Searched: Binance, Coinbase, OKX, Kraken, Bybit, Gate.io, MEXC, DEXScreener, CoinGecko, Alpaca."),
+            == "Nothing matches “zzz”. Searched: Binance, Coinbase, OKX, Kraken, Bybit, Bitget, KuCoin, Gate.io, MEXC, Bitvavo, Bitstamp, Hyperliquid, CRYPTOCAP, DEXScreener, CoinGecko, Alpaca, Yahoo Finance, Tiingo, Oanda, and biquote."),
         "{shown:?}"
     );
     rig.picker.set_venue(Some(DataSource::Coinbase));
@@ -1352,15 +1947,25 @@ fn comparing_offers_only_the_tabs_whose_markets_can_be_drawn_over_a_chart() {
         seen.push(rig.picker.scope);
     }
     assert_eq!(
-        seen[..4],
-        [Scope::Stocks, Scope::Crypto, Scope::Watchlists, Scope::All]
+        seen[..9],
+        [
+            Scope::Stocks,
+            Scope::Etfs,
+            Scope::Indices,
+            Scope::Crypto,
+            Scope::Forex,
+            Scope::Futures,
+            Scope::Options,
+            Scope::Watchlists,
+            Scope::All
+        ]
     );
 }
 
 #[test]
 fn the_tab_row_gives_up_room_in_order_and_never_asks_for_more_than_it_has() {
-    // The six tab titles and the "All venues" pull-down, as they measure at 15 and 14 pt.
-    let labels = [16.9, 45.5, 45.6, 74.7, 80.3, 69.3];
+    // The seven tab titles and the "All venues" pull-down, as wide as they come.
+    let labels = [16.9, 45.5, 45.6, 37.1, 74.7, 80.3, 69.3];
     let filter = Some(161.7);
     let roomy = TabFit {
         padding: 28.0,
@@ -1372,7 +1977,7 @@ fn the_tab_row_gives_up_room_in_order_and_never_asks_for_more_than_it_has() {
         fit_tabs(&labels, filter, 630.0),
         TabFit {
             padding: 20.0,
-            compact: false
+            compact: true
         }
     );
     assert_eq!(
@@ -1385,25 +1990,37 @@ fn the_tab_row_gives_up_room_in_order_and_never_asks_for_more_than_it_has() {
     assert_eq!(
         fit_tabs(&labels, filter, 490.0),
         TabFit {
-            padding: 14.0,
+            padding: 8.0,
             compact: true
         }
     );
     assert_eq!(
         fit_tabs(&labels, filter, 100.0),
         TabFit {
-            padding: 14.0,
+            padding: 8.0,
             compact: true
         }
     );
     // With no pull-down the tabs keep their room longer.
-    assert_eq!(fit_tabs(&labels, None, 520.0), roomy);
-    // The smallest picker (520 wide) still holds every tab and the pull-down's icon.
-    let room = 520.0 - 2.0 * PADDING;
+    assert_eq!(fit_tabs(&labels, None, 600.0), roomy);
+    // The smallest picker still holds every tab and the pull-down's icon.
+    let room = tab_room(MIN_WIDTH);
     let fit = fit_tabs(&labels, filter, room);
     let used: f32 = labels.iter().map(|label| label + fit.padding).sum::<f32>()
         + FILTER_GAP
         + if fit.compact { FILTER_COMPACT } else { 161.7 };
+    assert!(used <= room, "{fit:?} uses {used} of {room}");
+}
+
+#[test]
+fn ten_long_tab_titles_fit_the_narrowest_picker_of_a_chart_window() {
+    // The Russian titles, the widest of the languages the app has.
+    let labels = [26.0, 43.0, 63.0, 102.0, 54.0, 77.0, 64.0, 69.0, 77.0, 144.0];
+    // A chart window is at least 960 wide, and the picker leaves 24 on each side.
+    let room = tab_room(912.0);
+    let fit = fit_tabs(&labels, Some(161.7), room);
+    let used: f32 =
+        labels.iter().map(|label| label + fit.padding).sum::<f32>() + FILTER_GAP + FILTER_COMPACT;
     assert!(used <= room, "{fit:?} uses {used} of {room}");
 }
 
@@ -1427,6 +2044,13 @@ fn gallery_of_the_symbol_picker() {
         ),
         ("symbol-picker-narrow", 640.0, "btc", Scope::All, &bitcoin),
         ("symbol-picker-notice", 1100.0, "eth", Scope::All, &bitcoin),
+        (
+            "symbol-picker-notice-narrow",
+            640.0,
+            "eth",
+            Scope::All,
+            &bitcoin,
+        ),
         (
             "symbol-picker-watchlists",
             1100.0,
@@ -1453,10 +2077,26 @@ fn gallery_of_the_symbol_picker() {
         rig.screen.save(name, output);
     }
 
+    // Shorter and narrower sheets: what the preview and the columns give up, and a market with
+    // no history to chart.
+    for (name, width, height, query) in [
+        ("symbol-picker-height-560", 1100.0, 560.0, "btc"),
+        ("symbol-picker-height-448", 1100.0, 448.0, "btc"),
+        ("symbol-picker-width-860", 860.0, 760.0, "btc"),
+        ("symbol-picker-width-808", 808.0, 760.0, "btc"),
+    ] {
+        let mut rig = Rig::sized(width, height, query);
+        rig.quote = Some(bitcoin.clone());
+        rig.can_overlay = true;
+        rig.settle();
+        let (_, output) = rig.frame_with_output(Vec::new());
+        rig.screen.save(name, output);
+    }
+
     // A row's right-click menu.
     let mut rig = Rig::new(1100.0, "btc");
     rig.quote = Some(bitcoin.clone());
-    let row = pos2(300.0, 167.0 + 56.0 + 28.0);
+    let row = rig.at_text("BTCUSDC");
     rig.frame(vec![egui::Event::PointerMoved(row)]);
     rig.frame(right_click_at(row));
     rig.settle();
@@ -1465,7 +2105,7 @@ fn gallery_of_the_symbol_picker() {
 
     // The other tabs and modes, in both appearances.
     type Setup = fn(&mut Rig);
-    let scenes: [(&str, f32, Setup); 16] = [
+    let scenes: [(&str, f32, Setup); 24] = [
         ("symbol-picker-predictions", 1100.0, |rig| {
             rig.picker.set_scope(Scope::Predictions);
             rig.type_text("fed");
@@ -1521,7 +2161,14 @@ fn gallery_of_the_symbol_picker() {
             rig.type_text("fed");
             rig.settle();
             // The pull-down at the right of the tabs.
-            let button = pos2(960.0, 138.0);
+            let button = rig.at_text("Polymarket");
+            rig.frame(vec![egui::Event::PointerMoved(button)]);
+            rig.frame(click_at(button));
+            rig.settle();
+        }),
+        ("symbol-picker-venue-groups", 1100.0, |rig| {
+            rig.type_text("btc");
+            let button = rig.at_text("All venues");
             rig.frame(vec![egui::Event::PointerMoved(button)]);
             rig.frame(click_at(button));
             rig.settle();
@@ -1536,19 +2183,51 @@ fn gallery_of_the_symbol_picker() {
             rig.type_text("btc");
         }),
         ("symbol-picker-unsupported-venue-narrow", 700.0, |rig| {
-            rig.type_text("kucoin:zzz");
+            rig.type_text("poloniex:zzz");
         }),
         (
             "symbol-picker-unsupported-venue-matches-narrow",
             700.0,
             |rig| {
-                rig.type_text("kucoin:btc");
+                rig.type_text("poloniex:btc");
             },
         ),
         ("symbol-picker-watchlist", 1100.0, |rig| {
             rig.picker.open_for_watchlist("Favorites");
             rig.type_text("btc");
             rig.key(Key::Enter, Modifiers::NONE);
+        }),
+        ("symbol-picker-options-stocks", 1100.0, |rig| {
+            rig.picker.set_scope(Scope::Options);
+        }),
+        ("symbol-picker-options-alpaca-chain", 1100.0, |rig| {
+            rig.picker.set_scope(Scope::Options);
+            rig.picker.open_chain(DataSource::Alpaca, "AAPL");
+        }),
+        ("symbol-picker-options-chain", 1100.0, |rig| {
+            rig.picker.set_scope(Scope::Options);
+            rig.picker.open_chain(DataSource::Yahoo, "AAPL");
+        }),
+        ("symbol-picker-options-expiry-menu", 1100.0, |rig| {
+            rig.picker.set_scope(Scope::Options);
+            rig.picker.open_chain(DataSource::Yahoo, "AAPL");
+            rig.settle();
+            let button = rig.at_text("Dec 18, 2026");
+            rig.frame(vec![egui::Event::PointerMoved(button)]);
+            rig.frame(click_at(button));
+            rig.settle();
+        }),
+        ("symbol-picker-options-none", 1100.0, |rig| {
+            rig.picker.set_scope(Scope::Options);
+            rig.picker.open_chain(DataSource::Yahoo, "MSFT");
+        }),
+        ("symbol-picker-narrow-options-alpaca", 568.0, |rig| {
+            rig.picker.set_scope(Scope::Options);
+            rig.picker.open_chain(DataSource::Alpaca, "AAPL");
+        }),
+        ("symbol-picker-narrow-options", 568.0, |rig| {
+            rig.picker.set_scope(Scope::Options);
+            rig.picker.open_chain(DataSource::Yahoo, "AAPL");
         }),
     ];
     for (suffix, appearance) in [
@@ -1608,4 +2287,159 @@ fn the_picker_draws_in_the_pseudo_locale() {
             });
         }
     }
+}
+
+#[test]
+fn every_exchange_s_row_says_what_it_trades() {
+    let mut rig = Rig::new(1100.0, "btc");
+    // The names load beside the search; Binance and Coinbase list none of their own.
+    rig.settle();
+    for caption in ["Symbol", "Description", "Venue", "Bitcoin"] {
+        rig.at_text(caption);
+    }
+}
+
+#[test]
+fn the_preview_s_button_does_what_return_does() {
+    let mut rig = Rig::new(1100.0, "btc");
+    let button = rig.at_text("Replace chart");
+    rig.frame(vec![egui::Event::PointerMoved(button)]);
+    let output = rig.frame(click_at(button));
+    assert!(
+        matches!(&output, Some(Output::Replace(result)) if result.symbol == "BTCUSDT"),
+        "got {output:?}"
+    );
+}
+
+#[test]
+fn the_button_adds_nothing_a_watchlist_already_holds() {
+    let mut rig = Rig::new(1100.0, "");
+    rig.picker.open_for_watchlist("Favorites");
+    rig.in_list = vec![binance("BTCUSDT")];
+    rig.type_text("btc");
+    let button = rig.at_text("Add to watchlist");
+    rig.frame(vec![egui::Event::PointerMoved(button)]);
+    assert!(rig.frame(click_at(button)).is_none());
+    assert!(rig.picker.is_open());
+}
+
+#[test]
+fn the_venue_menu_names_its_categories_only_when_there_are_several() {
+    let mut rig = Rig::new(1100.0, "btc");
+    let headings = |picker: &SymbolPicker| {
+        let menu = picker.filter_menu().expect("a venue menu");
+        menu.headings().into_iter().flatten().collect::<Vec<_>>()
+    };
+    assert_eq!(
+        headings(&rig.picker),
+        ["Crypto exchanges", "DEX & aggregators", "Stocks & forex"]
+    );
+    rig.picker.set_scope(Scope::Predictions);
+    assert!(headings(&rig.picker).is_empty());
+    rig.picker.set_scope(Scope::Crypto);
+    // biquote lists coins beside its currencies, so its category stands on the Crypto tab.
+    assert_eq!(
+        headings(&rig.picker),
+        ["Crypto exchanges", "DEX & aggregators", "Stocks & forex"]
+    );
+}
+
+#[test]
+fn yahoos_futures_are_listed_under_futures_and_its_pairs_under_forex() {
+    let gold = SearchResult::new(DataSource::Yahoo, "GC=F — Gold", "GC=F");
+    let euro = SearchResult::new(DataSource::Yahoo, "EURUSD=X — Euro / US Dollar", "EURUSD=X");
+    let stock = SearchResult::new(DataSource::Yahoo, "AAPL — Apple Inc.", "AAPL");
+    let index = SearchResult::new(DataSource::Yahoo, "^GSPC — S&P 500", "^GSPC");
+    for (result, own, other) in [
+        (&gold, Scope::Futures, Scope::Forex),
+        (&euro, Scope::Forex, Scope::Futures),
+    ] {
+        assert!(Scope::All.shows(result));
+        assert!(own.shows(result));
+        assert!(!other.shows(result));
+        assert!(!Scope::Stocks.shows(result));
+        assert!(!Scope::Indices.shows(result));
+        assert!(!Scope::Crypto.shows(result));
+    }
+    // The stocks and the indices stay off the tabs Yahoo's futures and pairs are on.
+    for tab in [Scope::Forex, Scope::Futures] {
+        assert!(!tab.shows(&stock) && !tab.shows(&index));
+    }
+    assert!(Scope::Stocks.shows(&stock) && Scope::Indices.shows(&index));
+    // Only Yahoo has futures here: a forex source's markets are never listed under them.
+    let oanda = SearchResult::new(DataSource::Oanda, "XAU_USD", "XAU_USD");
+    assert!(!Scope::Futures.shows(&oanda));
+    assert_eq!(Scope::Futures.venues(), [DataSource::Yahoo]);
+    assert_eq!(search::hit_kind(&gold), "Futures");
+    assert_eq!(search::hit_kind(&euro), "Forex");
+    assert_eq!(search::hit_kind(&stock), "Stock");
+    assert_eq!(search::trading_kind(&gold), "Futures");
+}
+
+#[test]
+fn the_forex_tab_offers_yahoos_currency_pairs_while_the_box_is_empty() {
+    let mut rig = Rig::new(1100.0, "");
+    rig.picker.set_scope(Scope::Forex);
+    rig.settle();
+    let names = rig.names();
+    assert!(
+        !names.iter().any(|name| name.starts_with("GC=F")),
+        "{names:?}"
+    );
+    assert!(
+        names.iter().any(|name| name.starts_with("EURUSD=X")),
+        "{names:?}"
+    );
+    assert!(
+        !names.iter().any(|name| name.starts_with("AAPL")),
+        "{names:?}"
+    );
+}
+
+#[test]
+fn the_futures_tab_offers_yahoos_futures_only_while_the_box_is_empty() {
+    let mut rig = Rig::new(1100.0, "");
+    rig.picker.set_scope(Scope::Futures);
+    rig.settle();
+    let names = rig.names();
+    use degenview_market_core::market::contract::{CONTRACTS, ContractKind};
+    let futures = CONTRACTS
+        .iter()
+        .filter(|contract| contract.kind == ContractKind::Future)
+        .count();
+    assert_eq!(names.len(), futures, "{names:?}");
+    assert!(names.iter().any(|name| name == "GC=F — Gold"), "{names:?}");
+    assert!(names.iter().any(|name| name == "ZC=F — Corn"), "{names:?}");
+    assert!(names.iter().all(|name| name.contains("=F")), "{names:?}");
+}
+
+#[test]
+fn a_picker_open_in_another_window_does_not_hold_this_ones_scroll() {
+    let mut rig = Rig::sized(1100.0, 460.0, "btc");
+    // The other window's picker, on a list too short to scroll.
+    let mut other = SymbolPicker::with_backend(rig.store.clone(), STUB);
+    other.open("eth", None);
+    let window = egui::ViewportId::from_hash_of("another window");
+    let names = rig.names();
+    for _ in 1..names.len() {
+        rig.key(Key::ArrowDown, Modifiers::NONE);
+        rig.screen.run_in(window, Vec::new(), |ui| {
+            let env = Env {
+                on_tab: &[],
+                quote: None,
+                replacing: None,
+                overlaid: &[],
+                can_overlay: false,
+                cards_on_tab: &[],
+                in_list: &[],
+            };
+            other.show(ui.ctx(), &env);
+        });
+    }
+    // The last row is highlighted, so it is in the list at the left, not only in its preview.
+    let last = names.last().expect("rows");
+    assert!(
+        rig.at_text(last).x < 400.0,
+        "the list stopped short of {last}"
+    );
 }

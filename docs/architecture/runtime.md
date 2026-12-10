@@ -3,9 +3,10 @@
 ## Startup and windows
 
 `main` opens `Store`, builds `eframe::NativeOptions`, and starts `DegenViewApp` in a hidden root
-viewport (on Wayland, which cannot hide a window, the `degenview-eframe` crate never presents it, so it
-never maps and its passes never wait on frame callbacks the compositor may withhold; see its
-README). Each visible deferred viewport renders one `TabWindows` entry: the app-owned tab strip and
+viewport (the `degenview-eframe` crate never presents a viewport the app hid: on Wayland it never maps, so its
+passes never wait on frame callbacks the compositor may withhold, and on Windows it no longer queues
+behind the visible windows' frames; it also shows every other window only after its first painted
+frame; see its README). Each visible deferred viewport renders one `TabWindows` entry: the app-owned tab strip and
 its active `ChartWorkspace`, `PortfolioTab`, or `PineStudio`. `TabWindowHost` owns grouping and
 dragging; the app's `TabState` owns the `TabSlot`s, and `DegenViewApp` routes Settings/Alerts window
 actions to shared hosts.
@@ -20,7 +21,7 @@ every six hours, then exposes availability, byte progress, failure, and restart 
   discard stale replies.
 - One-answer jobs started from a frame (searches, test connections, file dialogs, uploads) return a
   `work_queue::Pending<T>` (`PendingAll` for several providers at once) that the frame polls. The job
-  asks for a repaint when it ends. Picker searches go through `start_search` (CoinGecko and
+  calls its `Notify` (a repaint) when it ends. Picker searches go through `start_search` (CoinGecko and
   GeckoTerminal on their rate-limit lanes, the rest on search workers apart from candle fetches);
   other provider requests through `start_for`; dialogs and Keychain reads use `SNAPSHOTS`.
 - `LiveFeed` (candle sockets), `WatchlistQuoteCoordinator` and its ticker sockets own reconnecting
@@ -32,9 +33,9 @@ every six hours, then exposes availability, byte progress, failure, and restart 
 ## Market and chart flow
 
 1. A market chart owns symbol/source, candles, fetch state, and `ChartCard`.
-2. `service::for_source` selects `MarketSource`; results are cached by source/symbol/interval.
+2. `service::for_source` selects the `Venue` (`degenview_market::venue`); results are cached by source/symbol/interval.
 3. Binance streams replace the forming candle; five-second REST refresh covers other providers and
-   recovery. `model::market::live` folds both: it drops an older kline and keeps live bars over a REST snapshot.
+   recovery. `degenview_market_core::market::live` folds both: it drops an older kline and keeps live bars over a REST snapshot.
 4. Indicators compute over full history, trim to the visible tail, then render through
    `egui::Painter`.
 
@@ -54,6 +55,12 @@ cards are non-market charts and must be skipped by market-data paths.
 - `PaperTradingEngine` produces candidate snapshots. `PaperHost` persists and publishes every
   result, including rejected-order domain errors, and refuses writes after initial-load failure.
   `PaperPanel` (`ui::paper::panel`) is per-window presentation over the app-wide host.
+- Paper converts no currency. `PaperInstrument::quote_currency` reads the market's quote
+  (`DataSource::price_currency`; never stored) and an account books it only where
+  `PaperCurrency::books` says it is the same money (dollar coins count as dollars). The engine
+  refuses other orders and never fills them. Rows left by builds that priced everything in dollars
+  are retired on load, after a sync and on taking an account over (`retire_unbookable`): working
+  orders canceled, positions removed with no P&L, both journaled. A mirror is left to its owner.
 - `AlertHost` owns the pure crossing engine, persistence commands, and evaluated snapshot. Alert
   editors hold quote demand while open; banners project triggers into every workspace.
 - Drawings store time/price anchors per chart. The interactive layer handles gestures/hit tests and

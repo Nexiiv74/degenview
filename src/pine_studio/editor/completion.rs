@@ -127,7 +127,7 @@ const COLORS: [&str; 19] = [
     "color.rgb",
 ];
 
-const CONSTANTS: [&str; 24] = [
+const CONSTANTS: [&str; 26] = [
     "plot.style_line",
     "plot.style_histogram",
     "plot.style_columns",
@@ -152,6 +152,8 @@ const CONSTANTS: [&str; 24] = [
     "size.huge",
     "display.none",
     "display.all",
+    "session.regular",
+    "session.extended",
 ];
 
 /// Every builtin the editor offers, with its kind.
@@ -170,6 +172,7 @@ pub fn builtins() -> &'static [Item] {
         }
         for name in extra::VARIABLES
             .iter()
+            .map(|variable| &variable.name)
             .chain(&registry::DRAWING_COLLECTIONS)
         {
             add(name, Kind::Variable);

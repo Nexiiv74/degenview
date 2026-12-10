@@ -6,8 +6,6 @@
 //! shows, its filter and its highlighted row live in `WatchlistSidebarState`.
 
 use crate::i18n::tr;
-use crate::model::InstrumentId;
-use crate::model::market::trend::Trend;
 use crate::model::watchlist;
 use crate::model::watchlist::layout::{Filter, Flags, Row};
 use crate::model::watchlist::quote::WatchlistQuote;
@@ -17,12 +15,16 @@ use crate::model::watchlist::{
     WatchlistInstrument, WatchlistNotice, WatchlistSort,
 };
 use crate::service::work_queue::Pending;
+use crate::ui::fundamentals::financials::Place;
+use crate::ui::fundamentals::summary::SummaryState;
 use crate::ui::icons::{self, Icon};
 use crate::ui::theme;
 use crate::ui::watchlist::style;
 use content::content;
-use detail::{detail_height, detail_panel};
-use eframe::egui::{self, Align, Id, RichText, Sense, Stroke, Vec2};
+use degenview_fundamentals::{Day, Snapshot};
+use degenview_market_core::InstrumentId;
+use degenview_market_core::market::trend::{DayVolume, Trend};
+use eframe::egui::{self, Align, Rect, RichText, Sense, Stroke, Vec2};
 use header::{filter_field, header};
 use modals::modals;
 use std::collections::HashMap;
@@ -46,6 +48,13 @@ pub enum WatchlistAction {
         list: Option<EntryId>,
     },
     CreateAlert(WatchlistInstrument),
+    /// A button under the detail card's fundamentals.
+    OpenFinancials {
+        instrument: InstrumentId,
+        place: Place,
+    },
+    /// The button that sets up the SEC contact address.
+    OpenSecSettings,
     // Lists.
     CreateList {
         name: String,
@@ -157,6 +166,13 @@ pub struct WatchlistSidebarInput<'a> {
     pub error: Option<&'a WatchlistNotice>,
     /// What the last import did, shown in the import sheet.
     pub import_report: Option<&'a ImportReport>,
+    /// What is known about a market that is a stock, asking for it to be refreshed; `None` for
+    /// any other market. Asked only for the market the detail card shows.
+    pub fundamentals: &'a dyn Fn(&InstrumentId) -> Option<Snapshot>,
+    /// The date in New York.
+    pub today: Day,
+    /// The market's newest daily volume and its average, once read.
+    pub volume: &'a dyn Fn(&InstrumentId) -> Option<DayVolume>,
 }
 
 #[derive(Clone, Debug)]
@@ -186,7 +202,7 @@ impl PromptKind {
             Self::NewListWith(item) => {
                 tr!(
                     "Name the new watchlist. {name} will be added to it.",
-                    name = item.name
+                    name = item.shown_name()
                 )
             }
             Self::RenameList(_) => tr!("Enter a new name.").to_owned(),
@@ -217,6 +233,11 @@ pub struct WatchlistSidebarState {
     pub filter_visible: bool,
     focus_filter: bool,
     pub selected_entry: Option<EntryId>,
+    /// Whether Enter and Delete act on the selected row. Only the person's own pick arms it: a
+    /// row lit because the focused chart shows that market is not theirs to remove, or the key
+    /// that deletes a drawing would also drop the symbol from its list. A press outside the
+    /// sidebar takes it back.
+    keys_armed: bool,
     prompt: Option<PromptKind>,
     prompt_text: String,
     confirm_delete: bool,
@@ -224,6 +245,10 @@ pub struct WatchlistSidebarState {
     import_picker: Option<Pending<Result<Option<String>, String>>>,
     import_error: Option<String>,
     shows_detail: bool,
+    /// The fundamentals under the detail card.
+    summary: SummaryState,
+    /// The market the detail card drew this frame, for the volume feed.
+    detail_demand: Option<InstrumentId>,
     drag: Option<Drag>,
     synced_focus: Option<String>,
     synced_list: Option<EntryId>,
@@ -243,14 +268,16 @@ impl Default for WatchlistSidebarState {
             filter_visible: false,
             focus_filter: false,
             selected_entry: None,
+            keys_armed: false,
             prompt: None,
             prompt_text: String::new(),
             confirm_delete: false,
             import_text: None,
             import_picker: None,
             import_error: None,
-            // The detail card under the rows is on until the user hides it.
-            shows_detail: true,
+            shows_detail: Self::default_shows_detail(),
+            summary: SummaryState::default(),
+            detail_demand: None,
             drag: None,
             synced_focus: None,
             synced_list: None,
@@ -262,6 +289,11 @@ impl Default for WatchlistSidebarState {
 }
 
 impl WatchlistSidebarState {
+    /// The detail card stays visible until the user hides it.
+    pub(crate) const fn default_shows_detail() -> bool {
+        true
+    }
+
     /// The import sheet's file being chosen and read, as the host started it for
     /// [`WatchlistAction::ChooseImportFile`]; its text fills the sheet when it arrives.
     pub fn read_import_file(&mut self, job: Pending<Result<Option<String>, String>>) {
@@ -275,9 +307,40 @@ impl WatchlistSidebarState {
         }
     }
 
+    /// Whether the detail card under the watchlist rows is shown.
+    pub fn shows_detail(&self) -> bool {
+        self.shows_detail
+    }
+
+    /// Sets whether the detail card under the watchlist rows is shown.
+    pub fn set_shows_detail(&mut self, shows: bool) {
+        self.shows_detail = shows;
+    }
+
     #[cfg(test)]
     pub fn selected_list_id(&self) -> Option<EntryId> {
         self.selected_list
+    }
+
+    /// Selects a row the person picked, so that Enter and Delete act on it.
+    pub fn select_entry(&mut self, id: EntryId) {
+        self.selected_entry = Some(id);
+        self.keys_armed = true;
+    }
+
+    /// Takes the keys back from the rows when a press lands outside `panel`: the person is
+    /// working somewhere else, and Delete there is not for a symbol.
+    fn disarm_keys_outside(&mut self, ui: &egui::Ui, panel: Rect) {
+        let pressed_elsewhere = ui.input(|input| {
+            input.pointer.any_pressed()
+                && input
+                    .pointer
+                    .interact_pos()
+                    .is_some_and(|pos| !panel.contains(pos))
+        });
+        if pressed_elsewhere {
+            self.keys_armed = false;
+        }
     }
 
     pub fn select_list(&mut self, id: EntryId) {
@@ -317,6 +380,11 @@ impl WatchlistSidebarState {
         &self.demand
     }
 
+    /// The market whose daily candles the detail card drawn last frame needs, for its volume.
+    pub fn detail_demand(&self) -> Option<&InstrumentId> {
+        self.detail_demand.as_ref()
+    }
+
     /// Markets whose month of closes the rows drawn this frame chart; none when the chart is off.
     pub fn trend_demand(&self) -> &[InstrumentId] {
         if self.demands_trends {
@@ -346,11 +414,15 @@ impl WatchlistSidebarState {
         }
         self.synced_focus = key.clone();
         self.synced_list = Some(list.id);
-        self.selected_entry = key.and_then(|key| {
+        let followed = key.and_then(|key| {
             list.instruments()
                 .find(|item| item.instrument.key() == key)
                 .map(|item| item.id)
         });
+        if followed != self.selected_entry {
+            self.keys_armed = false;
+        }
+        self.selected_entry = followed;
     }
 }
 
@@ -373,7 +445,9 @@ pub fn show(
     }
     state.demand.clear();
     state.demands_trends = false;
+    state.detail_demand = None;
     state.filter_blurred = false;
+    state.disarm_keys_outside(ui, ui.max_rect());
     let list = state.resolved(input.lists);
 
     header(ui, state, input, list, &mut actions);
@@ -416,27 +490,7 @@ pub fn show(
             })
             .collect();
         if state.shows_detail {
-            let detail_height = state
-                .selected_entry
-                .and_then(|id| list.instruments().find(|item| item.id == id))
-                .map_or(0.0, |item| {
-                    detail_height((input.quote)(&item.instrument).as_ref())
-                });
-            if detail_height > 0.0 {
-                egui::Panel::bottom(Id::new(("watchlist-detail", list.id)))
-                    .exact_size(detail_height)
-                    .resizable(false)
-                    .frame(
-                        egui::Frame::new()
-                            .fill(theme::chrome())
-                            .inner_margin(egui::Margin::ZERO),
-                    )
-                    .show(ui, |ui| {
-                        egui::ScrollArea::vertical()
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| detail_panel(ui, state, input, list));
-                    });
-            }
+            detail::show(ui, state, input, list, &mut actions);
         }
         content(ui, state, input, list, &rows, &mut actions);
     } else {

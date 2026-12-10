@@ -443,18 +443,18 @@ fn a_fixed_gann_square_is_placed_and_edited_as_a_square_on_the_screen() {
     // Placing: the second corner is held on the diagonal from the first, without Shift.
     let first = pos2(100.0, 100.0);
     assert_eq!(
-        constrained(
+        held(
             Tool::GannSquareFixed,
             Some(first),
             pos2(300.0, 160.0),
             false
         ),
-        pos2(300.0, 300.0)
+        Some(pos2(300.0, 300.0))
     );
     // The standard square is free.
     assert_eq!(
-        constrained(Tool::GannSquare, Some(first), pos2(300.0, 160.0), false),
-        pos2(300.0, 160.0)
+        held(Tool::GannSquare, Some(first), pos2(300.0, 160.0), false),
+        None
     );
     // Editing: dragging a corner keeps it square against the other.
     let data = bars(&[100.0; 10]);
@@ -475,6 +475,7 @@ fn a_fixed_gann_square_is_placed_and_edited_as_a_square_on_the_screen() {
         now,
         projection.anchor(now),
         &projection,
+        false,
     );
     let anchors = edited.anchors();
     let (a, b) = (projection.point(anchors[0]), projection.point(anchors[1]));
@@ -492,6 +493,7 @@ fn a_fixed_gann_square_is_placed_and_edited_as_a_square_on_the_screen() {
         now + vec2(40.0, 25.0),
         projection.anchor(now),
         &projection,
+        false,
     );
     let (ma, mb) = (
         projection.point(moved.anchors()[0]),
@@ -516,7 +518,15 @@ fn shift_holds_a_gann_squares_ratio_while_a_corner_moves() {
     // The second corner is dragged to bar 6 (x 650) and a price of 100 (y 200).
     let now = pos2(650.0, 200.0);
     let target = projection.anchor(now);
-    let plain = edit::edited(&drawing, Part::Anchor(1), now, now, target, &projection);
+    let plain = edit::edited(
+        &drawing,
+        Part::Anchor(1),
+        now,
+        now,
+        target,
+        &projection,
+        false,
+    );
     let kept = edit::keep_ratio(&drawing, plain.clone(), Part::Anchor(1), &projection);
     // Five bars across at 2 a bar is 10 of price up from 100.
     assert!(
@@ -545,7 +555,7 @@ fn shift_holds_a_gann_squares_ratio_while_a_corner_moves() {
         Tool::GannSquare.default_style(),
     )
     .unwrap();
-    let flat_edit = edit::edited(&flat, Part::Anchor(1), now, now, target, &projection);
+    let flat_edit = edit::edited(&flat, Part::Anchor(1), now, now, target, &projection, false);
     assert_eq!(
         edit::keep_ratio(&flat, flat_edit.clone(), Part::Anchor(1), &projection),
         flat_edit

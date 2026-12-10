@@ -7,7 +7,7 @@ use eframe::egui::{self, Align, Layout, Rect, Sense, Ui, Vec2, vec2};
 
 use super::widgets::text_field;
 use super::{Context, bar_time_text};
-use crate::i18n::tr;
+use crate::i18n::{tr, tr_c};
 use crate::pine::debug::BarBreak;
 use crate::pine_studio::debug::{DebugPanel, PanelAction, parse_bar_break};
 use crate::ui::icons::{self, Icon};
@@ -102,7 +102,7 @@ fn controls(ui: &mut Ui, context: &mut Context<'_>, bars: usize, armed_bar: Opti
     let typed = context.state.bar_input.trim();
     if bars > 0
         && typed.parse::<usize>().is_ok_and(|index| index >= bars)
-        && ui.memory(|memory| memory.has_focus(ui.id().with("bar-index")))
+        && ui.memory(|memory| memory.has_focus(ui.scope_id().with("bar-index")))
     {
         ui.label(kit::text(
             tr!("The bars are numbered 0 to {last}.", last = bars - 1),
@@ -115,7 +115,7 @@ fn controls(ui: &mut Ui, context: &mut Context<'_>, bars: usize, armed_bar: Opti
 
 /// The bar's index, typed or taken from a click on the chart.
 fn index_field(ui: &mut Ui, context: &mut Context<'_>, bars: usize, armed_bar: Option<usize>) {
-    let id = ui.id().with("bar-index");
+    let id = ui.scope_id().with("bar-index");
     let editing = ui.memory(|memory| memory.has_focus(id));
     if !editing {
         // Not being typed in, the field shows the bar the stop is on.
@@ -127,7 +127,7 @@ fn index_field(ui: &mut Ui, context: &mut Context<'_>, bars: usize, armed_bar: O
                 ui,
                 id,
                 &mut context.state.bar_input,
-                tr!("Index"),
+                tr_c!("bar index", "Index"),
                 58.0,
                 true,
             )

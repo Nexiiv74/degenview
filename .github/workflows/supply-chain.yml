@@ -32,7 +32,7 @@ jobs:
 
       # Fails on: a vulnerability or yanked crate in Cargo.lock, a dependency that does not come from
       # crates.io, a license outside the allow list, a banned crate. See deny.toml.
-      - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check
           arguments: --all-features
@@ -48,7 +48,7 @@ jobs:
 
       # Static analysis of .github/workflows. Findings fail the job (no code-scanning upload, which
       # would need more permissions than this job should have).
-      - uses: zizmorcore/zizmor-action@45d7276c9ca790aabd705e31ca99c6185c3e76dd # v0.8.1
+      - uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
         with:
           advanced-security: false
           persona: regular

@@ -8,13 +8,18 @@
 //! the click are captured once, so moving the pointer to an entry never changes them.
 
 use crate::i18n::{tr, tr_n};
+use crate::model::PriceFormat;
 use crate::model::alert::{AlertId, AlertState};
 use crate::model::broker::chart::Unavailable as LiveUnavailable;
+use crate::model::chart::canvas::{ChartCanvas, StatusItem};
 use crate::model::chart::price_scale::PriceScaleMode;
+use crate::model::chart::session_choice;
 use crate::model::paper::{PaperOrderSide, PaperOrderType};
 use crate::model::pine::instance::VisualOrder;
-use crate::model::{DataSource, PriceFormat};
+use crate::model::{BuiltIn, EMA_PERIODS, IndicatorKey};
 use degenview_brokers::model::ticket::TicketKind;
+use degenview_market_core::DataSource;
+use degenview_market_core::market::session::SessionMode;
 
 /// What the right-click landed on. Drawings keep their own menu (`drawing_layer`), which opens
 /// first when a drawing is under the pointer.
@@ -27,6 +32,12 @@ pub enum Target {
     /// A script's own pane (`instance` is the Pine instance id).
     Pane {
         instance: u64,
+    },
+    /// The status line: a right-click on a legend row.
+    StatusLine,
+    /// An indicator's row in the chart's legend.
+    Indicator {
+        key: IndicatorKey,
     },
     Alert {
         id: AlertId,
@@ -117,8 +128,26 @@ pub struct TemplateRow {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PaneFacts {
     pub name: String,
+    /// The script names chart points that "Reset points" can ask for again.
+    pub has_points: bool,
     pub visible: bool,
     pub order: VisualOrder,
+}
+
+/// What a legend row's menu needs to know about its indicator.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IndicatorFacts {
+    pub visible: bool,
+    /// A script still waiting for its inputs: it can only be taken off.
+    pub pending: bool,
+    pub has_settings: bool,
+    /// The period of the EMA, whose row offers the others.
+    pub ema_period: Option<usize>,
+    /// Where an overlay script sits against the candles; `None` for anything else.
+    pub order: Option<VisualOrder>,
+    pub has_points: bool,
+    /// It came from a saved script the editor can open.
+    pub has_source: bool,
 }
 
 /// What an order pill's menu needs to know about its order.
@@ -143,6 +172,8 @@ pub struct Facts {
     pub live: Option<LiveFacts>,
     /// The ticket's default quantity text, empty when it has none (never assumed to be 1).
     pub quantity: String,
+    /// The chart's market is a stock with financials to show.
+    pub financials: bool,
     /// Drawings a Remove would delete (the user's, not the ruler).
     pub drawings: usize,
     /// Applied built-in indicators plus script instances.
@@ -155,10 +186,29 @@ pub struct Facts {
     pub stats_open: bool,
     /// The chart's price-scale mode, which the price-axis menu marks.
     pub scale_mode: PriceScaleMode,
+    pub scale_inverted: bool,
+    /// The hours the chart shows.
+    pub session: SessionMode,
+    /// The hours its market offers at its timeframe, empty where there is no choice.
+    pub sessions: &'static [SessionMode],
+    /// Of those, the ones the chart's own provider has; picking another moves it to Alpaca.
+    pub own_sessions: &'static [SessionMode],
+    /// Whether the chart's last-price tag carries the countdown to the bar's close.
+    pub bar_countdown: bool,
+    /// Whether the chart has bars that close on a clock (see `countdown::eligible`); the menu
+    /// entry is offered greyed out where it has none.
+    pub bar_countdown_eligible: bool,
     pub templates: Vec<TemplateRow>,
     pub pane: Option<PaneFacts>,
+    pub indicator: Option<IndicatorFacts>,
+    /// The status line's switches, as the chart's canvas holds them.
+    pub status: ChartCanvas,
     pub alert: Option<AlertState>,
     pub order: Option<OrderFacts>,
+    /// The tab has other charts, so this one may be removed.
+    pub can_remove: bool,
+    /// A tab may hold a second one of this chart (not of a card or a CoinMarketCap gauge).
+    pub can_duplicate: bool,
 }
 
 impl Default for Facts {
@@ -172,6 +222,7 @@ impl Default for Facts {
             paper: PaperAccess::Available,
             live: None,
             quantity: String::new(),
+            financials: false,
             drawings: 0,
             indicators: 0,
             clipboard: false,
@@ -180,10 +231,20 @@ impl Default for Facts {
             tree_open: false,
             stats_open: false,
             scale_mode: PriceScaleMode::Regular,
+            scale_inverted: false,
+            session: SessionMode::Regular,
+            sessions: &[],
+            own_sessions: &[],
+            bar_countdown: true,
+            bar_countdown_eligible: true,
             templates: Vec::new(),
             pane: None,
+            indicator: None,
+            status: ChartCanvas::default(),
             alert: None,
             order: None,
+            can_remove: false,
+            can_duplicate: true,
         }
     }
 }
@@ -193,6 +254,8 @@ impl Default for Facts {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Hint {
     Paste,
+    ResetView,
+    InvertScale,
 }
 
 /// What choosing an entry asks the workspace to do.
@@ -200,6 +263,8 @@ pub enum Hint {
 pub enum Command {
     CopyPrice,
     Paste,
+    DuplicateChart,
+    RemoveChart,
     AddAlert,
     QuickOrder(QuickOrder),
     AddOrder,
@@ -218,12 +283,28 @@ pub enum Command {
     OpenSettings,
     ResetPriceScale,
     SetScaleMode(PriceScaleMode),
+    /// Turn the price scale over (prices grow downward), or back.
+    ToggleInvertedScale,
+    SetSession(SessionMode),
+    ToggleBarCountdown,
+    /// Show the stock's financials window.
+    OpenFinancials,
     ResetChartView,
     PaneSettings(u64),
+    /// Ask for every point of a pane's script again.
+    PaneResetPoints(u64),
     PaneToggle(u64),
     PaneRemove(u64),
     PaneOrder(u64, VisualOrder),
     OpenPineStudio,
+    ToggleStatus(StatusItem),
+    OpenStatusSettings,
+    ToggleIndicator(IndicatorKey),
+    RemoveIndicator(IndicatorKey),
+    IndicatorSettings(IndicatorKey),
+    /// Open the saved script an instance came from in the editor.
+    IndicatorSource(u64),
+    EmaPeriod(usize),
     /// Open the Pine logs pane on this script.
     PineLogs(u64),
     EditAlert(AlertId),
@@ -241,6 +322,7 @@ pub enum Glyph {
     Layers,
     Pause,
     Play,
+    Hours,
 }
 
 /// One row of a menu.
@@ -342,8 +424,16 @@ impl Entry {
 
 // The reasons a row is greyed out. Functions, not constants, because they are put in the language
 // in use when the menu is built.
+pub fn titles_off() -> &'static str {
+    tr!("Turn on Indicator titles to show inputs.")
+}
+
 pub fn in_replay() -> &'static str {
     tr!("Not available during replay")
+}
+
+fn no_bar_countdown() -> &'static str {
+    tr!("This chart has no bars that close on a clock")
 }
 
 fn no_price() -> &'static str {
@@ -511,8 +601,10 @@ pub fn menu(context: &ChartContext, facts: &Facts) -> Vec<Entry> {
     match &context.target {
         Target::Background => background(context, facts),
         Target::PriceAxis => price_axis(facts),
-        Target::TimeAxis => time_axis(),
+        Target::TimeAxis => time_axis(facts),
         Target::Pane { instance } => pane(*instance, facts),
+        Target::Indicator { key } => indicator(*key, facts),
+        Target::StatusLine => status_line(facts),
         Target::Alert { id } => alert(*id, facts),
         Target::Order { id } => order(*id, facts),
         Target::Position { key } => position(key),
@@ -529,6 +621,105 @@ fn grouped(groups: Vec<Vec<Item>>) -> Vec<Entry> {
         entries.extend(group.into_iter().map(Entry::item));
     }
     entries
+}
+
+/// The status line's switches, in TradingView's order.
+fn status_line(facts: &Facts) -> Vec<Entry> {
+    let switch = |item: StatusItem, label: &str| {
+        Item::new(Command::ToggleStatus(item), label)
+            .checked(facts.status.shows(item))
+            // Only inputs are nested, under the titles.
+            .disabled_unless(facts.status.applies(item), titles_off())
+    };
+    grouped(vec![
+        vec![
+            switch(StatusItem::ChartValues, tr!("Chart values")),
+            switch(StatusItem::BarChange, tr!("Bar change values")),
+        ],
+        vec![
+            switch(StatusItem::Titles, tr!("Indicator titles")),
+            switch(StatusItem::Inputs, tr!("Indicator inputs")),
+            switch(StatusItem::Values, tr!("Indicator values")),
+        ],
+        vec![Item::new(Command::OpenStatusSettings, tr!("Settings…"))],
+    ])
+}
+
+/// The `…` menu of a legend row, in TradingView's order, with what this app can do.
+fn indicator(key: IndicatorKey, facts: &Facts) -> Vec<Entry> {
+    let Some(about) = &facts.indicator else {
+        return Vec::new();
+    };
+    let remove = Item::new(Command::RemoveIndicator(key), tr!("Remove")).destructive();
+    if about.pending {
+        return grouped(vec![vec![remove]]);
+    }
+    let mut look = Vec::new();
+    if let (IndicatorKey::Script(instance), Some(current)) = (key, about.order) {
+        let order = |label: &str, order: VisualOrder| {
+            Entry::Item(
+                Item::new(Command::PaneOrder(instance, order), label).checked(current == order),
+            )
+        };
+        look.push(
+            Item::submenu(
+                tr!("Visual order"),
+                vec![
+                    order(tr!("As the script declares"), VisualOrder::Script),
+                    order(tr!("Bring to front"), VisualOrder::Front),
+                    order(tr!("Send behind chart"), VisualOrder::Behind),
+                ],
+            )
+            .glyph(Glyph::Layers),
+        );
+    }
+    if let Some(current) = about.ema_period {
+        let periods = EMA_PERIODS
+            .into_iter()
+            .map(|period| {
+                Entry::Item(
+                    Item::new(Command::EmaPeriod(period), period.to_string())
+                        .checked(period == current),
+                )
+            })
+            .collect();
+        look.push(Item::submenu(tr!("EMA period"), periods));
+    }
+    let mut script = Vec::new();
+    if let IndicatorKey::Script(instance) = key {
+        if about.has_source {
+            script.push(Item::new(
+                Command::IndicatorSource(instance),
+                tr!("Source code"),
+            ));
+        }
+        if about.has_points {
+            script.push(Item::new(
+                Command::PaneResetPoints(instance),
+                tr!("Reset points…"),
+            ));
+        }
+        script.push(Item::new(Command::PineLogs(instance), tr!("Pine logs")));
+    }
+    let shown = Item::new(
+        Command::ToggleIndicator(key),
+        if about.visible {
+            tr!("Hide")
+        } else {
+            tr!("Show")
+        },
+    );
+    let mut last = Vec::new();
+    if about.has_settings {
+        last.push(Item::new(Command::IndicatorSettings(key), tr!("Settings…")));
+    }
+    grouped(vec![
+        look,
+        script,
+        vec![shown, remove],
+        vec![Item::new(Command::ToggleObjectTree, tr!("Object tree"))],
+        last,
+    ])
 }
 
 fn constructed_prices() -> &'static str {
@@ -750,12 +941,24 @@ fn background(context: &ChartContext, facts: &Facts) -> Vec<Entry> {
         .disabled_unless(facts.time_locked || context.time_ms.is_some(), no_price()),
     ];
 
-    let utilities = vec![
+    let financials = facts
+        .financials
+        .then(|| Item::new(Command::OpenFinancials, tr!("Financials…")));
+    let mut utilities = Vec::new();
+    if facts.can_duplicate {
+        utilities.push(Item::new(Command::DuplicateChart, tr!("Duplicate chart")));
+    }
+    if facts.can_remove {
+        utilities.push(Item::new(Command::RemoveChart, tr!("Remove chart")));
+    }
+    utilities.extend([
         Item::new(Command::ToggleTable, tr!("Table view")).checked(facts.table_open),
         Item::new(Command::ToggleObjectTree, tr!("Object tree")).checked(facts.tree_open),
         Item::new(Command::ToggleSessionStats, tr!("Session statistics")).checked(facts.stats_open),
         template_submenu(facts),
-    ];
+    ]);
+    utilities.extend(financials);
+    utilities.extend(session_submenu(facts));
 
     let cleanup = vec![
         Item::new(
@@ -774,6 +977,7 @@ fn background(context: &ChartContext, facts: &Facts) -> Vec<Entry> {
 
     let settings = vec![Item::new(Command::OpenSettings, tr!("Settings…"))];
     grouped(vec![
+        vec![reset_chart_view()],
         vec![copy, paste],
         trading,
         cursor,
@@ -838,14 +1042,51 @@ fn price_axis(facts: &Facts) -> Vec<Entry> {
                     .checked(facts.scale_mode == mode)
             })
             .collect(),
+        vec![
+            Item::new(Command::ToggleInvertedScale, tr!("Invert scale"))
+                .hint(Hint::InvertScale)
+                .checked(facts.scale_inverted),
+        ],
+        vec![
+            Item::new(Command::ToggleBarCountdown, tr!("Countdown to bar close"))
+                .checked(facts.bar_countdown)
+                .disabled_unless(facts.bar_countdown_eligible, no_bar_countdown()),
+        ],
     ])
 }
 
-fn time_axis() -> Vec<Entry> {
-    grouped(vec![vec![Item::new(
-        Command::ResetChartView,
-        tr!("Reset chart view"),
-    )]])
+fn reset_chart_view() -> Item {
+    Item::new(Command::ResetChartView, tr!("Reset chart view")).hint(Hint::ResetView)
+}
+
+fn time_axis(facts: &Facts) -> Vec<Entry> {
+    grouped(vec![
+        vec![reset_chart_view()],
+        session_submenu(facts).into_iter().collect(),
+    ])
+}
+
+/// The hours of the day to show, on an intraday chart of a market with a choice.
+fn session_submenu(facts: &Facts) -> Option<Item> {
+    if facts.sessions.is_empty() {
+        return None;
+    }
+    let rows = facts
+        .sessions
+        .iter()
+        .map(|&session| {
+            let label = session_choice::label(session);
+            let label = if facts.own_sessions.contains(&session) {
+                label.to_owned()
+            } else {
+                tr!("{session} (Alpaca)", session = label)
+            };
+            Entry::Item(
+                Item::new(Command::SetSession(session), label).checked(facts.session == session),
+            )
+        })
+        .collect();
+    Some(Item::submenu(tr!("Trading session"), rows).glyph(Glyph::Hours))
 }
 
 fn pane(instance: u64, facts: &Facts) -> Vec<Entry> {
@@ -857,32 +1098,39 @@ fn pane(instance: u64, facts: &Facts) -> Vec<Entry> {
             Item::new(Command::PaneOrder(instance, order), label).checked(pane.order == order),
         )
     };
+    let reset = pane
+        .has_points
+        .then(|| Item::new(Command::PaneResetPoints(instance), tr!("Reset points…")));
+    let mut script = vec![
+        Item::new(
+            Command::PaneSettings(instance),
+            tr!("{name} settings…", name = pane.name),
+        ),
+        Item::new(
+            Command::PaneToggle(instance),
+            if pane.visible {
+                tr!("Hide")
+            } else {
+                tr!("Show")
+            },
+        ),
+        Item::submenu(
+            tr!("Visual order"),
+            vec![
+                order(tr!("As the script declares"), VisualOrder::Script),
+                order(tr!("Bring to front"), VisualOrder::Front),
+                order(tr!("Send behind chart"), VisualOrder::Behind),
+            ],
+        )
+        .glyph(Glyph::Layers),
+        Item::new(Command::PineLogs(instance), tr!("Pine logs")),
+        Item::new(Command::OpenPineStudio, tr!("Open Pine Studio")),
+    ];
+    if let Some(reset) = reset {
+        script.insert(1, reset);
+    }
     grouped(vec![
-        vec![
-            Item::new(
-                Command::PaneSettings(instance),
-                tr!("{name} settings…", name = pane.name),
-            ),
-            Item::new(
-                Command::PaneToggle(instance),
-                if pane.visible {
-                    tr!("Hide")
-                } else {
-                    tr!("Show")
-                },
-            ),
-            Item::submenu(
-                tr!("Visual order"),
-                vec![
-                    order(tr!("As the script declares"), VisualOrder::Script),
-                    order(tr!("Bring to front"), VisualOrder::Front),
-                    order(tr!("Send behind chart"), VisualOrder::Behind),
-                ],
-            )
-            .glyph(Glyph::Layers),
-            Item::new(Command::PineLogs(instance), tr!("Pine logs")),
-            Item::new(Command::OpenPineStudio, tr!("Open Pine Studio")),
-        ],
+        script,
         vec![Item::new(Command::PaneRemove(instance), tr!("Remove from chart")).destructive()],
     ])
 }
@@ -947,6 +1195,8 @@ pub struct Live {
     /// The clicked chart's symbol and source, `None` when it has been closed.
     pub chart: Option<(String, DataSource)>,
     pub instances: Vec<u64>,
+    /// The built-in indicators applied to it.
+    pub built_ins: Vec<BuiltIn>,
     pub alerts: Vec<AlertId>,
     pub orders: Vec<u64>,
     pub positions: Vec<String>,
@@ -981,8 +1231,12 @@ pub fn check(context: &ChartContext, live: &Live) -> Result<(), Stale> {
         return Err(Stale::ChartChanged);
     }
     let present = match &context.target {
-        Target::Background | Target::PriceAxis | Target::TimeAxis => true,
+        Target::Background | Target::PriceAxis | Target::TimeAxis | Target::StatusLine => true,
         Target::Pane { instance } => live.instances.contains(instance),
+        Target::Indicator { key } => match key {
+            IndicatorKey::BuiltIn(kind) => live.built_ins.contains(kind),
+            IndicatorKey::Script(instance) => live.instances.contains(instance),
+        },
         Target::Alert { id } => live.alerts.contains(id),
         Target::Order { id } => live.orders.contains(id),
         Target::Position { key } => live.positions.contains(key),

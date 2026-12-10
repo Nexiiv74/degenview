@@ -4,7 +4,6 @@
 use super::{
     MAX_SOURCE_CHARS, Target, Version, compile_source, count, real_draft, store_error, text_of,
 };
-use crate::format::iso8601;
 use crate::mcp::bridge::McpError;
 use crate::mcp::types::{
     CompileState, DiagnosticKind, PineCompileResult, PineCompileSummary, PineDiagnosticInfo,
@@ -15,6 +14,7 @@ use crate::model::pine::script::{CompileStatus, ScriptId, ScriptType};
 use crate::pine::compiler::program::ScriptType as DeclaredType;
 use crate::pine::syntax::token::{Diagnostic, DiagnosticCategory, DiagnosticSeverity};
 use crate::store::scripts::{COMPILER_VERSION, ScriptStore, hash_source};
+use degenview_market_core::calendar::iso8601;
 
 /// Diagnostics returned per compile.
 const MAX_DIAGNOSTICS: usize = 200;
@@ -46,8 +46,20 @@ fn compile_state(status: CompileStatus) -> CompileState {
     }
 }
 
-pub fn list_scripts(store: &mut ScriptStore) -> Result<PineScriptsResult, McpError> {
-    let scripts = store.all_scripts().map_err(store_error)?;
+/// The scripts, newest first. With `name`, only those whose name contains it (case-insensitive,
+/// surrounding space ignored), the ones named exactly that first: an agent given a script by name
+/// finds its `script_id` in one call and sees at once when two scripts share the name (a synced
+/// conflict copy keeps it). `total` counts the matches.
+pub fn list_scripts(
+    store: &mut ScriptStore,
+    name: Option<&str>,
+) -> Result<PineScriptsResult, McpError> {
+    let mut scripts = store.all_scripts().map_err(store_error)?;
+    if let Some(wanted) = name.map(|name| name.trim().to_lowercase()) {
+        scripts.retain(|script| script.name.to_lowercase().contains(&wanted));
+        // `sort_by_key` is stable: the order stays newest first within each group.
+        scripts.sort_by_key(|script| script.name.to_lowercase() != wanted);
+    }
     let total = scripts.len();
     let infos = scripts
         .iter()

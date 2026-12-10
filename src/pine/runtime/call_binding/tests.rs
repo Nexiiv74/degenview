@@ -133,26 +133,27 @@ fn every_registered_function_without_a_route_is_known_to_be_one() {
         .map(String::as_str)
         .filter(|name| route_of(name).is_none())
         .collect();
-    let allowed = |name: &str| {
-        name.starts_with("request.")
-            || name.starts_with("log.")
-            || name.starts_with("ticker.")
-            || name.starts_with("footprint.")
-            || name.starts_with("volume_row.")
-            || name.starts_with("chart.point")
-            || matches!(
-                name,
-                "str.split"
-                    | "max_bars_back"
-                    | "strategy.convert_to_account"
-                    | "strategy.convert_to_symbol"
-            )
-    };
-    let surprising: Vec<&&str> = unrouted.iter().filter(|name| !allowed(name)).collect();
+    let surprising: Vec<&&str> = unrouted
+        .iter()
+        .filter(|name| !super::is_by_value(name))
+        .collect();
     assert!(
         surprising.is_empty(),
         "registered, runs, but has no route: {surprising:?}"
     );
+}
+
+#[test]
+fn every_registered_function_is_a_builtin_call() {
+    // The rename leaves a call alone when its written name is a builtin, so a function the registry
+    // exposes that this does not know would be renamed after a local of the same head.
+    let unknown: Vec<&String> = crate::pine::compiler::registry::all_functions()
+        .iter()
+        .filter(|name| !super::is_builtin_call(name))
+        .collect();
+    assert!(unknown.is_empty(), "{unknown:?}");
+    assert!(!super::is_builtin_call("levels.push"));
+    assert!(!super::is_builtin_call("p.area"));
 }
 
 #[test]
@@ -261,13 +262,77 @@ fn every_registered_function_runs_the_same_both_ways_4_of_4() {
 }
 
 #[test]
+fn a_method_of_a_variable_is_routed_to_the_variable() {
+    let source = "//@version=6
+indicator(\"T\")
+type Holder
+    array<int> items
+method doubled(float self) => self * 2
+method sum(array<float> self) => 700.0
+ints = array.from(1, 2, 3)
+ints.push(4)
+floats = array.from(1.5)
+counts = map.new<string, int>()
+counts.put(\"a\", 5)
+grid = matrix.new<float>(2, 3, 1.0)
+holder = Holder.new(array.from(7))
+holder.items.push(8)
+line gone = na
+gone.delete()
+gone.set_x1(3)
+missing = gone.get_x1()
+color = array.from(10)
+value = 21.0
+total = 0
+for i = 0 to ints.size() - 1
+    total += ints.get(i)
+log.info(str.tostring(total))
+plot(total * 1000 + floats.sum() + counts.get(\"a\") + grid.columns())
+plot(holder.items.size() + color.get(0) + value.doubled() + (na(missing) ? 100 : 0))
+";
+    for name in [
+        "ints.push",
+        "ints.get",
+        "floats.sum",
+        "counts.put",
+        "grid.columns",
+        "holder.items.push",
+        "gone.delete",
+        "gone.get_x1",
+        "color.get",
+        "value.doubled",
+    ] {
+        assert_eq!(route_in(source, name), Some(Route::Receiver), "{name}");
+    }
+    assert_eq!(route_in(source, "log.info"), None);
+    let output = same_both_ways(source);
+    assert!(
+        output.contains("10708") && output.contains("154"),
+        "{output}"
+    );
+
+    // A `na` array has no members to find, so the dotted call is an unknown one.
+    for (call, code) in [
+        ("none.size()", "PINE4007"),
+        ("ints.get(9)", "PINE4010"),
+        ("ints.get(index = -1)", "PINE4010"),
+    ] {
+        let output = same_both_ways(&format!(
+            "//@version=6\nindicator(\"T\")\nints = array.from(1)\narray<int> none = na\nplot({call})\n"
+        ));
+        assert!(output.contains(code), "{call}: {output}");
+    }
+}
+
+#[test]
 fn a_user_method_with_a_builtins_name_still_wins() {
     let source = "//@version=6
 indicator(\"T\")
 method nz(float self, float other) => other * 2
 plot(nz(1.0, 21.0))
 ";
-    assert_eq!(route_in(source, "nz"), None);
+    // The call is marked as the script's (`builtin_overloads`), so no builtin family takes it.
+    assert_eq!(route_in(source, "nz#own"), None);
     same_both_ways(source);
     // And it did run the user's method, not the builtin.
     assert!(same_both_ways(source).contains("42"));

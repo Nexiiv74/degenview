@@ -1,8 +1,10 @@
 pub mod catalog;
 
 use crate::i18n::{tr, tr_c};
-use crate::model::Kline;
+use crate::model::chart::kind::Rgba;
+use degenview_market_core::Kline;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 pub const RSI_PERIOD: usize = 14;
 pub const BOLLINGER_PERIOD: usize = 20;
@@ -11,6 +13,8 @@ pub const SUPERTREND_PERIOD: usize = 10;
 pub const SUPERTREND_MULTIPLIER: f64 = 3.0;
 pub const EMA_DEFAULT_PERIOD: usize = 20;
 pub const EMA_PERIODS: [usize; 5] = [9, 20, 50, 100, 200];
+/// How opaque (out of 255) the volume is where it follows the bars' colours.
+pub const VOLUME_FOLLOW_ALPHA: u8 = 89;
 
 /// Which built-in indicators a chart draws.
 ///
@@ -38,6 +42,17 @@ pub struct IndicatorConfig {
     pub hide_bollinger: bool,
     #[serde(default)]
     pub hide_trend_flips: bool,
+    /// The colour of a rising bar's volume. `None` follows the chart's bullish colour, so
+    /// recolouring the bars recolours the volume until one is picked here.
+    #[serde(default)]
+    pub volume_up: Option<Rgba>,
+    /// The colour of a falling bar's volume; see `volume_up`.
+    #[serde(default)]
+    pub volume_down: Option<Rgba>,
+    /// Whether a bar's volume is coloured by its close against the previous close, as
+    /// TradingView's "Color based on previous close", instead of against its own open.
+    #[serde(default)]
+    pub volume_by_previous_close: bool,
 }
 
 impl Default for IndicatorConfig {
@@ -54,6 +69,9 @@ impl Default for IndicatorConfig {
             hide_ema: false,
             hide_bollinger: false,
             hide_trend_flips: false,
+            volume_up: None,
+            volume_down: None,
+            volume_by_previous_close: false,
         }
     }
 }
@@ -78,6 +96,13 @@ impl IndicatorConfig {
             ..self
         }
     }
+}
+
+/// One indicator on a chart: a built-in, or a script instance by its id on the chart.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum IndicatorKey {
+    BuiltIn(BuiltIn),
+    Script(u64),
 }
 
 /// One of the chart's built-in indicators. The single list the chart UI and the MCP server
@@ -147,6 +172,26 @@ impl BuiltIn {
         }
     }
 
+    /// What a legend row calls the indicator.
+    pub fn legend_title(self) -> &'static str {
+        match self {
+            Self::Volume => tr_c!("indicator chip", "Vol"),
+            Self::Ema => "EMA",
+            Self::Bollinger => tr!("Bollinger Bands"),
+            Self::TrendFlips => tr!("Trend Flips"),
+        }
+    }
+
+    /// What it is computed with, as a legend row writes it after the name.
+    pub fn legend_inputs(self, config: &IndicatorConfig) -> String {
+        match self {
+            Self::Volume => String::new(),
+            Self::Ema => format!("{} close", config.ema_period),
+            Self::Bollinger => format!("{BOLLINGER_PERIOD} {BOLLINGER_MULTIPLIER}"),
+            Self::TrendFlips => format!("{SUPERTREND_PERIOD} {SUPERTREND_MULTIPLIER}"),
+        }
+    }
+
     pub fn applied(self, config: &IndicatorConfig) -> bool {
         match self {
             Self::Volume => config.show_volume,
@@ -208,36 +253,47 @@ pub struct IndicatorSeries {
 }
 
 impl IndicatorSeries {
-    /// Compute every enabled indicator over the full `candles` buffer, then trim to
-    /// the visible `[start, start + len)` tail so period indicators are warm at the
-    /// left edge.
-    pub fn compute(
-        candles: &[Kline],
-        start: usize,
-        len: usize,
-        config: &IndicatorConfig,
-    ) -> IndicatorSeries {
+    /// The readings of the bars `[start, end)`, from a series over all of them.
+    pub fn window(&self, start: usize, end: usize) -> Self {
+        let cut = |values: &[Option<f64>]| -> Vec<Option<f64>> {
+            values.get(start..end).unwrap_or_default().to_vec()
+        };
+        Self {
+            ema: cut(&self.ema),
+            bollinger: self.bollinger.as_ref().map(|bands| BollingerSeries {
+                upper: cut(&bands.upper),
+                middle: cut(&bands.middle),
+                lower: cut(&bands.lower),
+            }),
+            trend_flips: self
+                .trend_flips
+                .get(start..end)
+                .unwrap_or_default()
+                .to_vec(),
+        }
+    }
+
+    /// Every enabled indicator over the whole `candles` buffer, so period indicators are warm
+    /// wherever the chart is scrolled; the painters take their [`window`](Self::window).
+    pub fn compute(candles: &[Kline], config: &IndicatorConfig) -> IndicatorSeries {
         let mut series = IndicatorSeries::default();
         if candles.is_empty() {
             return series;
         }
-        let end = (start + len).min(candles.len());
-
         if config.show_ema {
-            series.ema = ema(candles, config.ema_period)[start..end].to_vec();
+            series.ema = ema(candles, config.ema_period);
         }
         if config.show_bollinger {
             let (upper, middle, lower) = bollinger(candles, BOLLINGER_PERIOD, BOLLINGER_MULTIPLIER);
             series.bollinger = Some(BollingerSeries {
-                upper: upper[start..end].to_vec(),
-                middle: middle[start..end].to_vec(),
-                lower: lower[start..end].to_vec(),
+                upper,
+                middle,
+                lower,
             });
         }
         if config.show_trend_flips {
             series.trend_flips =
-                supertrend_flips(candles, SUPERTREND_PERIOD, SUPERTREND_MULTIPLIER)[start..end]
-                    .to_vec();
+                supertrend_flips(candles, SUPERTREND_PERIOD, SUPERTREND_MULTIPLIER);
         }
         series
     }
@@ -411,8 +467,65 @@ pub fn supertrend_flips(candles: &[Kline], period: usize, multiplier: f64) -> Ve
     flips
 }
 
+/// A chart's built-in series, kept from one frame to the next: computing them walks every bar,
+/// several times over, and most frames draw bars that have not changed.
+#[derive(Debug, Default)]
+pub struct IndicatorCache {
+    /// What `series` was computed from.
+    bars: Vec<Kline>,
+    config: IndicatorConfig,
+    series: Option<Arc<IndicatorSeries>>,
+}
+
+impl IndicatorCache {
+    /// [`IndicatorSeries::compute`] of `candles` under `config`, computed again only when either
+    /// differs from last time. The bars are compared one by one, which costs far less than the
+    /// indicators and cannot miss a change anywhere in them.
+    pub fn series(&mut self, candles: &[Kline], config: &IndicatorConfig) -> Arc<IndicatorSeries> {
+        // Nothing to compute, so nothing worth keeping a copy of the bars for.
+        if !(config.show_ema || config.show_bollinger || config.show_trend_flips) {
+            *self = Self::default();
+            return Arc::default();
+        }
+        if let Some(series) = &self.series
+            && self.config == *config
+            && self.bars == candles
+        {
+            return Arc::clone(series);
+        }
+        self.bars.clear();
+        self.bars.extend_from_slice(candles);
+        self.config = *config;
+        let series = Arc::new(IndicatorSeries::compute(candles, config));
+        self.series = Some(Arc::clone(&series));
+        series
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn volume_colours_follow_the_candles_until_set_and_a_saved_config_without_them_opens() {
+        let config = IndicatorConfig::default();
+        assert_eq!((config.volume_up, config.volume_down), (None, None));
+        assert!(!config.volume_by_previous_close);
+        let mut row = serde_json::to_value(config).unwrap();
+        let object = row.as_object_mut().unwrap();
+        for key in ["volume_up", "volume_down", "volume_by_previous_close"] {
+            object.remove(key);
+        }
+        let restored: IndicatorConfig = serde_json::from_value(row).unwrap();
+        assert_eq!(restored, config);
+        let chosen = IndicatorConfig {
+            volume_up: Some([1, 2, 3, 255]),
+            volume_by_previous_close: true,
+            ..IndicatorConfig::default()
+        };
+        let back: IndicatorConfig =
+            serde_json::from_value(serde_json::to_value(chosen).unwrap()).unwrap();
+        assert_eq!(back, chosen);
+    }
+
     #[test]
     fn built_in_ids_are_stable_and_describe_placement() {
         let ids: Vec<_> = BuiltIn::ALL.iter().map(|kind| kind.id()).collect();
@@ -525,17 +638,60 @@ mod tests {
             let started = std::time::Instant::now();
             let runs = 20;
             for _ in 0..runs {
-                std::hint::black_box(IndicatorSeries::compute(
-                    &candles,
-                    count - 120,
-                    120,
-                    &config,
-                ));
+                let series = IndicatorSeries::compute(&candles, &config);
+                std::hint::black_box(series.window(count - 120, count));
             }
             println!(
                 "{count:>7} candles: {:?} per frame",
                 started.elapsed() / runs
             );
         }
+    }
+
+    #[test]
+    fn the_cache_computes_again_only_for_other_bars_or_settings() {
+        let mut candles: Vec<Kline> = (0..50)
+            .map(|index| Kline {
+                open_time: index * 60_000,
+                close_time: (index + 1) * 60_000 - 1,
+                open: 100.0,
+                high: 101.0,
+                low: 99.0,
+                close: 100.0 + index as f64,
+                volume: 1.0,
+            })
+            .collect();
+        let mut config = IndicatorConfig {
+            show_ema: true,
+            ema_period: 9,
+            ..IndicatorConfig::default()
+        };
+        let mut cache = IndicatorCache::default();
+        let first = cache.series(&candles, &config);
+        assert!(
+            Arc::ptr_eq(&first, &cache.series(&candles, &config)),
+            "an unchanged frame computes nothing"
+        );
+
+        // The forming candle moves in place: same count, same times.
+        candles.last_mut().expect("bars").close += 5.0;
+        let ticked = cache.series(&candles, &config);
+        assert!(!Arc::ptr_eq(&first, &ticked));
+        assert_ne!(ticked.ema.last(), first.ema.last());
+
+        // A bar further back is corrected, then the newest ones are cut, as by a replay.
+        candles[3].close += 1.0;
+        let corrected = cache.series(&candles, &config);
+        assert!(!Arc::ptr_eq(&ticked, &corrected));
+        assert_eq!(cache.series(&candles[..40], &config).ema.len(), 40);
+
+        config.ema_period = 20;
+        let slower = cache.series(&candles, &config);
+        assert_ne!(slower.ema.last(), corrected.ema.last());
+
+        // With nothing drawn nothing is kept.
+        config.show_ema = false;
+        assert!(cache.series(&candles, &config).ema.is_empty());
+        assert!(cache.bars.is_empty());
     }
 }

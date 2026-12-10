@@ -5,7 +5,7 @@
 //! the store: the only thing it asks of the host is [`McpAction::ClearActivity`], and only after
 //! the sheet's own "Clear the log?" question has been answered.
 
-use crate::i18n::{tr, tr_n};
+use crate::i18n::{tr, tr_c, tr_n};
 use crate::model::mcp::activity::{
     ACTIVITY_PAGE_SIZE, McpActivityClient, McpActivityFilter, McpActivityRange, McpActivityStatus,
     Paging, clients_in,
@@ -15,7 +15,7 @@ use crate::model::portfolio::editor::{date_text, parse_date_text};
 use crate::ui::icons::{self, Icon};
 use crate::ui::kit::time_text;
 use crate::ui::kit::{Tone, time_text::relative_time};
-use crate::ui::settings::mcp::capsule;
+use crate::ui::settings::mcp::{capsule, capsule_width};
 use crate::ui::settings::window::{card, section};
 use crate::ui::{
     kit::{self, date_picker, sheet},
@@ -30,8 +30,8 @@ const SHEET_MIN_WIDTH: f32 = 340.0;
 const SHEET_MAX_WIDTH: f32 = 760.0;
 /// Room the sheet leaves on each side of itself in a narrow window.
 const SHEET_MARGIN: f32 = 24.0;
-/// Width of the outcome tag on a row, so the tags form one column.
-const TAG_WIDTH: f32 = 70.0;
+/// The least width of the outcome tag on a row; see [`tag_width`].
+const MIN_TAG_WIDTH: f32 = 70.0;
 /// Room for "Nov 7, 2026 11:01:19", the full stamp a wide row ends with.
 const STAMP_WIDTH: f32 = 142.0;
 /// Room for "12 min. ago", all a narrow row (or the page's preview) ends with.
@@ -128,11 +128,11 @@ impl ActivityState {
 }
 
 fn from_id() -> Id {
-    Id::new("mcp-activity-from")
+    Id::unique("mcp-activity-from")
 }
 
 fn to_id() -> Id {
-    Id::new("mcp-activity-to")
+    Id::unique("mcp-activity-to")
 }
 
 /// What the sheet lists: the rows that match, and the page of them in view.
@@ -195,11 +195,23 @@ fn status_tone(status: McpActivityStatus) -> Tone {
     }
 }
 
+/// Width of the outcome tag on a row, so the tags form one column: that of the widest word a tag
+/// can hold in the language in use ("Failed" is "Fehlgeschlagen" in German), at least
+/// [`MIN_TAG_WIDTH`].
+fn tag_width(ui: &Ui) -> f32 {
+    McpActivityStatus::ALL
+        .iter()
+        .map(|status| status.label())
+        .chain([tr_c!("audit log row", "Gap"), tr!("Cleared")])
+        .map(|label| capsule_width(ui, label))
+        .fold(MIN_TAG_WIDTH, f32::max)
+}
+
 /// A row's tag: its text and tint.
 fn outcome_tag(entry: &McpAuditEntry) -> (&'static str, Tone) {
     match (entry.status(), entry.kind) {
         (Some(status), _) => (status.label(), status_tone(status)),
-        (None, McpAuditKind::Gap) => (tr!("Gap"), Tone::Warning),
+        (None, McpAuditKind::Gap) => (tr_c!("audit log row", "Gap"), Tone::Warning),
         (None, _) => (tr!("Cleared"), Tone::Neutral),
     }
 }
@@ -224,14 +236,13 @@ fn row_detail(entry: &McpAuditEntry) -> String {
                 parts.push(entry.client_name.clone());
             }
             if !entry.targets.is_empty() {
-                parts.push(
-                    entry
+                parts.push(crate::i18n::join_list(
+                    &entry
                         .targets
                         .iter()
                         .map(|target| target_text(&target.kind, &target.id))
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                );
+                        .collect::<Vec<_>>(),
+                ));
             }
             if !entry.code.is_empty() {
                 parts.push(entry.code.clone());
@@ -331,12 +342,13 @@ fn row_tooltip(entry: &McpAuditEntry, utc_offset_secs: i64) -> String {
     if !entry.targets.is_empty() {
         lines.push(tr!(
             "Named: {targets}",
-            targets = entry
-                .targets
-                .iter()
-                .map(|target| target_text(&target.kind, &target.id))
-                .collect::<Vec<_>>()
-                .join(", ")
+            targets = crate::i18n::join_list(
+                &entry
+                    .targets
+                    .iter()
+                    .map(|target| target_text(&target.kind, &target.id))
+                    .collect::<Vec<_>>()
+            )
         ));
     }
     if !entry.request_id.is_empty() {
@@ -349,14 +361,15 @@ fn row_tooltip(entry: &McpAuditEntry, utc_offset_secs: i64) -> String {
 /// One row: tag, headline and small print, and when it happened.
 fn row(ui: &mut Ui, entry: &McpAuditEntry, input: &ActivityInput, full_stamp: bool) {
     let (tag, tone) = outcome_tag(entry);
+    let tag_width = tag_width(ui);
     let width = ui.available_width();
     let time_width = if full_stamp { STAMP_WIDTH } else { AGO_WIDTH };
     let response = ui
         .horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
-            capsule(ui, tag, tone, Some(TAG_WIDTH));
+            capsule(ui, tag, tone, Some(tag_width));
             let text_width =
-                (width - TAG_WIDTH - time_width - 2.0 * ui.spacing().item_spacing.x).max(40.0);
+                (width - tag_width - time_width - 2.0 * ui.spacing().item_spacing.x).max(40.0);
             ui.vertical(|ui| {
                 ui.set_width(text_width);
                 ui.spacing_mut().item_spacing.y = 2.0;
@@ -476,9 +489,7 @@ pub fn preview(ui: &mut Ui, state: &mut ActivityState, input: &ActivityInput) {
     section(
         ui,
         tr!("Recent activity"),
-        Some(tr!(
-            "What connected clients asked DegenView to do, newest first. Kept on this Mac only, and holds ids and results, never what a request contained."
-        )),
+        Some(crate::platform::mcp_recent_activity_hint()),
         |ui| {
             if input.entries.is_empty() {
                 card(ui, |ui| {
@@ -549,16 +560,14 @@ pub fn sheet(
     let mut clear = false;
     let mut page_move: i32 = 0;
 
-    sheet::show(ctx, Id::new("mcp-activity"), width, |ui| {
+    sheet::show(ctx, Id::unique("mcp-activity"), width, |ui| {
         ui.add_space(24.0);
         sheet::inset(ui, |ui| {
             sheet::header(
                 ui,
                 Icon::List,
                 tr!("Activity log"),
-                tr!(
-                    "What connected clients asked DegenView to do. Kept on this Mac only; it holds ids and results, never what a request contained."
-                ),
+                crate::platform::mcp_activity_log_hint(),
                 theme::text_secondary(),
             );
         });
@@ -693,7 +702,7 @@ fn controls(
     ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
     kit::search_field(
         ui,
-        Id::new("mcp-activity-search"),
+        Id::unique("mcp-activity-search"),
         &mut state.search,
         tr!("Search tool, id or error code"),
         ui.available_width(),
@@ -719,7 +728,8 @@ fn client_picker(ui: &mut Ui, state: &mut ActivityState, clients: &[McpActivityC
         .as_ref()
         .and_then(|id| clients.iter().position(|client| client.id == *id))
         .map_or(0, |index| index + 1);
-    if let Some(choice) = kit::menu_picker(ui, CLIENT_PICKER_WIDTH, &labels, selected, true) {
+    if let Some(choice) = kit::menu_picker_fitted(ui, CLIENT_PICKER_WIDTH, &labels, selected, true)
+    {
         state.client_id = choice
             .checked_sub(1)
             .and_then(|index| clients.get(index))
@@ -736,7 +746,8 @@ fn status_picker(ui: &mut Ui, state: &mut ActivityState) {
             .position(|candidate| *candidate == status)
             .map_or(0, |index| index + 1)
     });
-    if let Some(choice) = kit::menu_picker(ui, STATUS_PICKER_WIDTH, &labels, selected, true) {
+    if let Some(choice) = kit::menu_picker_fitted(ui, STATUS_PICKER_WIDTH, &labels, selected, true)
+    {
         state.status = choice
             .checked_sub(1)
             .and_then(|index| McpActivityStatus::ALL.get(index).copied());
@@ -765,7 +776,8 @@ fn range_picker(ui: &mut Ui, state: &mut ActivityState, input: &ActivityInput) {
             .unwrap_or(0),
         RangeChoice::Custom => custom_index,
     };
-    let Some(choice) = kit::menu_picker(ui, RANGE_PICKER_WIDTH, &labels, selected, true) else {
+    let Some(choice) = kit::menu_picker_fitted(ui, RANGE_PICKER_WIDTH, &labels, selected, true)
+    else {
         return;
     };
     if choice == custom_index {
@@ -1107,7 +1119,7 @@ mod tests {
         assert_eq!(row_title(&done), "Get pine report");
         assert_eq!(
             row_detail(&done),
-            "Client a · workspace 46, chart 3 · 312 ms"
+            "Client a · workspace 46 and chart 3 · 312 ms"
         );
         let failed = call(2, "a", McpAuditOutcome::Failed);
         assert_eq!(outcome_tag(&failed).0, "Failed");
@@ -1159,7 +1171,7 @@ mod tests {
             "Tool: degenview_get_pine_report",
             "Result: Failed (NOT_FOUND)",
             "Took 312 ms",
-            "Named: workspace 46, chart 3",
+            "Named: workspace 46 and chart 3",
             "Request id: req-9",
             "Entry id: 7",
         ] {
@@ -1631,5 +1643,39 @@ mod tests {
         with_unreadable.unreadable = 2;
         let session = Session::new(with_unreadable);
         assert!(session.shows("3 entries · 2 could not be read"));
+    }
+
+    /// A tag's column is as wide as the longest word a tag can hold in the language in use, so
+    /// "Fehlgeschlagen" is not drawn wider than its capsule.
+    #[test]
+    fn the_tag_column_fits_the_longest_word_in_every_language() {
+        use crate::i18n::{Locale, with_locale};
+        let ctx = egui::Context::default();
+        for tag in ["en", "de", "es", "hi", "ru", "zh", "en-XA"] {
+            let locale = Locale::from_tag(tag).expect("a shipped language");
+            with_locale(locale, || {
+                let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let column = tag_width(ui);
+                    assert!(column >= MIN_TAG_WIDTH);
+                    for status in McpActivityStatus::ALL {
+                        let word = status.label();
+                        assert!(
+                            column >= capsule_width(ui, word),
+                            "{tag}: {word} does not fit a {column} wide tag"
+                        );
+                    }
+                });
+                output.textures_delta.clear();
+            });
+        }
+        with_locale(Locale::from_tag("de").unwrap(), || {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                assert!(
+                    tag_width(ui) > MIN_TAG_WIDTH,
+                    "German needs more than the minimum"
+                );
+            });
+            output.textures_delta.clear();
+        });
     }
 }

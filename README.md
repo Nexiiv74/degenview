@@ -2,7 +2,7 @@
 
 # DegenView: the free, open source TradingView alternative
 
-Charts for crypto, stocks and prediction markets, with Pine Script v6 that runs on your own machine.
+Charts for crypto, stocks, forex and prediction markets, with Pine Script v6 that runs on your own machine.
 No account. No subscription.
 
 [![Latest release](https://img.shields.io/github/v/release/degenview/degenview?include_prereleases&label=release)](https://github.com/degenview/degenview/releases)
@@ -30,8 +30,12 @@ No account. No subscription.
 
 ### Markets
 
-- **Crypto** from Binance, Coinbase, OKX, Kraken, Bybit, Gate.io, MEXC, CoinGecko and on-chain DEX pairs, searchable side by side.
-- **US stocks and ETFs** through Alpaca. A free key is all you need.
+- **Crypto** from Binance, Coinbase, OKX, Kraken, Bybit, Bitget, KuCoin, Gate.io, MEXC, Bitvavo, Bitstamp, Hyperliquid, CoinGecko and on-chain DEX pairs, searchable side by side.
+- **Crypto market caps**: `TOTAL`, `TOTAL2`, `TOTAL3`, `BTC.D`, `ETH.D` and `USDT.D` as candle charts, named as on TradingView (`CRYPTOCAP:TOTAL`), from CoinMarketCap's website data with no key. In search, watchlists, alerts, indicators and Pine.
+- **Binance, Bybit and Bitget perpetual futures** (USDⓈ-M, linear and USDT-margined) next to spot, written `BTCUSDT.P`, with their own history and live candles, and on Binance and Bybit their order book.
+- **US stocks and ETFs** through Yahoo Finance with no key, or through Alpaca with a free key for its feed and longer intraday history.
+- **Forex, metals and index CFDs** through Oanda, in charts, symbol search and watchlists. Needs your Oanda account ID and access token, of a live or a practice account.
+- **Forex, metals, oil, indices, US shares, crypto and Turkish bazaar gold** from [biquote](https://biquote.io), with no key and nothing to set up. Prices are indicative and the chart history is short.
 - **Prediction markets** from Polymarket and Kalshi, charted as probabilities.
 - **Market-wide gauges** such as Crypto Fear and Greed and Altcoin Season.
 - **Live prices** streamed in real time, with watchlists and a quick symbol search on `⌘K` or `Ctrl+K`.
@@ -50,6 +54,7 @@ No account. No subscription.
 
 Write TradingView-style Pine Script v6 and run it locally. Nothing is uploaded.
 
+- **Other markets by TradingView-style names**: `request.security` reads `CRYPTOCAP:TOTAL`, `NASDAQ:AAPL` or `BINANCE:ETHUSDT`.
 - **Pine Studio** with a script library, a smart editor and a live preview chart.
 - **Step debugger** and **profiler** to find bugs and slow lines fast.
 - **20 bundled Pine indicators** such as Ichimoku Cloud, MACD, VWAP and Stochastic.
@@ -78,7 +83,7 @@ Write TradingView-style Pine Script v6 and run it locally. Nothing is uploaded.
 
 Let an AI assistant or automation tool work with DegenView through the [Model Context Protocol](https://modelcontextprotocol.io).
 
-- **Read** charts, candles, indicator values, quotes, watchlists and portfolios.
+- **Read** charts, candles, indicator values, quotes, company fundamentals, watchlists and portfolios.
 - **Change** charts, timeframes, indicators, drawings and watchlists.
 - **Vibe-code from your own AI tool**: write Pine scripts, check them and put them on a chart.
 - **Manage** price alerts and paper trades.
@@ -95,7 +100,7 @@ Get the latest build from the [releases page](https://github.com/degenview/degen
 
 | Platform | Install |
 | --- | --- |
-| **macOS** (Apple Silicon and Intel) | Open the `.dmg` and drag DegenView to Applications, or use Homebrew |
+| **macOS** (Apple Silicon) | Open the `.dmg` and drag DegenView to Applications, or use Homebrew |
 | **Windows** (x64 and ARM64) | Run the `-setup.exe`, or unzip the portable `.zip` |
 | **Linux** (x64 and arm64) | Use the `.tar.gz` or the Flatpak bundle |
 
@@ -165,4 +170,4 @@ DegenView is an independent project and is not affiliated with TradingView.
 ## License
 
 DegenView is licensed under the [GNU General Public License v3.0 only](LICENSE.md) (`GPL-3.0-only`).
-The two fonts built into the app keep their own licences, see [Licensing](docs/licensing.md).
+The fonts built into the app keep their own licences, see [Licensing](docs/licensing.md).

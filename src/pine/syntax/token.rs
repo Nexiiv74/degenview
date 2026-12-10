@@ -23,6 +23,30 @@ pub enum ValueType {
     Time,
 }
 
+impl ValueType {
+    /// The source spelling of the type, for diagnostics (`int`, `float`, …).
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Int => "int",
+            Self::Float => "float",
+            Self::Bool => "bool",
+            Self::String => "string",
+            Self::Color => "color",
+            Self::Line => "line",
+            Self::Label => "label",
+            Self::Box => "box",
+            Self::Table => "table",
+            Self::Linefill => "linefill",
+            Self::Polyline => "polyline",
+            Self::Array => "array",
+            Self::Object => "object",
+            Self::Map => "map",
+            Self::Matrix => "matrix",
+            Self::Time => "time",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct SourcePosition {
     pub line: usize,
@@ -123,6 +147,7 @@ pub struct Limits {
     pub ast_nodes: usize,
     pub instructions_per_bar: usize,
     pub call_depth: usize,
+    /// The longest one evaluation may take, over all its bars.
     pub deadline_seconds: f64,
 }
 
@@ -136,7 +161,8 @@ impl Default for Limits {
             ast_nodes: 100_000,
             instructions_per_bar: 20_000_000,
             call_depth: 64,
-            deadline_seconds: 10.0,
+            // A history can be 99,000 bars, over which an ordinary script takes a while.
+            deadline_seconds: 40.0,
         }
     }
 }
@@ -201,6 +227,20 @@ pub enum TokenKind {
     Switch,
     TypeKeyword(ValueType),
     Arrow,
+}
+
+impl TokenKind {
+    /// The name this token gives a variable, loop counter, tuple element, function or method: an
+    /// identifier, or the keyword of a type, which TradingView lets name any of them (`int = 1`,
+    /// `for int = 0 to 2`, `[int, b] = f()`, `int(x) => …`). Everything that decides which token
+    /// names a declaration asks this, the parser and the editor's symbol table alike.
+    pub fn declared_name(&self) -> Option<&str> {
+        match self {
+            Self::Identifier(name) => Some(name),
+            Self::TypeKeyword(kind) => Some(kind.name()),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

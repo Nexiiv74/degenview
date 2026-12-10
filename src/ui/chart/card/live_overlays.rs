@@ -1,11 +1,15 @@
 //! What the live chart adds to a frame on top of what a snapshot shows: everything the user can
 //! point at.
 
-use super::frame::{FrameData, FrameLayout, Overlays, PaneSlot, paint_pane_title};
+use super::events::{self, Placed as PlacedEvent};
+use super::frame::{FrameData, FrameLayout, Overlays, PaneSlot, Written};
 use super::overlays::OverlayFrame;
 use super::*;
+use crate::ui::chart::legend as legend_ui;
 use crate::ui::chart::scale_menu;
+use crate::ui::chart::session_menu;
 use crate::ui::paper::chart_trading::{MarkerMenu, PaperOverlayAction};
+use crate::ui::replay::overlay::PickTag;
 use crate::ui::{kit, theme};
 
 pub(super) struct LiveOverlays<'a> {
@@ -13,6 +17,8 @@ pub(super) struct LiveOverlays<'a> {
     pub response: &'a Response,
     pub card: &'a ChartCard,
     pub replay: &'a mut ReplayChartFrame,
+    /// The tag of a pick under the pointer, painted last.
+    pub pick_tag: Option<PickTag>,
     pub chart_id: u64,
     pub chart_hovered: bool,
     pub pane_actions: Vec<(u64, PaneAction)>,
@@ -23,9 +29,17 @@ pub(super) struct LiveOverlays<'a> {
     pub paper: (Vec<PaperOverlayAction>, Option<MarkerMenu>),
     pub live: Vec<crate::ui::broker::chart_trading::BrokerOverlayAction>,
     pub navigation: Option<buttons::NavAction>,
-    pub scale_mode: Option<PriceScaleMode>,
-    pub overlay_action: Option<indicator_strip::Action>,
+    pub scale_pick: Option<ScalePick>,
+    pub session: Option<SessionMode>,
+    pub overlay_action: Option<indicator_action::Action>,
+    /// The indicator a middle click asked to take off.
+    pub indicator_removal: Option<indicator_action::Action>,
     pub on_overlay_card: bool,
+    pub events: events::PointerOutcome,
+    /// Whether a press on an event marker is the marker's this frame.
+    pub markers_enabled: bool,
+    /// What the indicator legend asked for.
+    pub legend: legend_ui::Outcome,
 }
 
 /// The widest a script tooltip gets before it wraps (inferred: TradingView does not document it).
@@ -39,12 +53,11 @@ impl Overlays for LiveOverlays<'_> {
         drawing: &mut DrawingFrame,
         layout: &FrameLayout,
     ) {
-        if layout.main_visible
-            && !self.replay.selecting
-            && !self
-                .card
-                .pointer_is_held(layout.main_visible, self.replay.selecting)
-        {
+        let held = self
+            .card
+            .pointer_is_held(layout.main_visible, self.replay.selecting);
+        let taken = self.replay.selecting || held;
+        if layout.main_visible && !taken && !self.card.picking_point(drawing.tool, taken) {
             layer.overlay(self.ui, projection, drawing);
         }
     }
@@ -63,13 +76,14 @@ impl Overlays for LiveOverlays<'_> {
                     .and_then(|all| all.get(index))
                     .map_or(data.bars[index].open_time, |bar| bar.open_time)
             };
-            self.card.handle_start_pick(
+            self.pick_tag = self.card.handle_start_pick(
                 self.ui,
                 self.response,
                 main_painter,
                 layout.plot,
                 &pick_time,
                 view,
+                data.source.market_grid(data.symbol),
                 self.replay,
             );
         }
@@ -81,6 +95,17 @@ impl Overlays for LiveOverlays<'_> {
 
     fn pointer(&self) -> Option<Pos2> {
         self.response.hover_pos()
+    }
+
+    fn removal_click(&self) -> Option<Pos2> {
+        self.card.indicator_click
+    }
+
+    fn remove_indicator(&mut self, key: IndicatorKey) {
+        self.indicator_removal = Some(match key {
+            IndicatorKey::BuiltIn(kind) => indicator_action::Action::Remove(kind),
+            IndicatorKey::Script(id) => indicator_action::Action::RemoveScript(id),
+        });
     }
 
     fn pine_tooltip(&mut self, target: &HoverTarget) {
@@ -100,18 +125,45 @@ impl Overlays for LiveOverlays<'_> {
         });
     }
 
-    fn pane(&mut self, painter: &egui::Painter, layout: &FrameLayout, slot: &PaneSlot) {
+    fn legend(&mut self, painter: &egui::Painter, plan: &legend_ui::Plan, look: legend_ui::Look) {
+        // A click that means something else, or a drag begun on the plot, passes the rows by.
+        let interactive = !self.replay.selecting
+            && !self.card.snapshot_select
+            && self.card.setup.pick.is_none()
+            && !self.response.dragged();
+        let live = legend_ui::Live {
+            selected: self.card.selected_indicator(),
+            open: self.card.configuring,
+            interactive,
+        };
+        self.legend = legend_ui::show(self.ui, painter, self.chart_id, plan, look, live);
+    }
+
+    fn pane(&mut self, _painter: &egui::Painter, layout: &FrameLayout, slot: &PaneSlot) {
+        // A script waiting for its inputs has nothing to act on yet.
+        if self.card.pending_script(slot.id).is_some() {
+            return;
+        }
         let hovered = self.ui.rect_contains_pointer(slot.rect);
-        paint_pane_title(painter, layout, slot, hovered);
+        // The panes of waiting scripts come last and there is nothing in them to trade places with.
+        let waiting = self
+            .card
+            .setup
+            .pending
+            .iter()
+            .filter(|p| !p.overlay)
+            .count();
         if let Some(action) = buttons::pane(
             self.ui,
-            egui::Id::new(("pane-buttons", self.chart_id, slot.id)),
+            egui::Id::unique(("pane-buttons", self.chart_id, slot.id)),
             slot.rect,
             layout.plot.right(),
+            slot.legend,
+            slot.tables,
             &layout.style,
             buttons::PaneState {
                 can_move_up: slot.index > 0,
-                can_move_down: slot.index + 1 < slot.count,
+                can_move_down: slot.index + 1 + waiting < slot.count,
                 collapsed: slot.collapsed,
                 maximized: slot.maximized,
             },
@@ -123,10 +175,12 @@ impl Overlays for LiveOverlays<'_> {
 
     fn finish(
         &mut self,
-        _data: &FrameData,
+        data: &FrameData,
         layout: &FrameLayout,
         view: &View,
         overlays: &OverlayFrame,
+        markers: &[PlacedEvent],
+        written: Written,
     ) {
         let (plot, scale) = (layout.plot, &view.scale);
         let alerts = lines::show(
@@ -134,7 +188,7 @@ impl Overlays for LiveOverlays<'_> {
             plot,
             scale,
             &self.card.alert_lines,
-            self.card.appearance.price_format(),
+            self.card.price_format(),
             self.card.alert_market,
             &self.card.alert_open,
         );
@@ -155,13 +209,29 @@ impl Overlays for LiveOverlays<'_> {
         if !self.replay.selecting
             && let Some(action) = buttons::navigation(
                 self.ui,
-                egui::Id::new(("nav-buttons", self.chart_id)),
-                plot,
+                egui::Id::unique(("nav-buttons", self.chart_id)),
+                // Above the event markers, so neither covers the other.
+                plot.with_max_y(plot.bottom() - events::strip_height(markers)),
+                written.tables,
                 &layout.style,
                 self.chart_hovered,
             )
         {
             self.navigation = Some(action);
+        }
+        // After the other plot widgets: a marker is the smallest target, so it wins the pointer.
+        if !markers.is_empty() {
+            let releases = self.card.releases(data);
+            self.events = events::pointer(
+                self.ui,
+                self.chart_id,
+                plot,
+                markers,
+                &self.card.known_events(data.symbol, &releases),
+                self.card.today(data),
+                self.card.event_pin,
+                self.markers_enabled,
+            );
         }
         let card = self.card.overlay_card(
             self.ui,
@@ -172,19 +242,40 @@ impl Overlays for LiveOverlays<'_> {
         );
         self.overlay_action = card.action;
         self.on_overlay_card = card.on_card;
+        // Under the status line, the legend and the compared markets, which share its corner.
+        if let Some(tag) = self.pick_tag.take() {
+            let readouts = written.readouts_bottom;
+            let top = readouts.max(card.bottom.unwrap_or(readouts));
+            let free = plot.with_min_y(top.min(plot.bottom()));
+            tag.paint(&self.ui.painter().with_clip_rect(plot), free);
+        }
         // The scale menu sits where the axes meet, which a chart with no plot to draw has not got.
         if layout.main_visible
             && self.card.scale_menu
-            && let Some(cell) = scale_menu::corner(plot, layout.rect)
+            && let Some(mut cell) = scale_menu::corner(plot, layout.rect)
         {
+            if let Some(button) = self.card.session_button(data.symbol, data.source) {
+                let width = session_menu::width(self.ui.painter(), &button);
+                let left = cell.left() + 2.0;
+                if let Some(session) = session_menu::show(
+                    self.ui,
+                    session_menu::id(self.chart_id),
+                    egui::pos2(left + width / 2.0, cell.center().y),
+                    &button,
+                ) {
+                    self.session = Some(session);
+                }
+                cell.set_left(left + width);
+            }
             let state = scale_menu::ScaleButton {
                 mode: scale.mode,
+                inverted: scale.inverted,
                 logarithmic_drawn: scale.logarithmic,
             };
-            if let Some(mode) =
+            if let Some(pick) =
                 scale_menu::show(self.ui, scale_menu::id(self.chart_id), cell, &state)
             {
-                self.scale_mode = Some(mode);
+                self.scale_pick = Some(pick);
             }
         }
     }
