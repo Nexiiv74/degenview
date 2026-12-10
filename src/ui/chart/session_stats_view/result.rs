@@ -63,6 +63,7 @@ pub fn show(
         Some(Err(reason)) => {
             let (icon, title) = match reason {
                 Unavailable::NoBars => (Icon::Clock, tr!("Nothing to count yet")),
+                Unavailable::ExtendedBars => (Icon::Calendar, tr!("Not with these hours")),
                 Unavailable::TooCoarse | Unavailable::NeedsIntraday => {
                     (Icon::Calendar, tr!("Not on this timeframe"))
                 }
@@ -311,6 +312,13 @@ fn footer(ui: &mut Ui, stats: &Stats, setting: &Setting) {
         MarketHours::UsStock => tr!("A day is the regular session in New York.").to_owned(),
         MarketHours::Continuous => {
             tr!("A day is a UTC date: this market trades round the clock.").to_owned()
+        }
+        MarketHours::TradingDay => {
+            tr!("A day is the trading day, from 17:00 to 17:00 in New York.").to_owned()
+        }
+        MarketHours::ExchangeDays => {
+            tr!("A day is a UTC date: this exchange trades from 09:00 to 17:30 in Central European time.")
+                .to_owned()
         }
     });
     if setting.replay {

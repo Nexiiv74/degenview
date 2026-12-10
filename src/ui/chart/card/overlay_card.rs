@@ -80,6 +80,8 @@ pub(super) struct CardResult {
     pub action: Option<CardAction>,
     /// The pointer is on the card, so the plot under it sees none.
     pub on_card: bool,
+    /// Where the card ends, while it is up.
+    pub bottom: Option<f32>,
 }
 
 /// What a row's buttons report.
@@ -315,6 +317,7 @@ impl ChartCard {
         CardResult {
             action,
             on_card: pointer_on_card,
+            bottom: Some(card.bottom()),
         }
     }
 
@@ -435,7 +438,10 @@ impl ChartCard {
         let mut note = tr!(
             "{name} · {source}",
             name = overlay.name(),
-            source = overlay.instrument.source.display_name()
+            source = overlay
+                .instrument
+                .source
+                .name_beside(&overlay.instrument.symbol)
         );
         let status = match &row.line.state {
             LineState::Waiting => Some(tr!("waiting to load").to_owned()),

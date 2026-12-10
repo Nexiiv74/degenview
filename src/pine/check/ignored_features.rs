@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 use crate::pine::compiler::signatures;
 use crate::pine::outputs::drawings;
+use crate::pine::outputs::visuals::FillForm;
 use crate::pine::syntax::ast::{Argument, Expression, Literal, Statement};
 use crate::pine::syntax::traversal::{
     for_each_call_site, for_each_identifier, for_each_string_literal,
@@ -185,7 +186,6 @@ fn color_series() -> HashMap<&'static str, &'static str> {
 
 fn fill() -> HashMap<&'static str, &'static str> {
     HashMap::from([
-        ("fillgaps", "Gaps in the plots are not bridged."),
         ("editable", "The fill cannot be edited from the chart."),
         (
             "show_last",
@@ -267,26 +267,28 @@ fn stubbed_functions() -> Vec<(&'static str, &'static str)> {
         "table.cell_set_text_formatting",
         "Cell text is never drawn bold or italic.",
     ));
-    table.push((
-        "ticker.modify",
-        "Session and adjustment modifiers are not applied; the symbol is used as given.",
-    ));
-    table.push((
-        "ticker.inherit",
-        "Modifiers are not modelled; the new symbol is used as given.",
-    ));
     table
 }
 
 /// Functions that work, with a limit the script's author should know: what is different, by exact
 /// name. The warning reads "only partly supported", as an argument with a limit does.
-fn partly_supported_functions() -> [(&'static str, &'static str); 1] {
-    [(
-        "request.footprint",
-        "It is built from 1-minute or longer intrabar candles (no tick data), so it is coarser than \
-         TradingView's. It is `na` on charts of 1 minute or less, on price-based charts, and for a bar \
-         that would need more than 1000 rows (use a larger `ticks_per_row`).",
-    )]
+fn partly_supported_functions() -> [(&'static str, &'static str); 3] {
+    [
+        (
+            "request.footprint",
+            "It is built from 1-minute or longer intrabar candles (no tick data), so it is coarser than \
+             TradingView's. It is `na` on charts of 1 minute or less, on price-based charts, and for a \
+             bar that would need more than 1000 rows (use a larger `ticks_per_row`).",
+        ),
+        (
+            "ticker.modify",
+            "Only the session is applied: adjustment and the other modifiers are not.",
+        ),
+        (
+            "ticker.inherit",
+            "Only the session is inherited: adjustment and the other modifiers are not.",
+        ),
+    ]
 }
 
 /// Argument values that make the engine draw something else, keyed function → argument → constant.
@@ -319,8 +321,13 @@ fn argument_names<'a>(
     function: &str,
     arguments: &'a [Argument],
     receiver_before: bool,
+    fill_form: Option<FillForm>,
 ) -> Vec<Option<&'a str>> {
-    let mut parameters = signatures::parameters(function).unwrap_or_default();
+    // `fill` has three parameter lists, which the checker told apart by the types it saw.
+    let mut parameters = match fill_form {
+        Some(form) => form.parameters(),
+        None => signatures::parameters(function).unwrap_or_default(),
+    };
     // A constructor given `chart.point`s takes their parameter list, not the coordinates'.
     let first_positional = arguments.iter().find(|argument| argument.name.is_none());
     if let Some(Argument {
@@ -350,6 +357,7 @@ fn argument_names<'a>(
 pub fn validate(
     statements: &[Statement],
     builtin_methods: &HashMap<usize, String>,
+    fill_forms: &HashMap<usize, FillForm>,
 ) -> Vec<Diagnostic> {
     let own: std::collections::HashSet<&str> = statements
         .iter()
@@ -397,7 +405,10 @@ pub fn validate(
         if !arguments.contains_key(name) && !values.contains_key(name) {
             return;
         }
-        let names = argument_names(name, call.arguments, resolved.is_some());
+        let fill_form = (name == "fill")
+            .then(|| fill_forms.get(&call.site).copied())
+            .flatten();
+        let names = argument_names(name, call.arguments, resolved.is_some(), fill_form);
         for (argument, argument_name) in call.arguments.iter().zip(names) {
             let Some(argument_name) = argument_name else {
                 continue;
@@ -437,18 +448,12 @@ pub fn validate(
         }
     });
     for_each_identifier(statements, &mut |name, range| {
-        if (crate::pine::compiler::symbol_catalog::is_unimplemented_variable(name)
-            || name == "session.extended")
+        if crate::pine::compiler::symbol_catalog::is_unimplemented_variable(name)
             && !own.contains(name)
         {
-            let message = if name == "session.extended" {
-                format!(
-                    "`{name}` is only partly supported. Extended hours are not modelled, so the \
-                     chart's session is always the regular one."
-                )
-            } else {
-                format!("`{name}` is not supported. It is not modelled here, so it is always `na`.")
-            };
+            let message = format!(
+                "`{name}` is not supported. It is not modelled here, so it is always `na`."
+            );
             diagnostics.push(warning("PINE7003", message, spanning(name, range)));
         }
     });

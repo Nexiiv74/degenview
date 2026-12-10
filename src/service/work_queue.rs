@@ -321,6 +321,10 @@ pub static UPDATES: WorkQueue = WorkQueue::new(1);
 /// borrow a general worker.
 pub static SNAPSHOTS: WorkQueue = WorkQueue::new(2);
 
+/// Pine scripts run on workers of their own: a run over a long history may take as long as its
+/// deadline allows, and must not hold up the candles of other charts.
+pub static SCRIPTS: WorkQueue = WorkQueue::new(4);
+
 /// The workers that requests to market providers run on, and everything else without a pool of its
 /// own. The app has one set, [`LANES`]; a test that has to hold workers busy builds its own, so it
 /// never delays the tests that run beside it.
@@ -331,7 +335,8 @@ struct Lanes {
     /// behind a busy chart; a rate-limited provider's search still takes that provider's lane.
     searches: WorkQueue,
     /// Rate-limited providers get a worker each: a request sleeping until its slot comes (seconds,
-    /// for CoinGecko, GeckoTerminal and Kraken; a second and the download for Tiingo) must not hold
+    /// for CoinGecko, GeckoTerminal and Kraken; a second and the download for Tiingo, a second for
+    /// the crypto market caps) must not hold
     /// one of the general workers that fetch other charts' candles. One worker matches the limiter,
     /// which lets one request through at a time anyway.
     coingecko: WorkQueue,
@@ -339,6 +344,7 @@ struct Lanes {
     kraken: WorkQueue,
     binance_usdm: WorkQueue,
     tiingo: WorkQueue,
+    crypto_cap: WorkQueue,
     /// Alpaca's requests go at once while its budget has room, so as many as the general workers.
     /// The only workers that wait for it: elsewhere its requests are counted and go.
     alpaca: WorkQueue,
@@ -354,6 +360,7 @@ impl Lanes {
             kraken: WorkQueue::new(1),
             binance_usdm: WorkQueue::new(2),
             tiingo: WorkQueue::new(1),
+            crypto_cap: WorkQueue::new(1),
             alpaca: WorkQueue::set_aside(4),
         }
     }
@@ -373,6 +380,7 @@ impl Lanes {
             Some(Pace::GeckoTerminal) => &self.geckoterminal,
             Some(Pace::Kraken) => &self.kraken,
             Some(Pace::Tiingo) => &self.tiingo,
+            Some(Pace::CryptoCap) => &self.crypto_cap,
             Some(Pace::Alpaca { .. }) => &self.alpaca,
             None => &self.general,
         }
@@ -590,6 +598,7 @@ mod tests {
             DataSource::DexScreener,
             DataSource::Kraken,
             DataSource::Tiingo,
+            DataSource::CryptoCap,
         ]
         .map(|source| (lanes.of(source), lanes.of_search(source)));
         for (index, (queue, search)) in limited.iter().enumerate() {
@@ -633,6 +642,7 @@ mod tests {
                 DataSource::DexScreener,
                 DataSource::Kraken,
                 DataSource::Tiingo,
+                DataSource::CryptoCap,
             ];
             let unlimited = !limited.contains(&source);
             assert_eq!(

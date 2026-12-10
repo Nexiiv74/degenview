@@ -5,15 +5,13 @@ use super::{
     CANDLE_LIMIT, MARKET_KEY, PreviewMarket, PreviewState, RECENTS_KEY, RECENTS_LIMIT,
     TIMEFRAME_KEY,
 };
-use crate::format;
 use crate::service::live::LiveFeed;
 use crate::service::work_queue;
 use crate::service::{self};
 use degenview_market::error::ProviderError;
-use degenview_market_core::InstrumentId;
-use degenview_market_core::Timeframe;
-use degenview_market_core::market::history::{MAX_CANDLES, refreshed};
+use degenview_market_core::market::history;
 use degenview_market_core::market::live::LiveMark;
+use degenview_market_core::{InstrumentId, Kline, Timeframe};
 use eframe::egui;
 use std::time::Instant;
 
@@ -31,18 +29,14 @@ impl PreviewState {
         }
         let market = self.market.clone();
         let timeframe = self.timeframe;
+        let symbol = self.instrument().venue_symbol();
         let live = self.streams_seconds();
         self.inbox = Some(work_queue::start_for(
             self.instrument().listing(),
             Some(ctx.into()),
             move || {
                 if live {
-                    service::fetch_klines_live(
-                        market.source,
-                        &market.ticker,
-                        timeframe,
-                        CANDLE_LIMIT,
-                    )
+                    service::fetch_klines_live(&symbol, timeframe, CANDLE_LIMIT)
                 } else {
                     service::fetch_klines(market.source, &market.ticker, timeframe, CANDLE_LIMIT)
                         .map(Into::into)
@@ -94,8 +88,9 @@ impl PreviewState {
                 self.live_mark = Some(LiveMark::new(open_time, Instant::now()));
             }
         }
-        let skip = candles.len().saturating_sub(MAX_CANDLES);
-        candles.drain(..skip);
+        if history::bound(&mut candles, self.range.bars()) {
+            self.forget_older();
+        }
         self.set_candles(candles);
     }
 
@@ -126,15 +121,31 @@ impl PreviewState {
                         live.unwrap_or_default(),
                         CANDLE_LIMIT as usize,
                     );
-                    refreshed(self.market.source, &self.candles, candles).candles
+                    candles
                 } else {
                     fresh.candles
                 };
-                self.set_candles(candles);
+                self.take_newest(candles);
                 self.error = None;
             }
             Err(error) => self.error = Some(error),
         }
+    }
+
+    /// Takes a fetch of the newest candles. A range that keeps history adds it to what is held;
+    /// the shortest one is the fetch itself.
+    pub(super) fn take_newest(&mut self, fresh: Vec<Kline>) {
+        if !self.range.keeps_history() {
+            self.set_candles(fresh);
+            return;
+        }
+        let refreshed = history::refreshed(self.market.source, &self.candles, fresh);
+        let mut candles = refreshed.candles;
+        // New candles add to the range's history, so a run goes on rather than starting over.
+        if history::bound(&mut candles, self.range.bars()) || refreshed.restarted {
+            self.forget_older();
+        }
+        self.set_candles(candles);
     }
 
     pub(super) fn select_market(&mut self, market: PreviewMarket) {
@@ -160,6 +171,7 @@ impl PreviewState {
     /// Drop the old series and the work that could send a late answer for it.
     fn forget_candles(&mut self) {
         self.set_candles(Vec::new());
+        self.forget_older();
         self.show_newest_bars();
         self.inbox = None;
         self.live_feed = None;
@@ -187,6 +199,6 @@ impl PreviewState {
     pub(super) fn price_line(&self) -> Option<(String, f64)> {
         let last = self.candles.last()?;
         let change = self.card.visible_change(&self.candles)?;
-        Some((format::price(last.close), change))
+        Some((self.card.price_format().format(last.close), change))
     }
 }

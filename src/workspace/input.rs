@@ -55,7 +55,7 @@ impl ChartWorkspace {
                     .is_some_and(|shortcut| ui.input_mut(|input| shortcut.consume(input)));
                 if pressed {
                     self.toggle_tool(tool);
-                    self.save_drawing_prefs();
+                    self.sync_drawing_prefs();
                 }
             }
         }
@@ -71,6 +71,14 @@ impl ChartWorkspace {
                     self.set_scale_mode(chart_id, chart.scale_mode.toggled(target));
                 }
             }
+        }
+        // Alt+I flips the focused chart's price scale, and flips it back.
+        if reach
+            && ui.input_mut(|input| shortcut::SCALE_INVERT.consume(input))
+            && let Some(chart_id) = self.resolved_focused_id()
+            && let Some(chart) = self.charts.iter().find(|chart| chart.id == chart_id)
+        {
+            self.set_scale_inverted(chart_id, !chart.scale_inverted);
         }
         // The snapshot shortcuts act on the focused chart, the one whose frame is lit.
         if reach && let Some(chart_id) = self.resolved_focused_id() {

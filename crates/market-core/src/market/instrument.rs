@@ -110,7 +110,7 @@ impl InstrumentId {
     pub fn current_key(key: &str) -> Option<String> {
         let (slug, symbol) = key.split_once(':')?;
         if slug.eq_ignore_ascii_case(super::venue::LEGACY_BINANCE_PERPETUAL) {
-            let query = super::venue::parse(key)?;
+            let query = super::venue::parse(key, DataSource::Yahoo)?;
             return Some(Self::new(DataSource::Binance, query.symbol).key());
         }
         let source = DataSource::from_watchlist_slug(slug)?;

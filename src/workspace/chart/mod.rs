@@ -2,25 +2,26 @@
 
 pub(in crate::workspace) mod collection;
 pub(in crate::workspace) mod context;
-mod drawing_sets;
+pub(in crate::workspace) mod drawing_sets;
 pub(in crate::workspace) mod extended;
 mod fixed_profiles;
 pub(in crate::workspace) mod listing;
 pub(in crate::workspace) mod live;
+pub(in crate::workspace) mod market_state;
+pub(in crate::workspace) mod session;
 pub(in crate::workspace) mod settings;
 pub(in crate::workspace) mod snapshot;
 pub(in crate::workspace) mod symbol_picker;
+mod symbol_sync;
 
 use super::PersistedChart;
 use crate::host::portfolio::card::CardRuntime;
+use crate::model::IndicatorConfig;
 use crate::model::chart::countdown::{Countdown, CountdownInput};
 use crate::model::chart::price_scale::PriceScaleMode;
-use crate::model::drawings::market::MarketDrawings;
 use crate::model::overlay::OverlayList;
-use crate::model::pine::bundled;
 use crate::model::portfolio::card::PortfolioCard;
 use crate::model::watchlist::WatchlistInstrument;
-use crate::model::{Drawing, IndicatorConfig};
 use crate::service::{self};
 use crate::ui::ReplayGap;
 use crate::ui::{ChartCard, SeriesLine};
@@ -30,7 +31,9 @@ use degenview_market_core::market::bucket::Grid;
 use degenview_market_core::market::feed::SETTLED_POLL;
 use degenview_market_core::market::history::OlderHistory;
 use degenview_market_core::market::live::{LiveFold, LiveMark};
+use degenview_market_core::market::session::SessionMode;
 use degenview_market_core::{DataSource, InstrumentId, Kline, Listing, PmSeries, Timeframe};
+use drawing_sets::ChartDrawings;
 use eframe::egui;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -73,13 +76,17 @@ pub(super) struct Chart {
     pub(super) chart: ChartCard,
     fixed_profiles: fixed_profiles::Profiles,
     pub(super) scale_mode: PriceScaleMode,
+    /// Whether the price scale grows downward ("Invert scale"), set apart from the mode: the
+    /// two combine.
+    pub(super) scale_inverted: bool,
+    /// The hours chosen for this chart, kept through markets and timeframes that have none.
+    pub(super) session: SessionMode,
+    /// The hours of the candles asked for: [`Self::session`] where the market and timeframe have
+    /// it, else the regular session ([`session`]).
+    pub(super) shown_session: SessionMode,
     pub(super) indicators: IndicatorConfig,
-    /// The drawings of the market the chart shows ([`drawing_sets`]).
-    pub(super) drawings: Vec<Drawing>,
-    /// The drawings of the markets the chart showed before, by market key.
-    pub(super) parked_drawings: MarketDrawings,
-    /// The next id a drawing takes: one counter for every market, ids being unique per chart.
-    pub(super) next_drawing_id: u64,
+    /// What is drawn on the chart ([`drawing_sets`]).
+    pub(super) drawings: ChartDrawings,
     pub(super) last_paper_quote: Option<(f64, Instant)>,
     /// Wall-clock time (epoch ms) the candles last arrived from the provider or its live feed.
     /// Paper trading stamps its quotes with this, never with the time they are read.
@@ -87,6 +94,9 @@ pub(super) struct Chart {
     /// The timeframe the candles held were fetched for. A timeframe chosen since is not theirs
     /// until its answer arrives, and nothing counts down a bar of a length the candles are not.
     data_timeframe: Option<Timeframe>,
+    /// Whether the provider's latest quote says the market is trading, asked for the sources
+    /// whose countdown needs it ([`market_state`]).
+    said_open: bool,
     /// The newest bar the live feed delivered: a refresh begun before it keeps it.
     pub(super) live: Option<LiveMark>,
     /// The live klines of the bucket forming, when the timeframe is folded from finer ones.
@@ -108,12 +118,20 @@ pub(super) struct Chart {
 
 /// The market a chart shows, as undo puts it back: what names it and how it is titled, never the
 /// candles, which are fetched again.
+#[derive(Clone, PartialEq)]
 pub(super) struct MarketState {
     symbol: String,
     source: DataSource,
     title: Option<String>,
     image_url: Option<String>,
     pm_series: Vec<PmSeries>,
+}
+
+impl MarketState {
+    /// Whether a chart showing this market can have indicators and scripts.
+    pub(super) fn takes_indicators(&self) -> bool {
+        self.source.takes_indicators()
+    }
 }
 
 /// What one fetch brought back: the candles the chart reads, and for a multi-choice prediction
@@ -176,13 +194,15 @@ impl Chart {
             chart: ChartCard::default(),
             fixed_profiles: fixed_profiles::Profiles::default(),
             scale_mode: PriceScaleMode::default(),
+            scale_inverted: false,
+            session: SessionMode::Regular,
+            shown_session: SessionMode::Regular,
             indicators: IndicatorConfig::default(),
-            drawings: Vec::new(),
-            parked_drawings: MarketDrawings::default(),
-            next_drawing_id: 1,
+            drawings: ChartDrawings::default(),
             last_paper_quote: None,
             last_data_ms: None,
             data_timeframe: None,
+            said_open: false,
             live: None,
             live_fold: LiveFold::default(),
             pm_series: Vec::new(),
@@ -204,6 +224,12 @@ impl Chart {
     /// portfolio card. Every loop that reads market data skips the cards.
     pub(super) fn is_market(&self) -> bool {
         self.card.is_none()
+    }
+
+    /// Whether a tab may hold a second one: a market chart. A portfolio card and a CoinMarketCap
+    /// gauge show one thing there is only one of.
+    pub(super) fn can_copy(&self) -> bool {
+        self.is_market() && self.source != DataSource::CoinMarketCap
     }
 
     /// Whether the source answered that it lists no such market: nothing to stream, and some
@@ -241,14 +267,18 @@ impl Chart {
             | DataSource::Kraken
             | DataSource::Bybit
             | DataSource::Bitget
+            | DataSource::KuCoin
             | DataSource::Gate
             | DataSource::Mexc
             | DataSource::Bitvavo
+            | DataSource::Bitstamp
             | DataSource::CoinGecko
             | DataSource::Alpaca
             | DataSource::Yahoo
             | DataSource::Oanda
-            | DataSource::Tiingo => self.source.display_symbol(&self.symbol),
+            | DataSource::Tiingo
+            | DataSource::Biquote
+            | DataSource::CryptoCap => self.source.display_symbol(&self.symbol),
             DataSource::Hyperliquid if !self.source.is_opaque(&self.symbol) => {
                 self.source.display_symbol(&self.symbol)
             }
@@ -346,12 +376,39 @@ impl Chart {
         self.forget_candles();
     }
 
+    /// Everything a session or a layout keeps of the chart, and a copy of it is made from.
+    pub(super) fn persisted(&self) -> PersistedChart {
+        PersistedChart {
+            id: self.id,
+            symbol: self.symbol.clone(),
+            source: self.source,
+            timeframe: self.own_timeframe,
+            log_scale: self.scale_mode.is_logarithmic(),
+            scale_mode: Some(self.scale_mode),
+            scale_inverted: self.scale_inverted,
+            session: self.session,
+            y_zoom: self.chart.y_zoom(),
+            indicators: self.indicators,
+            appearance: self.chart.appearance(),
+            drawings: self.stored_drawings(),
+            pine_instances: self.chart.pine_instances().to_vec(),
+            candle_count: self.chart.visible_candles() as i64,
+            viewport: self.chart.saved_viewport(),
+            title: self.chart.title().map(str::to_owned),
+            pm_series: self.pm_series.clone(),
+            image_url: self.image_url.clone(),
+            card: self.card,
+            overlays: self.overlays.clone(),
+            legend_collapsed: self.chart.legend_collapsed(),
+        }
+    }
+
     pub(super) fn restored(
         saved: PersistedChart,
         timeframe: Timeframe,
         ctx: &egui::Context,
     ) -> Self {
-        let instances = saved.instances();
+        let (indicators, instances) = saved.opened_studies();
         let scale_mode = saved.price_scale_mode();
         let mut chart = Self::blank(saved.id, saved.symbol, saved.source);
         chart.card = saved.card;
@@ -360,48 +417,20 @@ impl Chart {
         chart.overlays = saved.overlays;
         chart.image_url = saved.image_url;
         chart.own_timeframe = saved.timeframe;
+        // Before the fetch, which asks for its hours.
+        chart.session = saved.session;
         chart.fetch(saved.timeframe.unwrap_or(timeframe), ctx);
         chart.scale_mode = scale_mode;
+        chart.scale_inverted = saved.scale_inverted;
         chart.chart.set_y_zoom(saved.y_zoom);
         chart.chart.set_appearance(saved.appearance);
         chart.chart.set_pine_instances(instances);
         chart.chart.set_legend_collapsed(saved.legend_collapsed);
         chart.chart.set_visible_candles(saved.candle_count as usize);
         chart.chart.restore_viewport(saved.viewport);
-        chart.indicators = saved.indicators;
-        chart.adopt_legacy_rsi();
-        if !chart.source.takes_indicators() {
-            // A layout saved before these charts stopped taking indicators.
-            chart.indicators = IndicatorConfig::default();
-            chart.chart.set_pine_instances(Vec::new());
-        }
+        chart.indicators = indicators;
         chart.set_stored_drawings(saved.drawings);
         chart
-    }
-
-    /// A layout saved before RSI had a pane of its own holds it as a flag of the built-in
-    /// indicators, drawn as a band of the price plot. It becomes the bundled RSI, hidden if its eye
-    /// was off, so the chart keeps its RSI where an RSI belongs. A chart that already has the
-    /// bundled one (another build wrote the flag back) keeps just that.
-    fn adopt_legacy_rsi(&mut self) {
-        let Some(hidden) = self.indicators.take_legacy_rsi() else {
-            return;
-        };
-        let Some(rsi) = bundled::find("rsi") else {
-            return;
-        };
-        let script_id = bundled::script_id(rsi);
-        let has_it = self
-            .chart
-            .pine_instances()
-            .iter()
-            .any(|instance| instance.script_id.as_deref() == Some(script_id.as_str()));
-        if !has_it {
-            let id = self
-                .chart
-                .add_pine_instance(Some(script_id), rsi.name.text(), rsi.source);
-            self.chart.set_pine_visible(id, !hidden);
-        }
     }
 
     pub(super) fn fetch(&mut self, timeframe: Timeframe, ctx: &egui::Context) {
@@ -411,6 +440,8 @@ impl Chart {
         let (sender, receiver) = mpsc::channel();
         let symbol = self.symbol.clone();
         let source = self.source;
+        self.show_session_of(timeframe);
+        let market = self.venue_symbol();
         self.chart
             .set_market_volume(source.provides_volume(&symbol, timeframe));
         let choices = self.pm_series.clone();
@@ -426,12 +457,10 @@ impl Chart {
                 return;
             }
             let result = if choices.is_empty() {
-                service::fetch_klines_live(source, &symbol, timeframe, CANDLE_LIMIT).map(|live| {
-                    Fetched {
-                        candles: live.candles,
-                        bars: live.bars,
-                        series: Vec::new(),
-                    }
+                service::fetch_klines_live(&market, timeframe, CANDLE_LIMIT).map(|live| Fetched {
+                    candles: live.candles,
+                    bars: live.bars,
+                    series: Vec::new(),
                 })
             } else {
                 Fetched::from_choices(
@@ -460,7 +489,10 @@ impl Chart {
                 cadence
             };
         }
-        if self.source.bars_are_settled(&self.symbol, now_ms) {
+        if self
+            .source
+            .bars_are_settled(&self.symbol, self.shown_session, now_ms)
+        {
             cadence.max(SETTLED_POLL)
         } else {
             cadence
@@ -503,12 +535,14 @@ impl Chart {
         Countdown::resolve(&CountdownInput {
             chart_type: self.chart.effective_chart_type(self.source),
             source: self.source,
+            symbol: &self.symbol,
             timeframe,
             newest: self.candles.last(),
             now_ms,
             data_age_ms: self.last_data_ms.map(|at| now_ms - at),
             refresh_ms: self.refresh_cadence().as_millis() as i64,
             replay,
+            said_open: self.said_open,
         })
     }
 
@@ -528,8 +562,9 @@ impl Chart {
     pub(super) fn refresh_due(&self) -> bool {
         self.is_market()
             && self.inbox.is_none()
-            && (self.listing().market != degenview_market_core::exchange::Market::Perpetual
-                || crate::service::net::http::usd_m_cooldown().is_none())
+            && !(self.source == DataSource::Binance
+                && self.listing().market == degenview_market_core::exchange::Market::Perpetual
+                && crate::service::net::http::usd_m_cooldown().is_some())
             && self.last_fetch.elapsed() >= self.refresh_after(crate::clock::now_ms())
             && !self
                 .error
@@ -557,11 +592,18 @@ impl Chart {
         let gap = (oldest - cut).max(0) / timeframe.nominal_ms();
         // A market with closing hours trades a part of the clock, so it needs that much less:
         // US equities six and a half hours of five days in seven, currencies five days in seven.
-        let (trading, clock) = match self.source.market_grid(&self.symbol) {
+        let (trading, clock) = match self.grid() {
             Grid::UsEquities if timeframe.is_intraday() => (13 * 5, 48 * 7),
+            // Sixteen, twenty-four and twenty-three hours of five days.
+            Grid::UsExtended if timeframe.is_intraday() => (16 * 5, 24 * 7),
+            Grid::Us24h if timeframe.is_intraday() => (24 * 5, 24 * 7),
+            Grid::Us23h if timeframe.is_intraday() => (23 * 5, 24 * 7),
             // `^VIX` trades thirteen hours of its five days.
             Grid::CboeFull if timeframe.is_intraday() => (13 * 5, 24 * 7),
             Grid::Utc => (1, 1),
+            grid if grid.is_forex_day() && timeframe.is_intraday() => {
+                (grid.open_week_ms() / 60_000, 7 * 24 * 60)
+            }
             _ => (5, 7),
         };
         let needed = usize::try_from(gap.saturating_mul(trading) / clock).unwrap_or(usize::MAX);
@@ -631,12 +673,13 @@ impl Chart {
         }
         let (sender, receiver) = mpsc::channel();
         let (source, symbol) = (self.source, self.symbol.clone());
+        let session = self.shown_session;
         let repaint = ctx.clone();
-        let asked = symbol.clone();
-        service::work_queue::submit_for(self.listing(), move || {
+        let asked = self.venue_symbol();
+        service::work_queue::submit_for(listing, move || {
             let page =
                 service::fetch_candles(&degenview_market::venue::candles::CandleRequest::between(
-                    &degenview_market_core::VenueSymbol::new(source, &asked),
+                    &asked,
                     timeframe,
                     0,
                     end,
@@ -650,6 +693,7 @@ impl Chart {
             receiver,
             source,
             symbol,
+            session,
             timeframe,
         });
     }
@@ -667,6 +711,7 @@ impl Chart {
         };
         let current = request.source == self.source
             && request.symbol == self.symbol
+            && request.session == self.shown_session
             && request.timeframe == timeframe;
         self.older_inbox = None;
         if !current {
@@ -712,8 +757,9 @@ impl Chart {
                 } else {
                     Some(now)
                 };
+                let grid = self.grid();
                 let fresh = self.live_fold.merge_fetched(
-                    self.source.market_grid(&self.symbol),
+                    grid,
                     timeframe,
                     fetched.candles,
                     fetched.bars,
@@ -745,6 +791,7 @@ pub(super) struct OlderRequest {
     receiver: Receiver<Result<Vec<Kline>, ProviderError>>,
     source: DataSource,
     symbol: String,
+    session: SessionMode,
     timeframe: Timeframe,
 }
 
@@ -771,6 +818,7 @@ mod tests {
         sender.send(page).unwrap();
         chart.older.started();
         chart.older_inbox = Some(OlderRequest {
+            session: Default::default(),
             receiver,
             source: DataSource::Binance,
             symbol: "BTCUSDT".into(),
@@ -1206,12 +1254,14 @@ mod tests {
     #[test]
     fn a_prediction_chart_keeps_its_title_and_choices_through_a_save() {
         let mut saved = PersistedChart {
+            session: Default::default(),
             timeframe: None,
             id: 1,
             symbol: "111".into(),
             source: DataSource::Polymarket,
             log_scale: false,
             scale_mode: None,
+            scale_inverted: false,
             y_zoom: 1.0,
             indicators: IndicatorConfig::default(),
             appearance: crate::model::ChartAppearance::default(),

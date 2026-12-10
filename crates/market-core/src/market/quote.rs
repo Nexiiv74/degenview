@@ -6,16 +6,21 @@ use crate::market::session;
 pub enum VolumeKind {
     QuoteCurrency,
     Shares,
+    /// Futures or option contracts.
+    Contracts,
     Base,
 }
 
-/// Which side of a stock's regular session an extended-hours price was traded on.
+/// When outside a stock's regular session an extended-hours price was traded.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExtendedSession {
     /// Before the open.
     Pre,
-    /// From the close on.
+    /// From the close to 20:00 New York.
     Post,
+    /// The night between two days: after 20:00 New York and before 04:00, Sunday evening to Friday
+    /// morning.
+    Overnight,
 }
 
 /// A stock's latest price outside its regular session, beside the session it moved from. Only
@@ -56,6 +61,12 @@ pub struct SourceQuote {
     pub volume_24h: Option<f64>,
     pub volume_kind: Option<VolumeKind>,
     pub timestamp_ms: Option<i64>,
+    /// `timestamp_ms` is when the source answered, not when `price` was traded, which may be long
+    /// before (Bitstamp's ticker). The price is shown, and no price alert judges it by that time.
+    pub trade_time_unknown: bool,
     /// The price outside the regular session, from a source whose markets have one.
     pub extended: Option<ExtendedQuote>,
+    /// The source says the market is shut, so the price is its last one. False where a source
+    /// says nothing: its sessions are then known by [`crate::DataSource::market_grid`].
+    pub market_closed: bool,
 }

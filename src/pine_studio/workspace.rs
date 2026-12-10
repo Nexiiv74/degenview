@@ -63,7 +63,7 @@ impl PineStudio {
         }
     }
 
-    /// Scripts exist but none is open: say so and offer the picker, which is under the bar.
+    /// Scripts exist but none is open: say so and offer the picker.
     fn no_script_open(&mut self, ui: &mut Ui) {
         centered(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 12.0;
@@ -441,7 +441,10 @@ fn preview_pane(
                         preview.borrow_mut().apply_input_edit(edit);
                     }
                 }
-                DrawerTab::Report => drawer::report(ui, preview.borrow().visual()),
+                DrawerTab::Report => {
+                    let preview = preview.borrow();
+                    drawer::report(ui, preview.visual(), preview.coverage());
+                }
                 DrawerTab::Problems => {
                     let mut at = copied.borrow_mut();
                     if let Some(diagnostic) = drawer::problems(ui, &problems, &mut at) {

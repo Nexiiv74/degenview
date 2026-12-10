@@ -1,6 +1,7 @@
 //! The Pine scripts on a chart card: their instances and settings, the outputs the host's runs
 //! hand back, the pane buttons, and the own pane an `overlay=false` script draws in.
 
+use super::indicator_hit::{self, Meshes};
 use super::*;
 use crate::model::SmallPrices;
 use crate::model::chart::price_format::MAX_DECIMALS;
@@ -221,7 +222,9 @@ impl ChartCard {
     pub fn set_pine_source(&mut self, source: Option<String>) {
         match source {
             Some(source) => match self.instances.first_mut() {
-                Some(instance) if instance.id == PREVIEW_INSTANCE => instance.source = source,
+                Some(instance) if instance.id == PREVIEW_INSTANCE => {
+                    instance.source = source.into()
+                }
                 _ => {
                     let mut instance =
                         PineInstance::new(PREVIEW_INSTANCE, None, "Preview", &source);
@@ -260,6 +263,11 @@ impl ChartCard {
         self.pine.output(PREVIEW_INSTANCE)
     }
 
+    /// [`Self::pine_visual`] with the bars it was computed over.
+    pub fn pine_computed(&self) -> Option<(&VisualOutput, &[Kline])> {
+        self.pine.computed(PREVIEW_INSTANCE)
+    }
+
     /// What the scripts run over when the chart draws `symbol` from `candles` on `timeframe`.
     pub(super) fn pine_series(
         &self,
@@ -271,7 +279,7 @@ impl ChartCard {
         let chart_type = self.plotted_type(source);
         let construction = self.construction_of(chart_type);
         Series {
-            symbol: body::symbol_info(symbol, source, chart_type),
+            symbol: body::symbol_info(symbol, source, chart_type, self.session),
             timeframe,
             construction,
             bar_seconds: body::source_bar_seconds(candles, timeframe, construction.is_some()),
@@ -550,6 +558,7 @@ pub(super) fn pane_tag_label(pine: &VisualOutput, scale: &PriceScale, value: f64
             let format = PriceFormat {
                 decimals: Some(places),
                 small: SmallPrices::Decimals,
+                in_units: false,
             };
             scale.tag_label(format, value)
         }
@@ -575,6 +584,7 @@ pub(super) fn draw_script_pane(
     style: &CanvasStyle,
     tick_xs: &[f32],
     pointer: Option<Pos2>,
+    removal_click: Option<Pos2>,
 ) -> DrawnPane {
     let plot = pane_plot(price_plot, pane);
     if plot.height() <= 1.0 {
@@ -625,6 +635,7 @@ pub(super) fn draw_script_pane(
         y_for: &y_for,
         // What hangs off a bar stands at that bar's price, read on the pane's own scale.
         price_y: &y_for,
+        inverted: false,
     };
     let clipped = painter.with_clip_rect(plot.expand2(Vec2::new(0.0, 0.0)));
     layer.draw_background(&clipped);
@@ -638,7 +649,18 @@ pub(super) fn draw_script_pane(
         .and_then(|pointer| {
             chart_render::target_at(&layer.hover_targets(painter), pointer).cloned()
         });
-    DrawnPane { tooltip, tables }
+    let removal_hit = removal_click.is_some_and(|at| {
+        plot.contains(at)
+            && indicator_hit::covers(painter, at, Meshes::Targets, |painter| {
+                layer.draw_targets(painter);
+                layer.draw_trades_in_front(painter);
+            })
+    });
+    DrawnPane {
+        tooltip,
+        tables,
+        removal_hit,
+    }
 }
 
 /// What a script pane's drawing leaves for the parts painted over it.
@@ -648,4 +670,6 @@ pub(super) struct DrawnPane {
     pub tooltip: Option<HoverTarget>,
     /// Where the script's tables stand, for the pane's buttons to keep clear of.
     pub tables: Vec<Rect>,
+    /// This frame's removing click landed on the script.
+    pub removal_hit: bool,
 }

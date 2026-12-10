@@ -1,11 +1,16 @@
-use super::appearance::{PRICE_SAMPLES, decimals_hint, price_axis, scale_hint, small_prices_hint};
+use super::appearance::{
+    PRICE_SAMPLES, decimals_hint, price_axis, scale_hint, small_prices_hint, time_axis,
+    time_format_hint,
+};
 use super::scripts::{RowEvent, action_for};
 use super::*;
 use crate::model::chart::price_format::MAX_DECIMALS;
 use crate::model::chart::price_scale::PriceScaleMode;
 use crate::model::pine::command::{NewScript, ScriptCommand};
 use crate::model::pine::script::{LocalScript, ScriptType};
-use crate::model::{IndicatorConfig, PriceFormat, SmallPrices};
+use crate::model::{
+    DateFormat, IndicatorConfig, MomentFormat, PriceFormat, SmallPrices, TimeFormat,
+};
 use crate::store::SharedStore;
 use crate::store::Store;
 use crate::ui::chart::card::ChartCard;
@@ -42,6 +47,7 @@ fn draw_in(
                     indicators,
                     card,
                     scale_mode: PriceScaleMode::Regular,
+                    scale_inverted: false,
                     store: &store,
                     events_errors: &[],
                 },
@@ -134,6 +140,7 @@ fn the_compare_page_lists_every_market_however_many_and_says_what_is_wrong_with_
                     indicators: &mut indicators,
                     card: &mut card,
                     scale_mode: PriceScaleMode::Percent,
+                    scale_inverted: false,
                     store: &store,
                     events_errors: &[],
                 },
@@ -275,6 +282,7 @@ fn the_example_prices_follow_the_chosen_format() {
     let pinned = PriceFormat {
         decimals: Some(2),
         small: SmallPrices::Decimals,
+        in_units: false,
     };
     assert_eq!(write(pinned), ["67,432.19", "0.12", "0.00"]);
 }
@@ -338,6 +346,7 @@ fn appearance_text(source: DataSource) -> String {
                     indicators: &mut indicators,
                     card: &mut card,
                     scale_mode: PriceScaleMode::Regular,
+                    scale_inverted: false,
                     store: &store,
                     events_errors: &[],
                 },
@@ -352,6 +361,67 @@ fn appearance_text(source: DataSource) -> String {
 }
 
 #[test]
+fn the_time_format_hints_say_what_each_choice_does() {
+    let time_hints: Vec<&str> = TimeFormat::ALL.into_iter().map(time_format_hint).collect();
+    for (index, hint) in time_hints.iter().enumerate() {
+        assert!(!hint.is_empty());
+        assert!(time_hints.iter().skip(index + 1).all(|other| other != hint));
+    }
+}
+
+/// Everything the Time axis section writes for `format`, and what it asked to change.
+fn time_axis_text(format: MomentFormat) -> (String, Option<MomentFormat>) {
+    let ctx = egui::Context::default();
+    let mut text = String::new();
+    let mut picked = None;
+    for _ in 0..2 {
+        text.clear();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            picked = time_axis(ui, format);
+        });
+        for clipped in &output.shapes {
+            shape_text(&clipped.shape, &mut text);
+        }
+        output.textures_delta.clear();
+    }
+    (text, picked)
+}
+
+#[test]
+fn the_time_axis_section_names_its_choices_and_shows_the_example() {
+    let (text, picked) = time_axis_text(MomentFormat::DEFAULT);
+    for words in [
+        "Time axis",
+        "Day of week on labels",
+        "Date format",
+        "Time format",
+        time_format_hint(TimeFormat::Hour24),
+        TimeFormat::Hour24.label(),
+        "22:13",
+        "Fri 04 Dec '26",
+    ] {
+        assert!(text.contains(words), "{words}: {text}");
+    }
+    assert_eq!(picked, None, "drawing the section picks nothing");
+}
+
+#[test]
+fn the_time_axis_example_follows_the_date_and_the_weekday() {
+    let slashes = MomentFormat {
+        date: Some(DateFormat::YearMonthDaySlash),
+        ..MomentFormat::DEFAULT
+    };
+    let (with_weekday, _) = time_axis_text(slashes);
+    assert!(with_weekday.contains("Fri 2026/12/04"), "{with_weekday}");
+    let (without, _) = time_axis_text(MomentFormat {
+        weekday: false,
+        ..slashes
+    });
+    assert!(without.contains("2026/12/04"), "{without}");
+    assert!(!without.contains("Fri 2026/12/04"), "{without}");
+}
+
+#[test]
 fn the_price_axis_section_names_the_scale_and_says_what_each_mode_reads() {
     let hints: Vec<&str> = PriceScaleMode::ALL.into_iter().map(scale_hint).collect();
     for (index, hint) in hints.iter().enumerate() {
@@ -362,11 +432,11 @@ fn the_price_axis_section_names_the_scale_and_says_what_each_mode_reads() {
         let ctx = egui::Context::default();
         let mut card = ChartCard::default();
         let mut text = String::new();
-        let mut picked = Some(PriceScaleMode::Regular);
+        let mut picked = Some(ChartSettingsAction::SetScaleMode(PriceScaleMode::Regular));
         for _ in 0..2 {
             text.clear();
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                picked = price_axis(ui, &mut card, mode);
+                picked = price_axis(ui, &mut card, mode, false);
             });
             for clipped in &output.shapes {
                 shape_text(&clipped.shape, &mut text);
@@ -449,6 +519,7 @@ fn gallery_of_the_scripts_page() {
                         indicators: &mut indicators,
                         card: &mut card,
                         scale_mode: PriceScaleMode::Regular,
+                        scale_inverted: false,
                         store: &store,
                         events_errors: &[],
                     },
@@ -565,6 +636,7 @@ fn gallery_of_the_compare_page() {
                         indicators: &mut indicators,
                         card: &mut card,
                         scale_mode: mode,
+                        scale_inverted: false,
                         store: &store,
                         events_errors: &[],
                     },
@@ -620,6 +692,7 @@ fn every_page_draws_in_the_pseudo_locale() {
                                 indicators: &mut indicators,
                                 card: &mut card,
                                 scale_mode: PriceScaleMode::Regular,
+                                scale_inverted: false,
                                 store: &store,
                                 events_errors: &[],
                             },
@@ -675,6 +748,7 @@ fn escape_in_a_number_field_leaves_the_field_before_the_sheet() {
                     indicators: &mut indicators,
                     card: &mut card,
                     scale_mode: PriceScaleMode::Regular,
+                    scale_inverted: false,
                     store: &store,
                     events_errors: &[],
                 },

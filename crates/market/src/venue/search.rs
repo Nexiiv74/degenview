@@ -25,6 +25,10 @@ pub struct SearchResult {
     /// What the provider calls the two sides (`Bitcoin`, `Tether`), when it says. Boxed, like an
     /// event's figures, to keep a hit small enough to be an enum's variant.
     pub names: Box<AssetNames>,
+    /// An exchange-traded fund, where the provider says (Yahoo's `quoteType`) or can be told
+    /// (Alpaca's list has no such field, so its hits are matched against the US listing
+    /// directories). Every other market is not one.
+    pub etf: bool,
 }
 
 /// What a provider lists a US stock as: the company, and the exchange it trades on when the
@@ -56,7 +60,14 @@ impl SearchResult {
             base: None,
             quote: None,
             names: Box::default(),
+            etf: false,
         }
+    }
+
+    /// Marks the hit as an exchange-traded fund.
+    pub fn fund(mut self, etf: bool) -> Self {
+        self.etf = etf;
+        self
     }
 
     /// The provider's own names for the market's two sides.
@@ -230,7 +241,8 @@ impl Order {
 pub enum Cut {
     /// All of them.
     All,
-    /// The first `n`.
+    /// The first `n` of each kind of market (a venue whose markets are all of one kind keeps
+    /// `n`).
     First(usize),
     /// The first `n` of the spot markets and the first `n` of the perpetuals, together.
     OfEachMarket(usize),

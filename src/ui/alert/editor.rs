@@ -80,7 +80,8 @@ pub fn show(
     now_ms: i64,
 ) -> Option<PriceAlertEditorOutcome> {
     let mut outcome = None;
-    let shown = egui::Modal::new(Id::unique("price-alert-editor"))
+    let modal_id = kit::sheet::window_id(ctx, Id::unique("price-alert-editor"));
+    let shown = egui::Modal::new(modal_id)
         .backdrop_color(Color32::from_black_alpha(110))
         .frame(
             egui::Frame::new()
@@ -285,12 +286,7 @@ fn form(
 fn header(ui: &mut egui::Ui, state: &PriceAlertEditorState) {
     let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 46.0), Sense::hover());
     let icon = Rect::from_min_size(row.min + Vec2::new(0.0, 1.0), Vec2::splat(40.0));
-    kit::ticker_icon(
-        ui,
-        icon,
-        &state.draft.asset().symbol,
-        state.draft.asset().source(),
-    );
+    super::alert_icon(ui, icon, state.draft.asset());
     kit::source_badge(ui, icon, state.draft.asset().source());
     let left = icon.right() + 3.0 + 14.0;
     let width = row.right() - left;
@@ -311,7 +307,11 @@ fn header(ui: &mut egui::Ui, state: &PriceAlertEditorState) {
         &format!(
             "{} · {}",
             state.draft.asset().name,
-            state.draft.asset().source().display_name()
+            state
+                .draft
+                .asset()
+                .source()
+                .name_beside(&state.draft.asset().instrument.symbol)
         ),
         size::SUBHEADLINE + 1.0,
         kit::REGULAR,

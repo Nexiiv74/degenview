@@ -23,6 +23,9 @@ use crate::service::discovery::coin_index;
 use degenview_market::venue::coins::CoinDirectory;
 use degenview_market_core::DataSource;
 use degenview_market_core::lock::lock;
+use degenview_market_core::market::crypto_cap::Art;
+use degenview_market_core::market::emblem::Mark;
+use degenview_market_core::market::grammar::biquote::Class;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -36,6 +39,10 @@ const STOCK_CDN: &str = "https://financialmodelingprep.com/image-stock";
 /// What `STOCK_CDN` lacks or if it goes away: 29 of the same 41, no ETF or share class.
 const STOCK_FALLBACK_CDN: &str = "https://raw.githubusercontent.com/nvstly/icons/main/ticker_icons";
 const DEXSCREENER: &str = "https://api.dexscreener.com/latest/dex";
+/// Round country flags (HatScripts/circle-flags, MIT), at the commit they were checked at.
+const FLAGS: &str = "https://raw.githubusercontent.com/HatScripts/circle-flags/0f94d537e974943ed747e05f9f2c97b4320f85b4/flags";
+/// The coins the forex sources quote beside their currencies.
+const FOREX_COINS: [&str; 4] = ["bch", "btc", "eth", "ltc"];
 
 /// Persisted answers: `(source, ticker) → artwork URL`.
 const URL_NAMESPACE: &str = "icon_url";
@@ -95,8 +102,17 @@ fn seed(entry: &mut Entry, key: &str, store: &LookupCache) {
     }
 }
 
+/// The picture of the flag a mark of an emblem is drawn with, where it has one.
+pub fn flag_url(mark: Mark) -> Option<String> {
+    Some(format!("{FLAGS}/{}.svg", mark.flag()?))
+}
+
 /// The cached icon URL for a market, or `None` if unresolved (callers draw a monogram).
 pub fn get_url(source: DataSource, ticker: &str) -> Option<String> {
+    // Also what an earlier version stored for such a market: another market's artwork.
+    if has_no_artwork(source, ticker) {
+        return None;
+    }
     let cache_key = key(source, ticker);
     let mut guard = cache().lock().ok()?;
     let entry = guard.entry(cache_key.clone()).or_default();
@@ -196,12 +212,21 @@ fn base_symbol(source: DataSource, symbol: &str) -> String {
         | DataSource::Kraken
         | DataSource::Bybit
         | DataSource::Bitget
+        | DataSource::KuCoin
         | DataSource::Gate
         | DataSource::Mexc
         | DataSource::Bitvavo
-        | DataSource::Hyperliquid => source.base_asset(symbol).to_lowercase(),
+        | DataSource::Bitstamp
+        | DataSource::Hyperliquid
+        | DataSource::Biquote => source.base_asset(symbol).to_lowercase(),
         _ => symbol.to_lowercase(),
     }
+}
+
+/// A forex source's market that is no coin. A grain or a bond of one would otherwise take the
+/// artwork of a coin that happens to share its name.
+fn has_no_artwork(source: DataSource, ticker: &str) -> bool {
+    source.is_forex() && !FOREX_COINS.contains(&source.base_asset(ticker).to_lowercase().as_str())
 }
 
 // MARK: Chain
@@ -222,8 +247,28 @@ fn resolve(source: DataSource, ticker: &str, base: &str) -> (Option<String>, boo
     if source.is_prediction_market() || source == DataSource::CoinMarketCap {
         return (None, false);
     }
+    // A market cap has no artwork; a dominance is a share of one coin, whose artwork it wears.
+    if source == DataSource::CryptoCap {
+        return match source.crypto_cap(ticker).map(|cap| cap.art) {
+            Some(Art::Coin(coin)) => resolve(
+                DataSource::Binance,
+                &format!("{coin}USDT"),
+                &coin.to_lowercase(),
+            ),
+            _ => (None, false),
+        };
+    }
+    if has_no_artwork(source, ticker) {
+        return (None, false);
+    }
     if source.trades_us_session() {
-        return stock_icon(ticker);
+        return stock_icon(&company_ticker(source, ticker));
+    }
+    match source.biquote_class(ticker) {
+        Some(Class::Stock) => return stock_icon(ticker),
+        // No coin and no company stands behind a currency pair or an index.
+        Some(Class::Forex | Class::Index) => return (None, false),
+        Some(Class::Crypto) | None => {}
     }
     // A share or a commodity under a coin's ticker would take that coin's artwork.
     if source.is_builder_market(ticker) {
@@ -356,6 +401,13 @@ fn static_icon(symbol: &str) -> Option<String> {
     verified(format!("{STATIC_CDN}/{}.png", symbol.to_lowercase()))
 }
 
+/// The ticker whose company artwork a stock market is drawn with: an option's is its underlying's.
+fn company_ticker(source: DataSource, ticker: &str) -> String {
+    source
+        .multiple_of(ticker)
+        .unwrap_or_else(|| ticker.to_owned())
+}
+
 /// Company artwork for equities of any stock source, keyed by uppercase exchange ticker: the first
 /// of two public sets that has one. The answer says whether a set could not be asked (or answered
 /// with an error) and none had it, so that miss is retried soon rather than remembered for a day.
@@ -461,6 +513,13 @@ fn parse_dex_pair(body: &str) -> Option<DexPairIcon> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_option_is_drawn_with_the_artwork_of_what_it_is_on() {
+        let of = |ticker| company_ticker(DataSource::Yahoo, ticker);
+        assert_eq!(of("AAPL261218C00200000"), "AAPL");
+        assert_eq!(of("BRK-B"), "BRK-B");
+    }
 
     use crate::service::cache::disk::DiskCache;
     use std::sync::Arc;
@@ -599,6 +658,26 @@ mod tests {
             !guard.get(&cache_key).is_some_and(|entry| entry.resolving),
             "no lookup was started"
         );
+    }
+
+    #[test]
+    fn artwork_once_stored_for_a_grain_is_no_longer_shown() {
+        for (market, shown) in [("CORN_USD", false), ("BTC_USD", true)] {
+            let cache_key = key(DataSource::Oanda, market);
+            cache().lock().unwrap().insert(
+                cache_key,
+                Entry {
+                    url: Some("https://x/coin.png".into()),
+                    seeded: true,
+                    ..Entry::default()
+                },
+            );
+            assert_eq!(
+                get_url(DataSource::Oanda, market).is_some(),
+                shown,
+                "{market}"
+            );
+        }
     }
 
     #[test]

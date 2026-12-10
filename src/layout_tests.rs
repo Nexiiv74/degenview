@@ -870,6 +870,8 @@ const VIEWS_MAY_NAME_OF_THE_MARKET: &[&[&str]] = &[
     &["degenview_market", "error", "ProviderError"],
     &["degenview_market", "venue", "candles", "CandleRequest"],
     &["degenview_market", "venue", "candles", "Span"],
+    &["degenview_market", "venue", "options", "OptionChain"],
+    &["degenview_market", "venue", "options", "OptionQuote"],
     &["degenview_market", "venue", "search", "EventInfo"],
     &["degenview_market", "venue", "search", "EventStats"],
     &["degenview_market", "venue", "search", "NAME_SEPARATOR"],
@@ -968,8 +970,12 @@ const MARKET_CRATES_NEVER_NAME: &[(&[&str], &str)] = &[
 /// `Cargo.toml`: plain data formats and error derives, and for the venues the pure types. A network, async, drawing
 /// or i18n crate is added to the app, behind a port, never here.
 const MARKET_CRATE_DEPENDENCIES: &[(&str, &[&str])] = &[
-    // The chart's axes: pure arithmetic over a calendar, which the core already has.
-    ("chart-core", &["degenview-market-core"]),
+    // The chart's axes and grid: pure arithmetic over a calendar, which the core already has,
+    // and the saved form of the grid.
+    (
+        "chart-core",
+        &["degenview-market-core", "serde", "serde_json"],
+    ),
     (
         "market",
         &["degenview-market-core", "serde", "serde_json", "thiserror"],

@@ -17,7 +17,9 @@ use crate::ui::chart::card::{
     ChartCard, FrozenOutputs, SnapshotError, SnapshotFrame, SnapshotInput,
 };
 use crate::ui::chart::snapshot_scene::Images;
+use degenview_market_core::market::emblem::{self, Emblem, Mark};
 use degenview_market_core::market::quote::ExtendedQuote;
+use degenview_market_core::market::session::SessionMode;
 use degenview_market_core::{DataSource, Kline, Timeframe};
 use eframe::egui::{self, ColorImage, Rect, Vec2, load::ImagePoll, load::SizeHint};
 use std::sync::Arc;
@@ -46,14 +48,15 @@ pub struct ChartParts {
     /// The time the forming bar had left when the capture began; every picture and preview made
     /// from these parts shows that, however long they take to draw.
     pub countdown: Option<Countdown>,
-    /// The pre or post market price when the capture began.
+    /// The extended-hours price when the capture began.
     pub extended: Option<ExtendedQuote>,
     /// Draw the paper-trading orders and positions, if the chart shows them.
     pub include_trading: bool,
     pub scale_mode: PriceScaleMode,
+    pub scale_inverted: bool,
     /// The market's logo, if the icon cache has it already; the header's monogram stands in
     /// otherwise.
-    pub logo: Option<Arc<ColorImage>>,
+    pub logo: Option<Logo>,
 }
 
 impl ChartParts {
@@ -64,6 +67,7 @@ impl ChartParts {
             source: self.source,
             candles: &self.candles,
             scale_mode: self.scale_mode,
+            scale_inverted: self.scale_inverted,
             indicators: &self.indicators,
             drawings: &self.drawings,
             open_notes: &self.open_notes,
@@ -83,6 +87,8 @@ pub struct ChartCapture {
     /// Boxed: a layout holds several of these, a single capture one, and the data is large.
     parts: Box<ChartParts>,
     outputs: FrozenOutputs,
+    /// The hours the frozen candles cover.
+    session: SessionMode,
     /// The capture's size in points: the chart's own, or the selection's.
     size: Vec2,
     base: Base,
@@ -143,6 +149,7 @@ impl ChartCapture {
         Ok(Self {
             parts: Box::new(parts),
             outputs,
+            session: card.session(),
             size,
             base,
         })
@@ -191,7 +198,11 @@ impl ChartCapture {
         self.parts.timeframe
     }
 
-    pub fn logo(&self) -> Option<&Arc<ColorImage>> {
+    pub fn session(&self) -> SessionMode {
+        self.session
+    }
+
+    pub fn logo(&self) -> Option<&Logo> {
         self.parts.logo.as_ref()
     }
 
@@ -295,22 +306,39 @@ impl Capture {
     }
 }
 
-/// The logo the icon cache holds for a chart's market, decoded; `None` while it has none, when
-/// the header draws a monogram. Asks the cache to resolve one for next time.
-pub fn cached_logo_image(
-    ctx: &egui::Context,
-    symbol: &str,
-    source: DataSource,
-) -> Option<Arc<ColorImage>> {
+/// The market's picture in a capture, decoded.
+#[derive(Clone)]
+pub enum Logo {
+    /// The logo the icon cache holds.
+    Image(Arc<ColorImage>),
+    /// A pair's, a metal's or an index's emblem, with the flags of it that have loaded.
+    Emblem {
+        emblem: Emblem,
+        flags: Vec<(Mark, Arc<ColorImage>)>,
+    },
+}
+
+/// The picture for a chart's market; `None` while the icon cache has no logo, when the header
+/// draws a monogram. Asks the cache to resolve one for next time.
+pub fn cached_logo_image(ctx: &egui::Context, symbol: &str, source: DataSource) -> Option<Logo> {
     if source == DataSource::CoinMarketCap {
         return None;
+    }
+    let load = |url: &str| match ctx.try_load_image(url, SizeHint::Width(LOGO_PIXELS)) {
+        Ok(ImagePoll::Ready { image }) => Some(image),
+        _ => None,
+    };
+    if let Some(emblem) = emblem::of(source, symbol) {
+        let flags = [Some(emblem.front), emblem.back]
+            .into_iter()
+            .flatten()
+            .filter_map(|mark| Some((mark, load(&icon::flag_url(mark)?)?)))
+            .collect();
+        return Some(Logo::Emblem { emblem, flags });
     }
     let Some(url) = icon::get_url(source, symbol) else {
         icon::request_with_base(source, symbol, &source.base_asset(symbol));
         return None;
     };
-    match ctx.try_load_image(&url, SizeHint::Width(LOGO_PIXELS)) {
-        Ok(ImagePoll::Ready { image }) => Some(image),
-        _ => None,
-    }
+    load(&url).map(Logo::Image)
 }

@@ -501,7 +501,7 @@ fn a_click_on_a_menu_row_with_a_tool_armed_picks_the_row_and_draws_nothing() {
     live.click(percent);
     assert_eq!(
         live.card.take_scale_request(),
-        Some(PriceScaleMode::Percent)
+        Some(ScalePick::Mode(PriceScaleMode::Percent))
     );
     assert!(
         !scale_menu::is_open(&live.screen.ctx, 1),
@@ -551,7 +551,7 @@ fn the_keys_belong_to_the_open_menu_and_reach_nothing_behind_it() {
     live.press(egui::Key::Enter);
     assert_eq!(
         live.card.take_scale_request(),
-        Some(PriceScaleMode::Percent)
+        Some(ScalePick::Mode(PriceScaleMode::Percent))
     );
     assert!(!scale_menu::is_open(&live.screen.ctx, 1));
     let (commands, _, enter_left, _) = live.spent();
@@ -661,7 +661,7 @@ fn a_click_on_the_axis_or_the_plot_hands_a_menu_the_real_price_in_every_mode() {
     for mode in PriceScaleMode::ALL {
         let view = view(&card, &candles, mode);
         let format = card.appearance.price_format();
-        let projection = view.projection(plot(), &candles, format, None, &ctx);
+        let projection = view.projection(plot(), &candles, &candles, format, None, &ctx);
         // 123.4 sits at some height; a click there is a price, never "+x%" or an index.
         let at = Pos2::new(plot().right() + 20.0, view.scale.y(123.4));
         let axis = request(at, Spot::PriceAxis, &projection, &view.scale, &[]);

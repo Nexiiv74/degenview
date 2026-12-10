@@ -2,6 +2,7 @@
 //! Pure data and invariants — no persistence, no UI. `WatchlistStore` (Stage 6a)
 //! wraps these and decides how they are saved.
 
+pub mod daily_change;
 pub mod layout;
 pub mod quote;
 pub mod text;
@@ -9,7 +10,7 @@ pub mod text;
 use crate::clock::now_ms;
 use crate::i18n::{tr, tr_c};
 use degenview_market_core::market::asset_name::company_name;
-use degenview_market_core::market::{index, well_known};
+use degenview_market_core::market::{contract, crypto_cap, index, well_known};
 use degenview_market_core::{DataSource, InstrumentId};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -340,9 +341,13 @@ impl WatchlistSection {
 /// ("Apple Inc. Common Stock" is "Apple Inc."). A listing that is only the ticker takes the name
 /// of a well-known company, else stays the ticker.
 fn stock_name(listed: &str, ticker: &str) -> String {
-    // An index is no company: it has one name, whatever the caller read it from.
+    // An index, a future or a currency pair is no company: it has one name, whatever the caller
+    // read it from.
     if let Some(index) = index::find(ticker) {
         return index.name.to_owned();
+    }
+    if let Some(contract) = contract::find(ticker) {
+        return contract.name.to_owned();
     }
     let listed = listed.trim();
     if listed.is_empty() || listed.eq_ignore_ascii_case(ticker) {
@@ -425,6 +430,11 @@ impl WatchlistInstrument {
                         None,
                     )
                 }
+                // Named by its table, whichever way it came: the search's label carries the title.
+                DataSource::CryptoCap => match crypto_cap::find(full_symbol) {
+                    Some(cap) => (cap.name.to_owned(), cap.symbol.to_owned(), None),
+                    None => (symbol.to_owned(), symbol.to_uppercase(), None),
+                },
                 DataSource::CoinGecko => {
                     let name = full_symbol
                         .split('-')
@@ -1555,6 +1565,41 @@ mod tests {
         assert!(market.label.is_empty());
         assert_eq!(market.display_name.as_deref(), Some("Will it rain?"));
         assert_eq!(market.instrument.symbol, "9876");
+    }
+
+    #[test]
+    fn a_crypto_market_cap_is_one_row_whichever_way_it_was_added() {
+        use super::text::{market_item, parse};
+        let from_text = market_item(DataSource::CryptoCap, "total").unwrap();
+        // The picker's pick and TradingView's match carry the search's label; a chart its ticker.
+        let from_pick = WatchlistInstrument::from_market(
+            DataSource::CryptoCap,
+            "TOTAL — Crypto Total Market Cap",
+            "TOTAL",
+        );
+        let from_chart = WatchlistInstrument::from_market(DataSource::CryptoCap, "TOTAL", "TOTAL");
+        let parsed = parse("CRYPTOCAP:total", DataSource::Alpaca);
+        let super::text::Row::Instrument(imported) = &parsed.rows[0] else {
+            panic!("a row");
+        };
+        for row in [&from_pick, &from_chart, imported] {
+            assert_eq!(
+                (
+                    &row.name,
+                    &row.label,
+                    &row.display_name,
+                    row.instrument.key()
+                ),
+                (
+                    &from_text.name,
+                    &from_text.label,
+                    &from_text.display_name,
+                    from_text.instrument.key()
+                )
+            );
+        }
+        assert_eq!(from_text.name, "Crypto Total Market Cap");
+        assert_eq!(from_text.label, "TOTAL");
     }
 
     #[test]

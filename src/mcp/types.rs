@@ -38,6 +38,9 @@ macro_rules! wire_words {
 }
 
 wire_words! {
+    /// How far a drawing is shared: this chart's own, every chart of the market in the
+    /// layout, or every chart of the market.
+    DrawingSync { NoSync, Layout, Global }
     /// Whether a chart's candles have arrived.
     ChartStatus { Loading, Ready, Error }
     /// Whether a chart was added or the workspace already charted the market.
@@ -93,6 +96,21 @@ wire_words! {
     EditStatus { Updated, Saved, Unchanged }
     /// What a change did to a chart's drawings.
     DrawingsStatus { Added, Updated, Unchanged, Removed }
+    /// Whether a section of a company's fundamentals has its figures.
+    SectionStatus { Ready, Loading, Unavailable }
+    /// Why a section of a company's fundamentals could not be given.
+    UnavailableReason {
+        AlpacaKeysMissing, SecContactMissing, NoSecCompany, SecCompanyMismatch, NotAuthorized, RateLimited, Network,
+        ProviderError, Unknown
+    }
+    /// What a company figure is counted in.
+    FigureUnit { Money, MoneyPerShare, Shares, Percent, Times }
+    /// How often a company pays its regular dividend.
+    DividendFrequency { Monthly, Quarterly, SemiAnnual, Annual }
+    /// Whether a dividend is paid in cash or in shares.
+    DividendKind { Cash, Stock }
+    /// What a cash dividend is.
+    DividendCharacter { Dividend, ReturnOfCapital, Interest }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
@@ -611,6 +629,9 @@ pub struct PineAlertInfo {
     /// Source-qualified market the script watches, e.g. `binance:BTCUSDT`.
     pub instrument: String,
     pub timeframe: String,
+    /// The hours of a US stock's day it watches: `regular`, `extended`, `24h` or `23h`. It does
+    /// not run while its chart shows others.
+    pub session: String,
     /// `active`, `paused`, `script_changed` or `script_deleted`.
     pub state: ScriptAlertState,
     /// Set when an `active` alert's script cannot run, so the alert does not fire. Known only for
@@ -859,6 +880,10 @@ pub struct DrawingInfo {
     pub text: Option<String>,
     pub locked: bool,
     pub hidden: bool,
+    /// `no_sync` (this chart only), `layout` (every chart of the market in this layout) or
+    /// `global` (every chart of the market, in every layout). A change or removal of a synced
+    /// drawing reaches all of them.
+    pub sync: DrawingSync,
     /// Whether this server can change it: a tool `degenview_add_drawings` draws, not locked.
     pub editable: bool,
 }

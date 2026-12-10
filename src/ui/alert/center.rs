@@ -3,6 +3,7 @@
 //! `AlertCenterAction`s; the host owns the alert store, the editor sheet and the
 //! "seen" bookkeeping (`UnseenAlerts`).
 
+use super::alert_icon;
 use crate::i18n::{tr, tr_n};
 use crate::model::alert::AlertNotificationPermission;
 use crate::model::alert::feed::day_sections;
@@ -928,7 +929,7 @@ fn rule_row(
     let ui = &mut row;
 
     let icon = icon_rect(rect);
-    kit::ticker_icon(ui, icon, &alert.asset.symbol, alert.asset.source());
+    alert_icon(ui, icon, &alert.asset);
     kit::source_badge(ui, icon, alert.asset.source());
 
     // Right to left: actions, status, target, condition.
@@ -1037,7 +1038,10 @@ fn rule_row(
         format!(
             "{} · {}",
             alert.asset.name,
-            alert.asset.source().display_name()
+            alert
+                .asset
+                .source()
+                .name_beside(&alert.asset.instrument.symbol)
         )
     } else {
         alert.note.clone()
@@ -1172,7 +1176,7 @@ fn history_row(
     let (rect, _) = card(ui, Id::unique(("alert-event", event.id)));
     let center_y = rect.center().y;
     let icon = icon_rect(rect);
-    kit::ticker_icon(ui, icon, &event.asset.symbol, event.asset.source());
+    alert_icon(ui, icon, &event.asset);
     kit::source_badge(ui, icon, event.asset.source());
 
     // Right to left: time, price, condition, webhook and delivery marks.
@@ -1243,7 +1247,10 @@ fn history_row(
     let caption = format!(
         "{} · {}",
         event.asset.name,
-        event.asset.source().display_name()
+        event
+            .asset
+            .source()
+            .name_beside(&event.asset.instrument.symbol)
     );
     let event_id = event.id;
     identity(

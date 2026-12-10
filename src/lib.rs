@@ -56,6 +56,14 @@ pub fn run_gui_with(
     model::timezone::set_active_timezone(
         degenview_market_core::lock::lock(&store).chart_timezone(),
     );
+    // Before the first chart draws: how every chart writes dates and times.
+    model::chart::moment_format::set_active(
+        degenview_market_core::lock::lock(&store).moment_format(),
+    );
+    // Before the first watchlist price is shown: what a crypto or forex market's change is measured from.
+    model::watchlist::daily_change::set_active(
+        degenview_market_core::lock::lock(&store).daily_change(),
+    );
     // A database copied from another Mac becomes this Mac's own before anything reads its ids.
     host::sync::adopt_this_mac(&store);
     // A finished update leaves the previous app in a hidden folder until the new one has started.
@@ -69,7 +77,8 @@ pub fn run_gui_with(
     ))?);
     #[cfg(not(target_os = "macos"))]
     let icon = ui::window::chrome::app_icon();
-    graphics::start(|graphics| {
+    let graphics_prefs = host::settings::graphics::load(&degenview_market_core::lock::lock(&store));
+    graphics::start(graphics_prefs, |graphics| {
         // The window is built afresh for each try: `run_native` takes its options and the app's
         // constructor by value, and a try that fails before the renderer exists never calls it.
         // Before the renderer starts: a driver that crashes while it is probed leaves no other trace.
@@ -85,10 +94,9 @@ pub fn run_gui_with(
                 .with_icon(icon.clone())
                 .with_inner_size([1.0, 1.0])
                 .with_position([-10_000.0, -10_000.0])
-                // The root is only the coordinator. Wayland cannot hide a window, so `degenview-eframe`
-                // (eframe with a Wayland fix) never presents a viewport asked to be hidden: the root
-                // stays unmapped.
-                // Elsewhere eframe still shows it for its first frame, and `DegenViewApp::ui` hides it.
+                // The root is only the coordinator and never shows: `degenview-eframe` leaves a
+                // window the app built hidden hidden (Wayland cannot hide one, so there it never
+                // presents it either).
                 .with_visible(false),
             ..Default::default()
         };
@@ -96,23 +104,38 @@ pub fn run_gui_with(
         crash_report::note("creating the window and graphics");
         let renderer_ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let ready = renderer_ready.clone();
+        let needs_gpu = graphics.needs_gpu();
+        let no_gpu = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let refused = no_gpu.clone();
         let (store, sync) = (store.clone(), sync.clone());
         let result = eframe::run_native(
             "DegenView",
             options,
             Box::new(move |creation| {
-                ready.store(true, std::sync::atomic::Ordering::Relaxed);
                 // Which adapter and backend was chosen is the first thing to ask about a start that
                 // shows nothing (a driver that hangs or crashes ends the log here).
                 crash_report::note(&match &creation.wgpu_render_state {
                     Some(state) => format!("graphics ready: {:?}", state.adapter.get_info()),
                     None => "graphics ready".to_owned(),
                 });
+                let software = creation
+                    .wgpu_render_state
+                    .as_ref()
+                    .is_some_and(|state| graphics::is_software(&state.adapter.get_info()));
+                if needs_gpu && software {
+                    refused.store(true, std::sync::atomic::Ordering::Relaxed);
+                    return Err("only a software renderer on these backends".into());
+                }
+                ready.store(true, std::sync::atomic::Ordering::Relaxed);
                 Ok(Box::new(DegenViewApp::new(creation, store, sync)))
             }),
         );
         match result {
             Ok(()) => graphics::Outcome::Started(()),
+            Err(error) if no_gpu.load(std::sync::atomic::Ordering::Relaxed) => {
+                crash_report::note("software renderer only; looking for a GPU");
+                graphics::Outcome::SoftwareOnly(error.into())
+            }
             Err(error) if renderer_ready.load(std::sync::atomic::Ordering::Relaxed) => {
                 graphics::Outcome::Failed(error.into())
             }

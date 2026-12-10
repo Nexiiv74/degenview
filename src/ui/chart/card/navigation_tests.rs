@@ -262,6 +262,39 @@ fn close(a: f64, b: f64) -> bool {
     (a - b).abs() < 1e-3 * a.abs().max(b.abs()).max(1.0)
 }
 
+/// A paste places a drawing by the plot the chart last drew: the map says where an anchor is on
+/// it, and reads the same place back.
+#[test]
+fn the_plot_map_agrees_with_what_was_drawn() {
+    let mut rig = Rig::new();
+    rig.frames(&[]);
+    let probe = rig.probe();
+    let candles = rig.candles.clone();
+    let map = rig
+        .card
+        .plot_map(&candles, ("BTCUSDT", DataSource::Binance))
+        .expect("a drawn plot");
+    let index = probe.start + 5;
+    let anchor = crate::model::drawings::Anchor {
+        time_ms: candles[index].open_time,
+        price: (probe.minimum + probe.maximum) / 2.0,
+    };
+
+    let [x, y] = map.fraction(anchor);
+
+    let at = probe.plot.left() + x * probe.plot.width();
+    assert!(
+        (at - rig.x_of(index)).abs() < 0.5,
+        "{at} {}",
+        rig.x_of(index)
+    );
+    let at = probe.plot.top() + y * probe.plot.height();
+    assert!((at - rig.y_of(anchor.price)).abs() < 0.5);
+    assert!((map.time_at(x) - anchor.time_ms).abs() < 1_000);
+    assert!(close(map.price_at(y, 0.0), anchor.price));
+    assert!(map.price_at(y, 40.0) > anchor.price);
+}
+
 #[test]
 fn dragging_right_reveals_older_bars_following_the_pointer_exactly() {
     let mut rig = Rig::new();
@@ -502,6 +535,27 @@ fn a_vertical_drag_moves_the_prices_and_turns_autoscale_off() {
     // The range stays where it was put as more frames pass and the data does not move.
     rig.frames(&[]);
     assert_eq!(rig.range().0, after.0);
+}
+
+#[test]
+fn on_an_inverted_scale_a_drag_still_carries_the_chart_with_the_pointer() {
+    let mut rig = Rig::new();
+    rig.card.set_scale_inverted(true);
+    rig.frames(&[]);
+    let before = rig.range();
+    let from = rig.in_plot();
+    rig.drag(from, Vec2::new(0.0, 60.0));
+    rig.frames(&[]);
+    let after = rig.range();
+    // Prices grow downward there, so the chart moving down shows lower prices, not higher.
+    assert!(
+        after.0 < before.0 && after.1 < before.1,
+        "{before:?} {after:?}"
+    );
+    assert!(
+        close(after.1 - after.0, before.1 - before.0),
+        "the span is kept"
+    );
 }
 
 #[test]

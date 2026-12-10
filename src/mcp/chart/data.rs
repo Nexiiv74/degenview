@@ -11,13 +11,16 @@ use crate::mcp::chart::drawings::{
 };
 use crate::mcp::types::{
     CandleRange, CandleRow, CandleSummary, CandlesResult, DrawingAnchorInfo, DrawingInfo,
-    DrawingStyleInfo, DrawingsResult,
+    DrawingStyleInfo, DrawingSync, DrawingsResult,
 };
 use crate::model::chart::kind::{LineDash, Rgba};
+use crate::model::chart::session_choice;
 use crate::model::drawings::style::DrawingStyle;
+use crate::model::drawings::synced::{END_ID, FIRST_ID, Reach};
 use crate::model::{Anchor, ChartType, Drawing, DrawingCommand, Tool};
 use degenview_market_core::Timeframe;
 use degenview_market_core::calendar::civil_from_days;
+use degenview_market_core::market::session::SessionMode;
 use degenview_market_core::{InstrumentId, Kline};
 
 /// Bars returned when the caller does not say.
@@ -54,6 +57,8 @@ pub struct CandleMeta {
     /// This chart's timeframe label (`1D`).
     pub timeframe: String,
     pub chart_type: ChartType,
+    /// The hours of the day the candles cover.
+    pub session: SessionMode,
     /// Whether the market can serve older history than the chart holds.
     pub older_supported: bool,
     /// The replay position, when replay hides the bars after it.
@@ -67,7 +72,7 @@ impl CandleMeta {
     pub fn market_time_ms(&self) -> i64 {
         self.instrument
             .source
-            .market_time_ms(&self.instrument.symbol, self.now_ms)
+            .market_time_ms(&self.instrument.symbol, self.session, self.now_ms)
     }
 }
 
@@ -146,6 +151,18 @@ pub fn candles_result(
     }
     if end == candles.len() && candles.is_empty() {
         notes.push("The chart has no candles yet; it may still be loading.".to_owned());
+    }
+    if !meta.session.is_regular() {
+        notes.push(format!(
+            "The chart shows the {} session ({} New York), so bars include trading outside regular \
+             hours.",
+            match meta.session {
+                SessionMode::Hours24 => "24 hour",
+                SessionMode::Hours23 => "23 hour",
+                _ => "extended",
+            },
+            session_choice::hours(meta.session),
+        ));
     }
     CandlesResult {
         workspace_id: meta.workspace_id.to_string(),
@@ -245,6 +262,11 @@ pub fn drawing_info(drawing: &Drawing) -> Option<DrawingInfo> {
             .map(str::to_owned),
         locked: drawing.locked(),
         hidden: drawing.hidden(),
+        sync: match drawing.filing().and_then(|filing| filing.reach) {
+            None => DrawingSync::NoSync,
+            Some(Reach::Layout) => DrawingSync::Layout,
+            Some(Reach::Global) => DrawingSync::Global,
+        },
         editable: mcp_tool(Some(tool)).is_some() && !drawing.locked(),
     })
 }
@@ -393,10 +415,18 @@ fn check_extent(tool: McpDrawingTool, points: &[Anchor]) -> Result<(), McpError>
 /// The id a new drawing takes: the chart's counter, or past the highest id already stored
 /// (rows this version cannot read included), whichever is larger. The counter normally leads, but
 /// an id must never repeat, so the drawings are the final word.
+///
+/// Shared drawings are numbered apart and at random: a counter in their range is a fresh one, and
+/// their ids say nothing about the chart's own.
 pub fn next_free_id(drawings: &[Drawing], counter: u64) -> u64 {
+    if (FIRST_ID..END_ID).contains(&counter) {
+        return counter;
+    }
     drawings
         .iter()
-        .map(|drawing| drawing.stored_id().saturating_add(1))
+        .map(Drawing::stored_id)
+        .filter(|id| !(FIRST_ID..END_ID).contains(id))
+        .map(|id| id.saturating_add(1))
         .fold(counter.max(1), u64::max)
 }
 
@@ -496,12 +526,10 @@ pub fn plan_edit(
                 "A {tool:?} has one point: change `a` only"
             )));
         }
-        let mut points = next.anchors_mut();
-        if let (Some(a), Some(slot)) = (a, points.get_mut(0)) {
-            **slot = a;
-        }
-        if let (Some(b), Some(slot)) = (b, points.get_mut(1)) {
-            **slot = b;
+        for (index, anchor) in [a, b].into_iter().enumerate() {
+            if let Some(anchor) = anchor {
+                next.set_anchor(index, anchor);
+            }
         }
         check_extent(tool, &next.anchors())?;
     }
@@ -587,6 +615,7 @@ mod tests {
 
     fn meta(source: DataSource, chart_type: ChartType) -> CandleMeta {
         CandleMeta {
+            session: SessionMode::Regular,
             workspace_id: 1,
             chart_id: 2,
             instrument: InstrumentId::new(source, "BTCUSDT"),
@@ -950,6 +979,11 @@ mod tests {
         // The counter has fallen behind the stored ids: the drawings win.
         assert_eq!(next_free_id(&drawings, 2), 13);
         assert_eq!(next_free_id(&drawings, 40), 40);
+        // A shared drawing on the chart says nothing about the chart's own ids, and a counter
+        // among the shared ids is a fresh one.
+        let drawings = vec![line(7, false), line(FIRST_ID + 5, false)];
+        assert_eq!(next_free_id(&drawings, 2), 8);
+        assert_eq!(next_free_id(&drawings, FIRST_ID + 90), FIRST_ID + 90);
     }
 
     #[test]

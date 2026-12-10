@@ -9,7 +9,9 @@
 
 mod alpaca;
 mod binance;
+mod biquote;
 mod bitget;
+mod bitstamp;
 mod bitvavo;
 mod bybit;
 pub mod candles;
@@ -17,6 +19,7 @@ pub mod catalog;
 pub mod cmc;
 mod coinbase;
 mod coingecko;
+mod crypto_cap;
 mod dexscreener;
 pub mod error;
 mod gateio;
@@ -25,6 +28,7 @@ mod hyperliquid;
 mod kalshi;
 mod kline_endpoint;
 mod kraken;
+mod kucoin;
 mod mexc;
 mod oanda;
 mod okx;

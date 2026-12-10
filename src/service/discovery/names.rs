@@ -8,7 +8,7 @@ use degenview_market_core::DataSource;
 use degenview_market_core::market::asset_name::{
     AssetNames, company_name, currency_name, sanitize,
 };
-use degenview_market_core::market::{index, well_known};
+use degenview_market_core::market::{contract, index, well_known};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -27,8 +27,8 @@ pub fn remember_stock_companies(hits: &[SearchResult]) {
     }
 }
 
-/// The company trading as `ticker`: one a search named, else a well-known one, else the index of
-/// that id.
+/// The company trading as `ticker`: one a search named, else a well-known one, else the index,
+/// future or currency pair of that id.
 pub fn stock_company(ticker: &str) -> Option<String> {
     let ticker = ticker.trim().to_uppercase();
     degenview_market_core::lock::lock(&STOCK_COMPANIES)
@@ -36,6 +36,7 @@ pub fn stock_company(ticker: &str) -> Option<String> {
         .cloned()
         .or_else(|| well_known::company(&ticker).map(str::to_owned))
         .or_else(|| index::find(&ticker).map(|index| index.name.to_owned()))
+        .or_else(|| contract::find(&ticker).map(|contract| contract.name.to_owned()))
 }
 
 /// Asset names by upper-case ticker, as the exchanges that publish them list their markets.
@@ -70,9 +71,11 @@ impl Directory {
             | DataSource::Kraken
             | DataSource::Bybit
             | DataSource::Bitget
+            | DataSource::KuCoin
             | DataSource::Gate
             | DataSource::Mexc
             | DataSource::Bitvavo
+            | DataSource::Bitstamp
             | DataSource::Hyperliquid => AssetNames {
                 base: own.base.or_else(|| {
                     let multiple = result.source.multiple_of(&result.full_symbol);
@@ -102,16 +105,31 @@ impl Directory {
                     .or_else(|| {
                         let index = result.source.index(&result.full_symbol)?;
                         Some(index.name.to_owned())
-                    }),
+                    })
+                    .or_else(|| {
+                        let contract = result.source.contract(&result.full_symbol)?;
+                        Some(contract.name.to_owned())
+                    })
+                    .or_else(|| Some(result.source.option(&result.full_symbol)?.name())),
                 quote: None,
             },
-            // Oanda's and Tiingo's own name describes the whole instrument ("Germany 30", "Gold").
-            DataSource::Oanda | DataSource::Tiingo if own.base.is_some() => own,
-            DataSource::Oanda | DataSource::Tiingo => AssetNames {
+            // The forex sources' own names describe the whole instrument ("Germany 30", "Gold").
+            DataSource::Oanda | DataSource::Tiingo | DataSource::Biquote if own.base.is_some() => {
+                own
+            }
+            DataSource::Oanda | DataSource::Tiingo | DataSource::Biquote => AssetNames {
                 base: currency_name(&base).map(str::to_owned),
                 quote: quote
                     .and_then(|quote| currency_name(&quote))
                     .map(str::to_owned),
+            },
+            // The list's own name describes the whole index: there is no pair to name.
+            DataSource::CryptoCap => AssetNames {
+                base: result
+                    .source
+                    .crypto_cap(&result.full_symbol)
+                    .map(|cap| cap.name.to_owned()),
+                quote: None,
             },
             DataSource::Polymarket | DataSource::Kalshi | DataSource::CoinMarketCap => {
                 AssetNames::default()

@@ -1,5 +1,7 @@
 //! The chart settings window and applying one chart's appearance to the others.
 
+use crate::model::BuiltIn;
+use crate::model::indicators::catalog::EntryKey;
 use crate::ui::chart::settings::{self, ChartSettingsAction, ChartSettingsContext};
 use crate::workspace::{ChartWorkspace, WorkspaceAction, events};
 use degenview_market_core::{DataSource, InstrumentId};
@@ -25,6 +27,7 @@ impl ChartWorkspace {
             ctx,
             &InstrumentId::new(chart.source, &chart.symbol),
         );
+        let before = chart.indicators;
         let outcome = settings::show(
             ctx,
             &mut self.settings_state,
@@ -35,10 +38,18 @@ impl ChartWorkspace {
                 indicators: &mut chart.indicators,
                 card: &mut chart.chart,
                 scale_mode: chart.scale_mode,
+                scale_inverted: chart.scale_inverted,
                 store: &self.store,
                 events_errors: &events_errors,
             },
         );
+        // The sheet switches built-in indicators on in place.
+        let after = chart.indicators;
+        for kind in BuiltIn::ALL {
+            if kind.applied(&after) && !kind.applied(&before) {
+                self.used_indicator(&EntryKey::Native(kind));
+            }
+        }
         let mut actions = Vec::new();
         match outcome {
             Some(ChartSettingsAction::Done) => {
@@ -68,6 +79,14 @@ impl ChartWorkspace {
                 self.edit_script(chart_id, &command);
             }
             Some(ChartSettingsAction::SetScaleMode(mode)) => self.set_scale_mode(chart_id, mode),
+            Some(ChartSettingsAction::SetScaleInverted(on)) => {
+                self.set_scale_inverted(chart_id, on);
+            }
+            Some(ChartSettingsAction::SetMomentFormat(format)) => {
+                // Applied in memory even when the save fails, like the time zone.
+                crate::model::chart::moment_format::set_active(format);
+                let _ = degenview_market_core::lock::lock(&self.store).set_moment_format(format);
+            }
             Some(ChartSettingsAction::Overlay(command)) => {
                 self.apply_overlay_command(chart_id, command);
             }

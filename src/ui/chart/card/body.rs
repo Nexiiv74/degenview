@@ -7,10 +7,14 @@ use super::frame::FrameLayout;
 use super::*;
 use crate::i18n::tr;
 use crate::model::MagnetMode;
+use crate::model::chart::session_choice;
 use crate::model::chart::sync::TimeAxis;
 use crate::pine::time::bucket::seconds_of;
 use crate::service::provider_message;
+use crate::ui::chart::time_tag;
+use crate::ui::kit::click;
 use crate::ui::paper::chart_trading::{MarkerMenu, PaperOverlayAction};
+use degenview_market_core::market::bucket::Grid;
 use degenview_market_core::market::cmc::LatestReading;
 use degenview_market_core::{InstrumentId, exchange::Market};
 
@@ -37,23 +41,30 @@ pub(super) struct OverlayResults {
     pub paper: (Vec<PaperOverlayAction>, Option<MarkerMenu>),
     pub live: Vec<crate::ui::broker::chart_trading::BrokerOverlayAction>,
     pub navigation: Option<buttons::NavAction>,
-    pub scale_mode: Option<PriceScaleMode>,
+    pub scale_pick: Option<ScalePick>,
+    pub session: Option<SessionMode>,
     pub events: events::PointerOutcome,
 }
 
 /// What a script's `syminfo.*` and `chart.is_*` read for this market and chart type.
-pub(super) fn symbol_info(symbol: &str, source: DataSource, chart_type: ChartType) -> SymbolInfo {
+pub(super) fn symbol_info(
+    symbol: &str,
+    source: DataSource,
+    chart_type: ChartType,
+    session: SessionMode,
+) -> SymbolInfo {
+    let ticker_id = format!("{}:{}", source.watchlist_slug(), symbol);
     let perpetual = InstrumentId::new(source, symbol).market() == Market::Perpetual;
     SymbolInfo {
         ticker: symbol.to_owned(),
-        ticker_id: format!("{}:{}", source.watchlist_slug(), symbol),
+        ticker_id: session_choice::encode(&ticker_id, session),
         currency: source.price_currency(symbol),
         kind: source.syminfo_kind(symbol).to_owned(),
         base_currency: perpetual.then(|| source.base_asset(symbol)),
         chart: chart_type.kind(),
-        grid: source.market_grid(symbol),
+        grid: source.session_grid(symbol, session),
         data_delay_ms: source
-            .data_delay(symbol)
+            .bars_delay(symbol, session)
             .map_or(0, |delay| delay.as_millis() as i64),
     }
 }
@@ -263,7 +274,7 @@ impl ChartCard {
         if let Some(view) = &view {
             let format = self.price_format();
             let calendar = self.bar_calendar(data.chart_type, (data.symbol, data.source));
-            let projection = view.projection(plot, bars, format, calendar, ui.ctx());
+            let projection = view.projection(plot, bars, data.candles, format, calendar, ui.ctx());
             let allowed = !picking
                 && !replay.selecting
                 && !held
@@ -296,6 +307,7 @@ impl ChartCard {
                 let mut projection = view.projection(
                     plot,
                     bars,
+                    data.candles,
                     self.price_format(),
                     self.bar_calendar(data.chart_type, (data.symbol, data.source)),
                     ui.ctx(),
@@ -306,6 +318,12 @@ impl ChartCard {
                 self.layer.update(ui, response, &projection, drawing);
             }
         }
+        let caps = self.cursor.caps();
+        self.indicator_click = (response.middle_clicked()
+            && (caps.edits_drawings || caps.erases)
+            && !(replay.selecting || held || picking || moving || drawing.middle_claimed))
+            .then(|| click::position(ui, response, egui::PointerButton::Middle))
+            .flatten();
         drawing.escape_consumed |=
             self.handle_zoom(ui, response, view.as_ref(), &regions, bars.len(), zooming);
         // A range being picked (replay start, Pine Logs) has the drag to itself: no stroke over the
@@ -323,6 +341,7 @@ impl ChartCard {
                 &view.projection(
                     plot,
                     bars,
+                    data.candles,
                     self.price_format(),
                     self.bar_calendar(data.chart_type, (data.symbol, data.source)),
                     ui.ctx(),
@@ -356,6 +375,7 @@ impl ChartCard {
                 .as_ref()
                 .map_or_else(|| plot.height(), |view| view.scale.height),
             logarithmic: view.as_ref().is_some_and(|view| view.scale.logarithmic),
+            inverted: view.as_ref().is_some_and(|view| view.scale.inverted),
             // Dragging over bars for the logs pane is not a pan.
             drawing_claims: moving
                 || on_marker
@@ -385,7 +405,8 @@ impl ChartCard {
             paper,
             live,
             navigation,
-            scale_mode,
+            scale_pick,
+            session,
             events,
         } = results;
         self.event_pin = events.pinned;
@@ -410,8 +431,11 @@ impl ChartCard {
         if let Some(action) = navigation {
             self.apply_navigation(action, bars);
         }
-        if scale_mode.is_some() {
-            self.scale_request = scale_mode;
+        if scale_pick.is_some() {
+            self.scale_request = scale_pick;
+        }
+        if session.is_some() {
+            self.session_request = session;
         }
     }
 }
@@ -502,6 +526,7 @@ impl ChartCard {
             chart_id,
         };
         self.quoted_decimals = source.quoted_decimals(symbol);
+        self.quoted_in_units = source.quoted_in_units(symbol);
         let pointer = self.body_inner(ui, &args, drawing, replay);
         // A Duplicate asked for from outside is for this draw. One that could not make it (no
         // candles yet, a placeholder, a held pointer) must not make it later out of nowhere.
@@ -536,6 +561,10 @@ impl ChartCard {
             drawing.keys_blocked = true;
             scale_menu::close_on_escape(ui.ctx(), chart_id);
         }
+        if session_menu::is_open(ui.ctx(), chart_id) {
+            drawing.keys_blocked = true;
+            session_menu::close_on_escape(ui.ctx(), chart_id);
+        }
         let line = source.is_line_chart();
         let mut pointer = ChartPointer::default();
         let available = ui.available_size();
@@ -547,7 +576,7 @@ impl ChartCard {
             tr!(
                 "{title} {source} chart",
                 title = self.display_title(symbol, source),
-                source = source.display_name()
+                source = source.name_beside(symbol)
             ),
         );
         let rect = response.rect;
@@ -605,6 +634,7 @@ impl ChartCard {
             line,
             chart_type,
             scale_mode,
+            scale_inverted: self.scale_inverted,
             candles,
             bars,
             constructed: constructed.as_deref(),
@@ -642,6 +672,7 @@ impl ChartCard {
             return pointer;
         };
         self.near_oldest = view.start <= self.viewport.horizontal.visible * NEAR_OLDEST_SCREENS;
+        self.drawn = Some(view.geometry(plot, bars.len()));
         #[cfg(test)]
         {
             self.probe = Some(Probe {
@@ -655,7 +686,7 @@ impl ChartCard {
         }
         let format = self.price_format();
         let calendar = self.bar_calendar(chart_type, (symbol, source));
-        let mut projection = view.projection(plot, bars, format, calendar, ui.ctx());
+        let mut projection = view.projection(plot, bars, candles, format, calendar, ui.ctx());
         let history = if replay.active || chart_type.is_synthetic() {
             None
         } else {
@@ -678,6 +709,7 @@ impl ChartCard {
             response: &response,
             card: self,
             replay,
+            pick_tag: None,
             chart_id,
             chart_hovered,
             pane_actions: Vec::new(),
@@ -688,8 +720,10 @@ impl ChartCard {
             paper: (Vec::new(), None),
             live: Vec::new(),
             navigation: None,
-            scale_mode: None,
+            scale_pick: None,
+            session: None,
             overlay_action: None,
+            indicator_removal: None,
             on_overlay_card: false,
             events: Default::default(),
             markers_enabled,
@@ -719,14 +753,16 @@ impl ChartCard {
             paper,
             live,
             navigation,
-            scale_mode,
+            scale_pick,
+            session,
             overlay_action,
+            indicator_removal,
             on_overlay_card,
             events,
             legend,
             ..
         } = overlays;
-        pointer.overlay_action = overlay_action;
+        pointer.overlay_action = overlay_action.or(indicator_removal);
         pointer.on_overlay_card = on_overlay_card;
         self.apply_legend(ui.ctx(), legend, &mut pointer);
         self.layer = layer;
@@ -748,7 +784,8 @@ impl ChartCard {
                 paper,
                 live,
                 navigation,
-                scale_mode,
+                scale_pick,
+                session,
                 events,
             },
             axis,
@@ -788,32 +825,29 @@ impl ChartCard {
         plot: Rect,
         time_of: &dyn Fn(usize) -> i64,
         view: &View,
+        grid: Grid,
         replay: &mut ReplayChartFrame,
-    ) {
+    ) -> Option<overlay::PickTag> {
         if self.pick_kind == overlay::PickKind::LogsRange {
-            self.handle_range_pick(ui, response, painter, plot, time_of, view, replay);
-            return;
+            return self
+                .handle_range_pick(ui, response, painter, plot, time_of, view, grid, replay);
         }
-        let Some(position) = response.hover_pos().filter(|point| plot.contains(*point)) else {
-            return;
-        };
+        let position = response.hover_pos().filter(|point| plot.contains(*point))?;
         let slots = view.slots(plot);
-        let Some(index) = overlay::candle_at(position.x, &slots, view.start, view.end) else {
-            return;
-        };
+        let index = overlay::candle_at(position.x, &slots, view.start, view.end)?;
         let open_time = time_of(index);
-        let x = slots.centre(index as f64);
-        overlay::paint_selection(
+        let tag = overlay::paint_selection(
             painter,
             self.below_header(plot),
-            x,
-            open_time,
+            slots.centre(index as f64),
+            time_tag::text(open_time, self.timeframe, grid, moment_format::active()),
             self.pick_kind,
         );
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         if response.clicked() {
             replay.picked_ms = Some(open_time);
         }
+        Some(tag)
     }
 }
 
@@ -836,7 +870,13 @@ mod tests {
     #[test]
     fn only_alpaca_is_a_stock() {
         assert_eq!(
-            symbol_info("AAPL", DataSource::Alpaca, ChartType::Candles).kind,
+            symbol_info(
+                "AAPL",
+                DataSource::Alpaca,
+                ChartType::Candles,
+                SessionMode::Regular
+            )
+            .kind,
             "stock"
         );
         for source in [
@@ -845,7 +885,7 @@ mod tests {
             DataSource::Kalshi,
         ] {
             assert_eq!(
-                symbol_info("X", source, ChartType::Candles).kind,
+                symbol_info("X", source, ChartType::Candles, SessionMode::Regular).kind,
                 "crypto",
                 "{source:?}"
             );
@@ -859,14 +899,19 @@ mod tests {
             ("BTCUSDT", DataSource::Binance, "USDT"),
             ("AAPL", DataSource::Alpaca, "USD"),
         ] {
-            let info = symbol_info(symbol, source, ChartType::Candles);
+            let info = symbol_info(symbol, source, ChartType::Candles, SessionMode::Regular);
             assert_eq!(info.currency, currency, "{symbol}");
         }
     }
 
     #[test]
     fn the_ticker_id_is_the_sources_slug_and_the_symbol() {
-        let info = symbol_info("BTCUSDT", DataSource::Binance, ChartType::Candles);
+        let info = symbol_info(
+            "BTCUSDT",
+            DataSource::Binance,
+            ChartType::Candles,
+            SessionMode::Regular,
+        );
         assert_eq!(info.ticker, "BTCUSDT");
         assert_eq!(info.ticker_id, "BINANCE:BTCUSDT");
         // As TradingView says it: the pair's own quote.
@@ -876,9 +921,19 @@ mod tests {
 
     #[test]
     fn the_symbol_info_carries_the_chart_type() {
-        let renko = symbol_info("X", DataSource::Binance, ChartType::Renko);
+        let renko = symbol_info(
+            "X",
+            DataSource::Binance,
+            ChartType::Renko,
+            SessionMode::Regular,
+        );
         assert_eq!(renko.chart, ChartType::Renko.kind());
-        let standard = symbol_info("X", DataSource::Binance, ChartType::Candles);
+        let standard = symbol_info(
+            "X",
+            DataSource::Binance,
+            ChartType::Candles,
+            SessionMode::Regular,
+        );
         assert_eq!(standard.chart, ChartType::Candles.kind());
         assert_ne!(renko.chart, standard.chart);
     }
@@ -928,7 +983,7 @@ mod tests {
     #[test]
     fn a_stock_chart_hands_scripts_the_session_grid_and_every_other_market_the_utc_one() {
         use degenview_market_core::market::bucket::Grid;
-        let grid = |source| symbol_info("X", source, ChartType::Candles).grid;
+        let grid = |source| symbol_info("X", source, ChartType::Candles, SessionMode::Regular).grid;
         assert_eq!(grid(DataSource::Alpaca), Grid::UsEquities);
         for source in [
             DataSource::Binance,
