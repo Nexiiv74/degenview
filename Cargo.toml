@@ -40,8 +40,6 @@ license.workspace = true
 # `corpus` pulls in the slow community-Pine corpus test (src/pine/corpus_tests.rs). Off by
 # default so `cargo test` stays fast; run the full suite with `cargo test --features corpus`.
 default = []
-# Use the Nex Windows fork's signed update feed.
-nex = []
 corpus = []
 # `alloc-count` installs a counting global allocator in the lib test binary so the Pine benchmarks
 # (src/pine/bench_tests.rs, tools/pine-bench.sh) can report allocations and peak memory.

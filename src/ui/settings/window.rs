@@ -198,7 +198,6 @@ pub enum SettingsAction {
     OpenSetupAssistant,
     /// The About page chose which releases updates offer.
     SetUpdateChannel(crate::service::update::check::Channel),
-    SetNexOnQuit(bool),
 }
 
 pub struct SettingsInput<'a> {
@@ -695,9 +694,6 @@ pub fn show(
             }
             if let Some(channel) = about.channel {
                 actions.push(SettingsAction::SetUpdateChannel(channel));
-            }
-            if let Some(enabled) = about.nex_on_quit {
-                actions.push(SettingsAction::SetNexOnQuit(enabled));
             }
             if about.open_setup {
                 actions.push(SettingsAction::OpenSetupAssistant);
