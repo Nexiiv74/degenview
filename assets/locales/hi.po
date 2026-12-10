@@ -23195,3 +23195,7 @@ msgstr "{timeframe} पसंदीदा से हटाएँ"
 
 msgid "Target number of rows."
 msgstr "पंक्तियों की लक्षित संख्या।"
+
+#: src/ui/settings/about.rs
+msgid "Install Nex updates when I quit"
+msgstr "ऐप बंद करते समय Nex अपडेट इंस्टॉल करें"

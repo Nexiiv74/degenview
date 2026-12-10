@@ -3,11 +3,12 @@
 //!
 //! The network and install work is `service::update::check` / `service::update::install`; this is the
 //! stateful bridge that runs them on `work_queue::UPDATES`, remembers the outcome, and exposes it
-//! as a plain `UpdateView` both UIs draw. Nothing here is persisted: a launch starts unchecked.
+//! as a plain `UpdateView` both UIs draw. Each launch starts unchecked.
 
 use crate::build_info::VERSION;
 use crate::i18n::tr;
 use crate::model::changelog::ReleaseNotes;
+use crate::service::update::NEX_UPDATES;
 use crate::service::update::check::{self, Channel, Release, UpdateOutcome};
 use crate::service::update::install::{self, Prepared, Progress, Stage};
 use crate::service::work_queue;
@@ -24,6 +25,7 @@ mod review;
 
 /// The `setting` key holding the chosen update channel. Local to this Mac: not in `sync::record::policy`.
 pub const CHANNEL_KEY: &str = "update.channel";
+const NEX_ON_QUIT_KEY: &str = "update.nexOnQuit";
 
 /// How long after launch the first check waits, so it never competes with startup.
 const FIRST_CHECK_DELAY: Duration = Duration::from_secs(15);
@@ -60,6 +62,7 @@ enum Install {
 struct State {
     /// Which releases checks offer.
     channel: Channel,
+    nex_on_quit: bool,
     /// The newest answer GitHub gave, and when it came back.
     last: Option<(UpdateOutcome, Instant)>,
     checking: bool,
@@ -88,6 +91,34 @@ struct State {
 }
 
 impl State {
+    fn automatic_offer(&self) -> Option<String> {
+        if !self.nex_on_quit
+            || self.checking
+            || self.target.is_err()
+            || !matches!(self.install, Install::Idle)
+        {
+            return None;
+        }
+        let Some((UpdateOutcome::Available(release), _)) = &self.last else {
+            return None;
+        };
+        (release.asset.is_some() && self.channel.accepts_version(&release.version))
+            .then(|| release.version.clone())
+    }
+
+    #[cfg(any(windows, test))]
+    fn automatic_install(&self) -> Option<Prepared> {
+        let Install::Ready {
+            version,
+            prepared,
+            applied: false,
+        } = &self.install
+        else {
+            return None;
+        };
+        (self.nex_on_quit && self.channel.accepts_version(version)).then(|| prepared.clone())
+    }
+
     /// Called by whatever changed the offer or the install: the review sheet goes with the update
     /// it was about.
     fn settle(&mut self) {
@@ -190,14 +221,15 @@ impl UpdateHost {
     /// `new`, with the channel the user saved. A value this version cannot read is ignored.
     pub fn load(store: &SharedStore) -> Self {
         let host = Self::new();
-        let saved = store
-            .lock()
-            .ok()
-            .and_then(|store| store.setting_strict::<String>(CHANNEL_KEY).ok())
-            .flatten()
-            .and_then(|key| Channel::from_key(&key));
-        if let Some(channel) = saved {
-            host.lock().channel = channel;
+        if let Ok(store) = store.lock() {
+            let mut state = host.lock();
+            if let Some(channel) = store
+                .setting::<String>(CHANNEL_KEY)
+                .and_then(|key| Channel::from_key(&key))
+            {
+                state.channel = channel;
+            }
+            state.nex_on_quit = NEX_UPDATES && store.setting(NEX_ON_QUIT_KEY).unwrap_or(false);
         }
         host
     }
@@ -206,6 +238,7 @@ impl UpdateHost {
         Self {
             shared: Arc::new(Mutex::new(State {
                 channel,
+                nex_on_quit: false,
                 last: None,
                 checking: false,
                 last_started: None,
@@ -338,6 +371,16 @@ impl UpdateHost {
         self.lock().channel
     }
 
+    pub fn nex_on_quit(&self) -> bool {
+        self.lock().nex_on_quit
+    }
+
+    pub fn set_nex_on_quit(&self, store: &Store, enabled: bool) {
+        if NEX_UPDATES && store.set_setting(NEX_ON_QUIT_KEY, &enabled).is_ok() {
+            self.lock().nex_on_quit = enabled;
+        }
+    }
+
     /// Switches channel, saves the choice and looks again. `store` is the one the caller already
     /// holds (Settings draws under its lock). An update only the old channel offers is dropped; the
     /// new check brings back whatever the new one offers. Never downgrades: a release older than
@@ -369,6 +412,10 @@ impl UpdateHost {
         };
         if due {
             self.start_check(ctx, false);
+        }
+        let automatic = self.lock().automatic_offer();
+        if let Some(version) = automatic {
+            self.install(ctx, &version);
         }
     }
 
@@ -480,7 +527,7 @@ impl UpdateHost {
                     prepared,
                     applied: false,
                 };
-                state.restart_prompt = true;
+                state.restart_prompt = !state.nex_on_quit;
             }
             Err(message) => state.install = Install::Failed { version, message },
         }
@@ -537,6 +584,16 @@ impl UpdateHost {
     /// the next time that id opens. A review shown elsewhere is left alone.
     pub fn close_review_in(&self, viewport: egui::ViewportId) {
         self.lock().review.close_in(viewport);
+    }
+
+    /// Called after the framework has saved the session and a normal quit is certain.
+    #[cfg(windows)]
+    pub(crate) fn apply_nex_on_quit(&self, store: &SharedStore) -> Result<(), String> {
+        let prepared = self.lock().automatic_install();
+        if let Some(prepared) = prepared {
+            install::backup_and_apply(&prepared, &lock(store))?;
+        }
+        Ok(())
     }
 
     /// Swaps the prepared update in and schedules the reopen. On `Ok` the caller must quit now.
@@ -882,6 +939,33 @@ mod tests {
         assert!(!host.restart_prompt_pending());
         host.prompt_restart();
         assert!(host.restart_prompt_pending());
+    }
+
+    #[test]
+    fn nex_automatic_updates_require_opt_in_and_the_selected_channel() {
+        let host = on_offer();
+        assert_eq!(host.lock().automatic_offer(), None);
+        host.lock().nex_on_quit = true;
+        host.lock().target = Err("development build".to_owned());
+        assert_eq!(host.lock().automatic_offer(), None);
+        host.lock().target = Ok(PathBuf::from("installed.exe"));
+        assert_eq!(host.lock().automatic_offer().as_deref(), Some("9.9.9"));
+        host.tick(&ctx());
+        assert!(matches!(host.view().phase, Phase::Installing(_)));
+        host.finish_install("9.9.9".to_owned(), Ok(Prepared::for_test()));
+        assert!(!host.restart_prompt_pending());
+        assert!(host.lock().automatic_install().is_some());
+
+        host.lock().nex_on_quit = false;
+        assert!(host.lock().automatic_install().is_none());
+        host.lock().nex_on_quit = true;
+        host.finish_install("9.9.9-rc.2".to_owned(), Ok(Prepared::for_test()));
+        assert!(host.lock().automatic_install().is_none());
+        host.lock().channel = Channel::ReleaseCandidate;
+        assert!(host.lock().automatic_install().is_some());
+
+        host.restart_with(|_| Ok(())).unwrap();
+        assert!(host.lock().automatic_install().is_none());
     }
 
     fn ready_host() -> UpdateHost {

@@ -2,6 +2,7 @@
 //! picks the newest one the chosen `Channel` accepts and compares its tag with the running version.
 //! Read-only: it never downloads or installs anything, it only reports where the release page is.
 
+use super::feed::Feed;
 use crate::i18n::{tr, tr_c};
 use crate::model::changelog::{MAX_NOTES_BYTES, ReleaseNotes, Stability, Version};
 use crate::service::net::http::{self, Retry};
@@ -10,17 +11,12 @@ use serde::Deserialize;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// The recent releases, prereleases included (`/releases/latest` never returns one, and is "the
-/// most recently created stable release", not the highest version).
-const RELEASE_LIST_URL: &str = "https://api.github.com/repos/degenview/degenview/releases";
 /// Releases per page of the list, and how many pages one check reads at most. The list is ordered
 /// by creation, so a run of release candidates can push the newest stable release past page one.
 const PAGE_SIZE: usize = 30;
 const MAX_PAGES: usize = 3;
 /// How long the notes file may take: a small file, and the update does not wait for it to be seen.
 const NOTES_TIMEOUT: Duration = Duration::from_secs(20);
-/// Where "view release" falls back to when the API reply carries no page URL.
-pub const RELEASES_URL: &str = "https://github.com/degenview/degenview/releases";
 
 /// Which releases the updater offers. A channel also takes everything more stable than itself, so
 /// a Release Candidate user moves on to `0.6.0` rather than staying on `0.6.0-rc.2`.
@@ -62,6 +58,10 @@ impl Channel {
             Some(Stability::ReleaseCandidate) => Self::ReleaseCandidate,
             _ => Self::Stable,
         }
+    }
+
+    pub(crate) fn accepts_version(self, version: &str) -> bool {
+        Version::parse(version).is_some_and(|version| self.accepts(&version))
     }
 
     fn accepts(self, version: &Version) -> bool {
@@ -121,6 +121,7 @@ const MAX_ASSET_BYTES: u64 = 256 * 1024 * 1024;
 /// its own assets for a signed tag, with no workflow run and so no provenance attestation. A
 /// release made by hand is a manual download.
 const RELEASE_AUTHORS: &[&str] = &["github-actions[bot]"];
+#[cfg(test)]
 const DOWNLOAD_PREFIX: &str = "https://github.com/degenview/degenview/releases/download/";
 
 #[derive(Deserialize)]
@@ -177,12 +178,18 @@ fn platform_suffix() -> Option<&'static str> {
 
 /// The platform's download for the release tagged `tag`: exactly `DegenView-<tag><suffix>`, as
 /// `release.yml` names it. A stale or misnamed file that merely ends in the suffix is not offered.
-fn select_asset(assets: Vec<AssetDto>, tag: &str, suffix: Option<&str>) -> Option<ReleaseAsset> {
-    select_sized(assets, tag, suffix, MAX_ASSET_BYTES)
+fn select_asset(
+    feed: Feed,
+    assets: Vec<AssetDto>,
+    tag: &str,
+    suffix: Option<&str>,
+) -> Option<ReleaseAsset> {
+    select_sized(feed, assets, tag, suffix, MAX_ASSET_BYTES)
 }
 
 /// `select_asset` for a file of at most `max_bytes`.
 fn select_sized(
+    feed: Feed,
     assets: Vec<AssetDto>,
     tag: &str,
     suffix: Option<&str>,
@@ -192,10 +199,12 @@ fn select_sized(
     let asset = assets.into_iter().find(|asset| asset.name == expected)?;
     let sha256 = asset.digest?.strip_prefix("sha256:")?.to_ascii_lowercase();
     let valid = sha256.len() == 64 && sha256.bytes().all(|byte| byte.is_ascii_hexdigit());
-    (valid
-        && asset.browser_download_url.starts_with(DOWNLOAD_PREFIX)
-        && (1..=max_bytes).contains(&asset.size))
-    .then_some(ReleaseAsset {
+    let prefix = format!("{}/download/", feed.releases_page());
+    let trusted_url = match feed {
+        Feed::Upstream => asset.browser_download_url.starts_with(&prefix),
+        Feed::Nex => asset.browser_download_url == format!("{prefix}{tag}/{expected}"),
+    };
+    (valid && trusted_url && (1..=max_bytes).contains(&asset.size)).then_some(ReleaseAsset {
         name: asset.name,
         url: asset.browser_download_url,
         size: asset.size,
@@ -219,8 +228,10 @@ pub fn github_headers() -> [(&'static str, &'static str); 3] {
 /// thread. `previous` is what the last check found: its notes are kept when the release still
 /// carries the same file.
 pub fn check(current: &str, channel: Channel, previous: Option<&Release>) -> UpdateOutcome {
-    let outcome = check_pages(current, channel, |page| {
-        let url = format!("{RELEASE_LIST_URL}?per_page={PAGE_SIZE}&page={page}");
+    let feed = Feed::ACTIVE;
+    let api = feed.api();
+    let outcome = check_pages(feed, current, channel, |page| {
+        let url = format!("{api}/releases?per_page={PAGE_SIZE}&page={page}");
         http::get_text(&url, &github_headers(), Retry::Transient)
     });
     with_notes(outcome, current, previous, download_notes)
@@ -273,6 +284,7 @@ fn download_notes(asset: &ReleaseAsset) -> Option<Vec<u8>> {
 
 /// `check` over a page source, so the paging is tested without a network.
 fn check_pages(
+    feed: Feed,
     current: &str,
     channel: Channel,
     fetch: impl Fn(usize) -> Result<String, http::Error>,
@@ -307,13 +319,13 @@ fn check_pages(
         // it; any other lower version only says a lower version exists.
         let reached_history = listed
             .iter()
-            .any(|release| is_release_of(release, &running));
+            .any(|release| is_release_of(feed, release, &running));
         releases.extend(listed);
         if last || reached_history {
             break;
         }
     }
-    pick(releases, &running, channel)
+    pick(feed, releases, &running, channel)
 }
 
 fn parse_page(body: &str) -> Option<Vec<ReleaseDto>> {
@@ -322,38 +334,48 @@ fn parse_page(body: &str) -> Option<Vec<ReleaseDto>> {
 
 #[cfg(test)]
 fn evaluate(body: &str, current: &str, channel: Channel) -> UpdateOutcome {
-    check_pages(current, channel, |_| Ok(body.to_owned()))
+    check_pages(Feed::Upstream, current, channel, |_| Ok(body.to_owned()))
 }
 
 /// Whether `release` is the published release of exactly this version, whatever the channel: the
 /// running build may be one the channel would not offer.
-fn is_release_of(release: &ReleaseDto, version: &Version) -> bool {
-    !release.draft && Version::parse(&release.tag_name).is_some_and(|found| found == *version)
+fn is_release_of(feed: Feed, release: &ReleaseDto, version: &Version) -> bool {
+    !release.draft
+        && feed
+            .tag_version(&release.tag_name)
+            .and_then(Version::parse)
+            .is_some_and(|found| found == *version)
 }
 
 /// The release's version, when it is a published release `channel` offers.
-fn offered_version(release: &ReleaseDto, channel: Channel) -> Option<Version> {
-    if release.draft {
+fn offered_version(feed: Feed, release: &ReleaseDto, channel: Channel) -> Option<Version> {
+    if release.draft || (feed == Feed::Nex && !(release.immutable && by_release_workflow(release)))
+    {
         return None;
     }
-    let version = Version::parse(&release.tag_name)?;
+    let version = Version::parse(feed.tag_version(&release.tag_name)?)?;
     // GitHub's flag and the tag agree for releases the workflow publishes; a stable tag marked as
     // a prerelease is not trusted as stable.
     let consistent = !release.prerelease || version.is_prerelease();
     (consistent && channel.accepts(&version)).then_some(version)
 }
 
-fn pick(mut releases: Vec<ReleaseDto>, running: &Version, channel: Channel) -> UpdateOutcome {
+fn pick(
+    feed: Feed,
+    mut releases: Vec<ReleaseDto>,
+    running: &Version,
+    channel: Channel,
+) -> UpdateOutcome {
     // A tag this version cannot read, or that no channel offers, is skipped rather than failing
     // the whole check: one stray tag must not stop updates.
     let newest = releases
         .iter()
         .enumerate()
-        .filter_map(|(at, release)| Some((offered_version(release, channel)?, at)))
+        .filter_map(|(at, release)| Some((offered_version(feed, release, channel)?, at)))
         .max_by(|(a, _), (b, _)| a.cmp(b));
     match newest {
         Some((latest, at)) if latest > *running => {
-            UpdateOutcome::Available(offer(releases.swap_remove(at)))
+            UpdateOutcome::Available(offer(feed, releases.swap_remove(at)))
         }
         _ => UpdateOutcome::UpToDate,
     }
@@ -369,7 +391,7 @@ fn by_release_workflow(release: &ReleaseDto) -> bool {
     })
 }
 
-fn offer(release: ReleaseDto) -> Release {
+fn offer(feed: Feed, release: ReleaseDto) -> Release {
     // Only install what cannot be swapped after publishing and that the release workflow published;
     // anything else is left to a manual download.
     let manual_only = if !release.immutable {
@@ -389,23 +411,30 @@ fn offer(release: ReleaseDto) -> Release {
         Vec::new()
     };
     let notes_asset = select_sized(
+        feed,
         assets.clone(),
         &release.tag_name,
         Some("-notes.json"),
         MAX_NOTES_BYTES,
     )
     .map(Box::new);
+    let releases_page = feed.releases_page();
+    let url = match feed {
+        Feed::Upstream => release
+            .html_url
+            .filter(|url| url.starts_with("https://github.com/"))
+            .unwrap_or(releases_page),
+        Feed::Nex => format!("{releases_page}/tag/{}", release.tag_name),
+    };
     Release {
-        version: release
-            .tag_name
+        version: feed
+            .tag_version(&release.tag_name)
+            .unwrap_or(&release.tag_name)
             .trim()
             .trim_start_matches(['v', 'V'])
             .to_owned(),
-        url: release
-            .html_url
-            .filter(|url| url.starts_with("https://github.com/"))
-            .unwrap_or_else(|| RELEASES_URL.to_owned()),
-        asset: select_asset(assets, &release.tag_name, platform_suffix()),
+        url,
+        asset: select_asset(feed, assets, &release.tag_name, platform_suffix()),
         manual_only,
         notes_asset,
         notes: None,
@@ -416,6 +445,35 @@ fn offer(release: ReleaseDto) -> Release {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nex_only_offers_immutable_fork_releases_and_exact_assets() {
+        let tag = "nex-v0.6.1-rc.2";
+        let name = format!("DegenView-{tag}-windows-x64.zip");
+        let body = list(&[
+            reply("v9.0.0"),
+            reply_by("nex-v8.0.0", false, "github-actions[bot]"),
+            reply_by("nex-v7.0.0", true, "some-user"),
+            reply(tag),
+        ]);
+        let outcome = check_pages(Feed::Nex, "0.6.0", Channel::ReleaseCandidate, |_| {
+            Ok(body.clone())
+        });
+        let release = available(outcome);
+        assert_eq!(release.version, "0.6.1-rc.2");
+        assert_eq!(
+            release.url,
+            format!("{}/tag/{tag}", Feed::Nex.releases_page())
+        );
+
+        let digest = format!("sha256:{}", "ab".repeat(32));
+        let suffix = Some("-windows-x64.zip");
+        let mut file = asset(&name, "foreign-path", 5, Some(&digest));
+        assert!(select_asset(Feed::Nex, vec![file.clone()], tag, suffix).is_none());
+        file.browser_download_url =
+            format!("{}/download/{tag}/{}", Feed::Nex.releases_page(), name);
+        assert!(select_asset(Feed::Nex, vec![file], tag, suffix).is_some());
+    }
 
     /// A release as the release workflow publishes it: immutable, authored by the bot.
     fn reply(tag: &str) -> String {
@@ -604,7 +662,10 @@ mod tests {
     #[test]
     fn foreign_release_urls_fall_back_to_the_releases_page() {
         let body = r#"{"tag_name":"v0.2.0","html_url":"https://evil.example/x"}"#;
-        assert_eq!(available(one(body, "0.1.0")).url, RELEASES_URL);
+        assert_eq!(
+            available(one(body, "0.1.0")).url,
+            Feed::Upstream.releases_page()
+        );
     }
 
     /// A page source serving `all` in pages of `PAGE_SIZE`, counting how many pages were read.
@@ -631,7 +692,7 @@ mod tests {
         let mut all = candidates(31);
         all.push(reply("v0.5.2"));
         let reads = std::cell::Cell::new(0);
-        let outcome = check_pages("0.5.1", Channel::Stable, paged(all, &reads));
+        let outcome = check_pages(Feed::Upstream, "0.5.1", Channel::Stable, paged(all, &reads));
         assert_eq!(available(outcome).version, "0.5.2");
         assert_eq!(reads.get(), 2);
     }
@@ -641,7 +702,7 @@ mod tests {
         let mut all = vec![reply("v0.5.2")];
         all.extend(candidates(40));
         let reads = std::cell::Cell::new(0);
-        let outcome = check_pages("0.5.2", Channel::Stable, paged(all, &reads));
+        let outcome = check_pages(Feed::Upstream, "0.5.2", Channel::Stable, paged(all, &reads));
         assert_eq!(outcome, UpdateOutcome::UpToDate);
         assert_eq!(reads.get(), 1);
     }
@@ -659,7 +720,12 @@ mod tests {
         assert_eq!(all.len(), PAGE_SIZE);
         all.extend((1..=11).rev().map(|n| reply(&format!("v0.6.0-rc.{n}"))));
         let reads = std::cell::Cell::new(0);
-        let outcome = check_pages("0.6.0-rc.10", Channel::ReleaseCandidate, paged(all, &reads));
+        let outcome = check_pages(
+            Feed::Upstream,
+            "0.6.0-rc.10",
+            Channel::ReleaseCandidate,
+            paged(all, &reads),
+        );
         let found = available(outcome);
         assert_eq!(found.version, "0.6.0-rc.40");
         assert_eq!(reads.get(), 2, "the hotfix is not this build's release");
@@ -672,7 +738,12 @@ mod tests {
         let mut all = vec![reply("v0.5.2")];
         all.extend(candidates(MAX_PAGES * PAGE_SIZE - 1));
         let reads = std::cell::Cell::new(0);
-        let outcome = check_pages("0.5.1-dev", Channel::Stable, paged(all, &reads));
+        let outcome = check_pages(
+            Feed::Upstream,
+            "0.5.1-dev",
+            Channel::Stable,
+            paged(all, &reads),
+        );
         assert_eq!(reads.get(), MAX_PAGES);
         assert_eq!(available(outcome).version, "0.5.2");
     }
@@ -680,7 +751,12 @@ mod tests {
     #[test]
     fn paging_is_bounded() {
         let reads = std::cell::Cell::new(0);
-        let outcome = check_pages("0.5.1", Channel::Stable, paged(candidates(200), &reads));
+        let outcome = check_pages(
+            Feed::Upstream,
+            "0.5.1",
+            Channel::Stable,
+            paged(candidates(200), &reads),
+        );
         assert_eq!(outcome, UpdateOutcome::UpToDate);
         assert_eq!(reads.get(), MAX_PAGES);
     }
@@ -698,9 +774,19 @@ mod tests {
                 }),
             }
         };
-        let rate_limited = check_pages("0.5.1", Channel::Stable, serve(http::Error::Status(429)));
+        let rate_limited = check_pages(
+            Feed::Upstream,
+            "0.5.1",
+            Channel::Stable,
+            serve(http::Error::Status(429)),
+        );
         assert!(matches!(rate_limited, UpdateOutcome::Failed(_)));
-        let ended = check_pages("0.5.1", Channel::Stable, serve(http::Error::Status(404)));
+        let ended = check_pages(
+            Feed::Upstream,
+            "0.5.1",
+            Channel::Stable,
+            serve(http::Error::Status(404)),
+        );
         assert_eq!(ended, UpdateOutcome::UpToDate);
     }
 
@@ -733,7 +819,10 @@ mod tests {
             "DegenView-1.0.0-macos-arm64.zip",
         ] {
             let assets = vec![asset(name, "v1.0.0/a", 5, Some(&digest))];
-            assert!(select_asset(assets, "v1.0.0", suffix).is_none(), "{name}");
+            assert!(
+                select_asset(Feed::Upstream, assets, "v1.0.0", suffix).is_none(),
+                "{name}"
+            );
         }
         let exact = vec![asset(
             "DegenView-v1.0.0-macos-arm64.zip",
@@ -741,7 +830,7 @@ mod tests {
             5,
             Some(&digest),
         )];
-        assert!(select_asset(exact, "v1.0.0", suffix).is_some());
+        assert!(select_asset(Feed::Upstream, exact, "v1.0.0", suffix).is_some());
     }
 
     fn asset(name: &str, url_tail: &str, size: u64, digest: Option<&str>) -> AssetDto {
@@ -770,7 +859,8 @@ mod tests {
                 Some(&digest),
             ),
         ];
-        let picked = select_asset(assets, "v1.0.0", Some("-macos-arm64.zip")).unwrap();
+        let picked =
+            select_asset(Feed::Upstream, assets, "v1.0.0", Some("-macos-arm64.zip")).unwrap();
         assert_eq!(picked.size, 20);
         assert_eq!(picked.sha256, "ab".repeat(32));
         assert!(picked.url.ends_with("v1.0.0/arm"));
@@ -790,7 +880,8 @@ mod tests {
                 .map(|i| asset(files[i].0, files[i].1, files[i].2, Some(&digest)))
                 .into_iter()
                 .collect();
-            let picked = select_asset(assets, "v1.0.0", Some("-windows-x64.zip")).unwrap();
+            let picked =
+                select_asset(Feed::Upstream, assets, "v1.0.0", Some("-windows-x64.zip")).unwrap();
             assert_eq!(picked.name, "DegenView-v1.0.0-windows-x64.zip");
         }
         let only_setup = vec![asset(
@@ -799,7 +890,15 @@ mod tests {
             30,
             Some(&digest),
         )];
-        assert!(select_asset(only_setup, "v1.0.0", Some("-windows-x64.zip")).is_none());
+        assert!(
+            select_asset(
+                Feed::Upstream,
+                only_setup,
+                "v1.0.0",
+                Some("-windows-x64.zip")
+            )
+            .is_none()
+        );
     }
 
     /// Windows ships an x64 and an ARM64 zip, each next to its installer: a build takes the zip for its
@@ -826,7 +925,7 @@ mod tests {
                     .iter()
                     .map(|name| asset(name, &format!("v1.0.0/{name}"), 40, Some(&digest)))
                     .collect();
-                let picked = select_asset(assets, "v1.0.0", Some(suffix)).unwrap();
+                let picked = select_asset(Feed::Upstream, assets, "v1.0.0", Some(suffix)).unwrap();
                 assert_eq!(picked.name, expected);
             }
         }
@@ -847,7 +946,7 @@ mod tests {
                     .map(|i| asset(&files[i].0, files[i].1, 40, Some(&digest)))
                     .into_iter()
                     .collect();
-                let picked = select_asset(assets, "v1.0.0", Some(suffix)).unwrap();
+                let picked = select_asset(Feed::Upstream, assets, "v1.0.0", Some(suffix)).unwrap();
                 assert!(picked.name.ends_with(".tar.gz"), "{}", picked.name);
             }
             let only_flatpak = vec![asset(
@@ -856,7 +955,7 @@ mod tests {
                 40,
                 Some(&digest),
             )];
-            assert!(select_asset(only_flatpak, "v1.0.0", Some(suffix)).is_none());
+            assert!(select_asset(Feed::Upstream, only_flatpak, "v1.0.0", Some(suffix)).is_none());
         }
     }
 
@@ -874,7 +973,8 @@ mod tests {
                 .map(|i| asset(files[i].0, files[i].1, files[i].2, Some(&digest)))
                 .into_iter()
                 .collect();
-            let picked = select_asset(assets, "v1.0.0", Some("-macos-arm64.zip")).unwrap();
+            let picked =
+                select_asset(Feed::Upstream, assets, "v1.0.0", Some("-macos-arm64.zip")).unwrap();
             assert_eq!(picked.name, "DegenView-v1.0.0-macos-arm64.zip");
         }
         let only_image = vec![asset(
@@ -883,13 +983,28 @@ mod tests {
             30,
             Some(&digest),
         )];
-        assert!(select_asset(only_image, "v1.0.0", Some("-macos-arm64.zip")).is_none());
+        assert!(
+            select_asset(
+                Feed::Upstream,
+                only_image,
+                "v1.0.0",
+                Some("-macos-arm64.zip")
+            )
+            .is_none()
+        );
     }
 
     #[test]
     fn assets_without_a_trustworthy_digest_or_url_are_not_installable() {
         let digest = format!("sha256:{}", "ab".repeat(32));
-        let pick = |asset| select_asset(vec![asset], "v1.0.0", Some("-macos-arm64.zip"));
+        let pick = |asset| {
+            select_asset(
+                Feed::Upstream,
+                vec![asset],
+                "v1.0.0",
+                Some("-macos-arm64.zip"),
+            )
+        };
         let name = "DegenView-v1.0.0-macos-arm64.zip";
         assert!(pick(asset(name, "v1.0.0/a", 5, None)).is_none());
         assert!(pick(asset(name, "v1.0.0/a", 5, Some("sha256:abc"))).is_none());
@@ -899,7 +1014,15 @@ mod tests {
         let mut foreign = asset(name, "v1.0.0/a", 5, Some(&digest));
         foreign.browser_download_url = "https://evil.example/a.zip".to_owned();
         assert!(pick(foreign).is_none());
-        assert!(select_asset(vec![asset(name, "x", 5, Some(&digest))], "v1.0.0", None).is_none());
+        assert!(
+            select_asset(
+                Feed::Upstream,
+                vec![asset(name, "x", 5, Some(&digest))],
+                "v1.0.0",
+                None
+            )
+            .is_none()
+        );
     }
 
     /// A notes file for `tag`'s update, as the workflow would publish it.

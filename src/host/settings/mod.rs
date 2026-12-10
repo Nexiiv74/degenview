@@ -362,6 +362,9 @@ impl SettingsHost {
                 SettingsAction::SetUpdateChannel(channel) => {
                     updates.set_channel(store, ctx, channel);
                 }
+                SettingsAction::SetNexOnQuit(enabled) => {
+                    updates.set_nex_on_quit(store, enabled);
+                }
             }
         }
         out

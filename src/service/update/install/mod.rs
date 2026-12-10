@@ -39,6 +39,9 @@ pub use portable_binary::{
     wait_for_predecessor,
 };
 
+#[cfg(windows)]
+pub(crate) use portable_binary::backup_and_apply;
+
 #[cfg(any(windows, test))]
 mod installed_version;
 #[cfg(windows)]

@@ -573,6 +573,12 @@ impl eframe::App for DegenViewApp {
         // Stops the MCP server and writes the activity log's last rows (they are otherwise
         // written about once a second, so a quit would lose the final moments).
         self.mcp.shutdown();
+        #[cfg(windows)]
+        if !self.reopen_on_exit
+            && let Err(error) = self.updates.apply_nex_on_quit(&self.store)
+        {
+            eprintln!("{error}");
+        }
         if let Err(error) = self.updates.relaunch_if_armed() {
             eprintln!("{error}");
         }

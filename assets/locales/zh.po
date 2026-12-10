@@ -22907,3 +22907,7 @@ msgstr "取消收藏 {timeframe}"
 #: src/ui/drawing/properties/forecast_pages.rs
 msgid "Target number of rows."
 msgstr "目标行数。"
+
+#: src/ui/settings/about.rs
+msgid "Install Nex updates when I quit"
+msgstr "退出时安装 Nex 更新"

@@ -94,6 +94,7 @@ pub struct Outcome {
     pub quit: bool,
     /// The user picked another update channel.
     pub channel: Option<Channel>,
+    pub nex_on_quit: Option<bool>,
     /// The user asked for the Setup Assistant.
     pub open_setup: bool,
 }
@@ -118,6 +119,23 @@ pub fn show(ui: &mut Ui, updates: &UpdateHost) -> Outcome {
                         header(ui, build);
                         ui.add_space(20.0);
                         outcome.quit = update_status_card(ui, updates, &mut outcome.channel);
+                        if crate::service::update::NEX_UPDATES {
+                            let mut enabled = updates.nex_on_quit();
+                            let label = tr!("Install Nex updates when I quit");
+                            ui.add_space(12.0);
+                            ui.horizontal(|ui| {
+                                if kit::switch(ui, &mut enabled, label).clicked() {
+                                    outcome.nex_on_quit = Some(enabled);
+                                }
+                                ui.add_space(8.0);
+                                ui.label(kit::text(
+                                    label,
+                                    kit::size::SUBHEADLINE,
+                                    kit::REGULAR,
+                                    theme::text_primary(),
+                                ));
+                            });
+                        }
                         if updates.channel() == Channel::ReleaseCandidate {
                             ui.add_space(10.0);
                             channel_warning(ui);

@@ -202,6 +202,53 @@ pub fn relaunch_running_app() -> Result<(), String> {
     spawn_relaunch(&exe).map_err(|error| error.to_string())
 }
 
+/// Write a restorable profile and executable before attempting the swap.
+#[cfg(windows)]
+pub(crate) fn backup_and_apply(
+    prepared: &Prepared,
+    store: &crate::store::Store,
+) -> Result<(), String> {
+    let dir = crate::paths::data_dir().ok_or("cannot locate the application data directory")?;
+    backup_and_apply_in(prepared, store, &dir.join("nex-update-backups"))
+}
+
+#[cfg(any(windows, test))]
+fn backup_and_apply_in(
+    prepared: &Prepared,
+    store: &crate::store::Store,
+    root: &Path,
+) -> Result<(), String> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|error| error.to_string())?
+        .as_nanos();
+    let checkpoint = root.join(format!("{stamp}-{}", std::process::id()));
+    std::fs::create_dir_all(root).map_err(|error| error.to_string())?;
+    std::fs::create_dir(&checkpoint).map_err(|error| error.to_string())?;
+    let database = checkpoint.join("degenview.sqlite");
+    let previous_exe = checkpoint.join("degenview.exe");
+    let backup = || -> Result<(), Box<dyn std::error::Error>> {
+        store.backup_to(&database)?;
+        std::fs::copy(&prepared.exe, &previous_exe)?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&database)?
+            .sync_all()?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&previous_exe)?
+            .sync_all()?;
+        Ok(())
+    };
+    if let Err(error) = backup() {
+        let _ = std::fs::remove_file(database);
+        let _ = std::fs::remove_file(previous_exe);
+        let _ = std::fs::remove_dir(checkpoint);
+        return Err(error.to_string());
+    }
+    apply(prepared)
+}
+
 fn swap(prepared: &Prepared) -> Result<(), String> {
     let name = prepared
         .exe
@@ -480,6 +527,41 @@ mod tests {
             staging,
             new_exe,
         }
+    }
+
+    #[test]
+    fn a_nex_upgrade_keeps_a_consistent_profile_and_executable() {
+        let root = scratch("nex-checkpoint");
+        let prepared = prepared_in(&root, "old", "new");
+        let backup_root = root.join("backups");
+        let store = crate::store::Store::open_in_memory().unwrap();
+        store
+            .set_setting("test.nexProfile", &"favorite interval")
+            .unwrap();
+
+        // A failed backup leaves the original installation alone.
+        std::fs::write(&backup_root, b"blocked").unwrap();
+        assert!(backup_and_apply_in(&prepared, &store, &backup_root).is_err());
+        assert_eq!(std::fs::read_to_string(&prepared.exe).unwrap(), "old");
+        std::fs::remove_file(&backup_root).unwrap();
+
+        backup_and_apply_in(&prepared, &store, &backup_root).unwrap();
+        assert_eq!(std::fs::read_to_string(&prepared.exe).unwrap(), "new");
+        let snapshot = std::fs::read_dir(backup_root)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(
+            std::fs::read_to_string(snapshot.join("degenview.exe")).unwrap(),
+            "old"
+        );
+        let restored = crate::store::Store::open(&snapshot.join("degenview.sqlite")).unwrap();
+        assert_eq!(
+            restored.setting::<String>("test.nexProfile").as_deref(),
+            Some("favorite interval")
+        );
     }
 
     #[test]
