@@ -1211,7 +1211,7 @@ mod tests {
         for ticker in ["BTCUSDT.P", "BINANCE:BTCUSDT.P", "BINANCE_USDM:BTCUSDT"] {
             assert_eq!(
                 resolve_symbol(ticker),
-                Some((DataSource::Binance, "BTCUSDT.P".to_owned()))
+                Some(VenueSymbol::new(DataSource::Binance, "BTCUSDT.P"))
             );
         }
         assert_eq!(
