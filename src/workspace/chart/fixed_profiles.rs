@@ -1,8 +1,9 @@
 //! Background source candles for the fixed profiles on one chart.
 
 use super::Chart;
-use crate::model::Geometry;
+use super::drawing_sets::SharedChanges;
 use crate::model::forecast::fixed_profile::{History, Selection, Window};
+use crate::model::{Drawing, DrawingCommand, Geometry};
 use crate::service::notify::Notify;
 use crate::service::work_queue::{self, Pending};
 use degenview_market::error::{ErrorKind, ProviderError};
@@ -66,14 +67,19 @@ impl Chart {
         timeframe: Timeframe,
         now_ms: i64,
         hidden: bool,
-    ) -> bool {
+    ) -> Option<SharedChanges> {
         if hidden || !self.supports_fixed_history() {
             self.chart.set_fixed_profile_history(None);
-            return false;
+            return None;
         }
-        let adopted = self
-            .fixed_profile_basis(timeframe)
-            .is_some_and(|basis| adopt_legacy_profiles(&mut self.drawings, &self.candles, basis));
+        let adopted = self.fixed_profile_basis(timeframe).and_then(|basis| {
+            let commands = legacy_profile_commands(&self.drawings, &self.candles, basis);
+            if commands.is_empty() {
+                return None;
+            }
+            let market = self.drawing_market();
+            self.drawings.apply(&market, commands)
+        });
         let windows = self
             .drawings
             .iter()
@@ -100,28 +106,37 @@ impl Chart {
 
 /// Older drawings saved the two anchor times without their interval. Recover the interval
 /// when the chart holds both anchors and resolves them to exactly the same range.
-fn adopt_legacy_profiles(
-    drawings: &mut [crate::model::Drawing],
+fn legacy_profile_commands(
+    drawings: &[Drawing],
     candles: &[Kline],
     basis: Timeframe,
-) -> bool {
+) -> Vec<DrawingCommand> {
     let (Some(first), Some(last)) = (candles.first(), candles.last()) else {
-        return false;
+        return Vec::new();
     };
-    let mut adopted = false;
-    for drawing in drawings {
-        if let Some(Geometry::FixedProfile { a, b, basis: saved }) = drawing.geometry_mut()
-            && saved.is_none()
-            && a.time_ms.min(b.time_ms) >= first.open_time
-            && a.time_ms.max(b.time_ms) <= last.close_time
-            && let Some(selection) = Selection::new(a.time_ms, b.time_ms, basis)
-            && Window::for_anchors(candles, a.time_ms, b.time_ms) == Some(selection.window)
-        {
-            *saved = Some(basis);
-            adopted = true;
-        }
-    }
-    adopted
+    drawings
+        .iter()
+        .filter_map(|drawing| {
+            let Geometry::FixedProfile { a, b, basis: None } = *drawing.geometry()? else {
+                return None;
+            };
+            let selection = Selection::new(a.time_ms, b.time_ms, basis)?;
+            if a.time_ms.min(b.time_ms) < first.open_time
+                || a.time_ms.max(b.time_ms) > last.close_time
+                || Window::for_anchors(candles, a.time_ms, b.time_ms) != Some(selection.window)
+            {
+                return None;
+            }
+            let mut drawing = drawing.clone();
+            if let Some(Geometry::FixedProfile { basis: saved, .. }) = drawing.geometry_mut() {
+                *saved = Some(basis);
+            }
+            Some(DrawingCommand::Replace {
+                id: drawing.id(),
+                drawing,
+            })
+        })
+        .collect()
 }
 
 impl Profiles {
@@ -331,16 +346,21 @@ mod tests {
 
     #[test]
     fn a_legacy_drawing_recovers_its_interval_only_from_a_complete_view() {
-        use crate::model::{Anchor, Drawing, Tool};
+        use crate::model::drawings::synced::Reach;
+        use crate::model::{Anchor, Tool};
+        use crate::workspace::chart::drawing_sets::ChartDrawings;
         let four_hours = Timeframe::HOUR_4.nominal_ms();
         let mut bars = [candle(0, 1.0), candle(four_hours, 5.0)];
         for bar in &mut bars {
             bar.close_time = bar.open_time + four_hours - 1;
         }
         let tool = Tool::FixedRangeVolumeProfile;
-        let mut drawings = [Drawing::build(
+        let market = "BINANCE:BTCUSDT.P";
+        let mut drawings = ChartDrawings::default();
+        drawings.share_as(1, Some(Reach::Layout));
+        let drawing = Drawing::build(
             tool,
-            1,
+            drawings.next_id(),
             &[
                 Anchor {
                     time_ms: 0,
@@ -353,26 +373,19 @@ mod tests {
             ],
             tool.default_style(),
         )
-        .unwrap()];
-        assert!(!adopt_legacy_profiles(
-            &mut drawings,
-            &bars[1..],
-            Timeframe::MINUTE_1
-        ));
-        assert!(adopt_legacy_profiles(
-            &mut drawings,
-            &bars,
-            Timeframe::HOUR_4
-        ));
-        assert!(!adopt_legacy_profiles(
-            &mut drawings,
-            &bars,
-            Timeframe::MINUTE_1
-        ));
+        .unwrap();
+        drawings
+            .apply(market, vec![DrawingCommand::Add(drawing)])
+            .unwrap();
+        assert!(legacy_profile_commands(&drawings, &bars[1..], Timeframe::MINUTE_1).is_empty());
+        let commands = legacy_profile_commands(&drawings, &bars, Timeframe::HOUR_4);
+        let shared = drawings.apply(market, commands).expect("a profile changed");
+        assert_eq!(shared.put.len(), 1);
+        assert!(legacy_profile_commands(&drawings, &bars, Timeframe::MINUTE_1).is_empty());
         let Some(Geometry::FixedProfile {
             basis: Some(Timeframe::HOUR_4),
             ..
-        }) = drawings[0].geometry()
+        }) = shared.put[0].drawing.geometry()
         else {
             panic!("retains the recovered 4h interval");
         };

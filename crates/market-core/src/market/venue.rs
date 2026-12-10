@@ -176,7 +176,7 @@ mod tests {
     #[test]
     fn the_nex_prefix_names_the_perpetual_even_without_a_suffix() {
         for text in ["BINANCE_USDM:BTCUSDT", "binance_usdm: BTCUSDT.P"] {
-            let query = parse(text, DataSource::Yahoo).unwrap();
+            let query = super::parse(text, DataSource::Yahoo).unwrap();
             assert_eq!(query.source, Some(DataSource::Binance));
             assert_eq!(query.symbol, "BTCUSDT.P");
         }

@@ -157,7 +157,7 @@ impl ChartWorkspace {
         let mut drawing_commands: Vec<(u64, Vec<DrawingCommand>)> = Vec::new();
         let mut drawing_select: Option<(u64, Vec<u64>)> = None;
         let mut drawing_put_down = false;
-        let mut fixed_profile_ranges_saved = false;
+        let mut recovered_profiles = Vec::new();
         let mut pressed_chart: Option<u64> = None;
         let picture_work = self.content.work_snapshot(self.focused);
         let mut picture_used = false;
@@ -344,12 +344,14 @@ impl ChartWorkspace {
                     let gap = chart.replay_gap(timeframe, replay_ms);
                     chart.chart.set_replay_gap(gap);
                     chart.chart.set_timeframe(timeframe);
-                    fixed_profile_ranges_saved |= chart.prepare_fixed_profiles(
+                    if let Some(changes) = chart.prepare_fixed_profiles(
                         ui.ctx(),
                         timeframe,
                         now_ms,
                         hide_all_drawings || replay_active,
-                    );
+                    ) {
+                        recovered_profiles.push(changes);
+                    }
                     let loading_history = chart.loading_initial_history();
                     let mut setup = self.script_setups.view(chart_id);
                     setup.press_spent = self.over_charts.press_spent;
@@ -749,8 +751,8 @@ impl ChartWorkspace {
             self.start_replay_on(Some(chart_id), picked_ms, &symbol, timeline);
         }
 
-        if fixed_profile_ranges_saved {
-            self.layout.drawings_edited();
+        for changes in recovered_profiles {
+            self.publish_shared(changes);
         }
         for (chart_id, drawing) in drawing_commands {
             self.apply_drawing_commands(chart_id, drawing);
